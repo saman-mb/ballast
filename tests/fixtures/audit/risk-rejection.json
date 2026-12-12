@@ -1,0 +1,8 @@
+{
+  "event_id": "22222222-2222-4222-8222-222222222222",
+  "event_type": "risk_rejection",
+  "occurred_at": "2026-12-12T18:00:01Z",
+  "signal_id": "3f1a6c2e-7b14-4d0a-9c2e-6a1b8d4e0f77",
+  "code": "kill_switch_engaged",
+  "detail": "Kill switch is engaged."
+}

@@ -1,0 +1,10 @@
+[package]
+name = "ballast-engine"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.83"
+publish = false
+description = "Deterministic execution and risk engine skeleton for ballast"
+license = "UNLICENSED"
+
+[dependencies]

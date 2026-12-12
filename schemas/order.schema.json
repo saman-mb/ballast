@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ballast.local/schemas/order.schema.json",
+  "title": "Order",
+  "description": "Order document the engine would persist after validation. The scaffold does not submit these.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "order_id",
+    "signal_id",
+    "created_at",
+    "mode",
+    "venue",
+    "symbol",
+    "base_asset",
+    "quote_asset",
+    "side",
+    "order_type",
+    "time_in_force",
+    "quantity",
+    "limit_price",
+    "status"
+  ],
+  "properties": {
+    "order_id": { "$ref": "#/$defs/uuid" },
+    "signal_id": { "$ref": "#/$defs/uuid" },
+    "created_at": { "$ref": "#/$defs/timestamp" },
+    "mode": {
+      "type": "string",
+      "enum": ["paper", "live"]
+    },
+    "venue": {
+      "type": "string",
+      "enum": ["paper", "kraken", "coinbase_advanced"]
+    },
+    "symbol": { "$ref": "#/$defs/symbol" },
+    "base_asset": { "$ref": "#/$defs/asset" },
+    "quote_asset": { "$ref": "#/$defs/asset" },
+    "side": {
+      "type": "string",
+      "enum": ["buy", "sell"]
+    },
+    "order_type": {
+      "type": "string",
+      "enum": ["limit", "market"]
+    },
+    "time_in_force": {
+      "type": "string",
+      "enum": ["gtc", "ioc", "fok"]
+    },
+    "quantity": { "$ref": "#/$defs/decimal" },
+    "limit_price": {
+      "description": "Required key. Null when order_type is market.",
+      "oneOf": [
+        { "$ref": "#/$defs/decimal" },
+        { "type": "null" }
+      ]
+    },
+    "status": {
+      "type": "string",
+      "enum": ["pending", "open", "partially_filled", "filled", "cancelled", "rejected"]
+    }
+  },
+  "$defs": {
+    "uuid": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "asset": {
+      "type": "string",
+      "pattern": "^[A-Z0-9]{1,12}$"
+    },
+    "symbol": {
+      "type": "string",
+      "pattern": "^[A-Z0-9]{1,12}/[A-Z0-9]{1,12}$"
+    },
+    "decimal": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,8})?$"
+    }
+  }
+}

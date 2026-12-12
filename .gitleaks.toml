@@ -1,0 +1,13 @@
+title = "ballast secret scan"
+
+[extend]
+useDefault = true
+
+# Build output and local virtualenvs are derived from the tree.
+# Source files, including config examples, stay in the scan.
+[[allowlists]]
+description = "Build output and local virtualenvs"
+paths = [
+  '''(^|/)target/''',
+  '''(^|/)\.venv/''',
+]

@@ -1,0 +1,8 @@
+{
+  "mode": "paper",
+  "max_position_notional_gbp": "500.00",
+  "max_gross_exposure_gbp": "1000.00",
+  "max_daily_drawdown_bps": 200,
+  "kill_switch_engaged_on_start": true,
+  "allowlist_path": "config/allowlist.example.yaml"
+}

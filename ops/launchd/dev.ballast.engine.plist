@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Scaffold template. Do not load this until ballast-engine is a long-running process.
+  RunAtLoad and KeepAlive stay false so launchd cannot restart an exiting stub.
+  Replace every __BALLAST_*__ placeholder before a future install.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.ballast.engine</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__BALLAST_ENGINE_BIN__</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>__BALLAST_REPO_ROOT__</string>
+  <key>RunAtLoad</key>
+  <false/>
+  <key>KeepAlive</key>
+  <false/>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>StandardOutPath</key>
+  <string>__BALLAST_HOME__/Library/Logs/ballast/engine.log</string>
+  <key>StandardErrorPath</key>
+  <string>__BALLAST_HOME__/Library/Logs/ballast/engine.err.log</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>BALLAST_MODE</key>
+    <string>paper</string>
+  </dict>
+</dict>
+</plist>

@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ballast.local/schemas/signal.schema.json",
+  "title": "TradingSignal",
+  "description": "Structured signal from the agent layer. suggested_notional_quote is advisory. Risk limits are applied by the engine, not taken from this document.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "signal_id",
+    "emitted_at",
+    "source",
+    "venue",
+    "symbol",
+    "base_asset",
+    "quote_asset",
+    "side",
+    "intent",
+    "confidence",
+    "horizon",
+    "rationale"
+  ],
+  "properties": {
+    "signal_id": { "$ref": "#/$defs/uuid" },
+    "emitted_at": { "$ref": "#/$defs/timestamp" },
+    "source": {
+      "type": "string",
+      "enum": ["cuttle", "api"]
+    },
+    "venue": {
+      "type": "string",
+      "enum": ["paper", "kraken", "coinbase_advanced"]
+    },
+    "symbol": { "$ref": "#/$defs/symbol" },
+    "base_asset": { "$ref": "#/$defs/asset" },
+    "quote_asset": { "$ref": "#/$defs/asset" },
+    "side": {
+      "type": "string",
+      "enum": ["buy", "sell"]
+    },
+    "intent": {
+      "type": "string",
+      "enum": ["enter", "exit", "reduce", "hold"]
+    },
+    "confidence": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+    },
+    "horizon": {
+      "type": "string",
+      "enum": ["intraday", "swing", "position"]
+    },
+    "rationale": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2000
+    },
+    "suggested_notional_quote": {
+      "$ref": "#/$defs/decimal",
+      "description": "Advisory quote-asset notional. The engine may ignore it."
+    }
+  },
+  "$defs": {
+    "uuid": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "description": "UTC timestamp."
+    },
+    "asset": {
+      "type": "string",
+      "pattern": "^[A-Z0-9]{1,12}$"
+    },
+    "symbol": {
+      "type": "string",
+      "pattern": "^[A-Z0-9]{1,12}/[A-Z0-9]{1,12}$",
+      "description": "Canonical BASE/QUOTE pair."
+    },
+    "decimal": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,8})?$"
+    }
+  }
+}

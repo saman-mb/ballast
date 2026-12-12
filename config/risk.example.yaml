@@ -1,0 +1,11 @@
+# Scaffold risk file. The engine does not load this file yet.
+# Enforced defaults live in engine/src/risk.rs (RiskLimits::scaffold_defaults).
+# Keep these values aligned with that function until a loader exists.
+# 500.00 GBP = 50000 pence. 1000.00 GBP = 100000 pence. 200 bps = 2%.
+
+mode: paper
+max_position_notional_gbp: "500.00"
+max_gross_exposure_gbp: "1000.00"
+max_daily_drawdown_bps: 200
+kill_switch_engaged_on_start: true
+allowlist_path: config/allowlist.example.yaml

@@ -1,0 +1,130 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ballast.local/schemas/audit-event.schema.json",
+  "title": "AuditEvent",
+  "description": "One audit record. Fill events carry the sterling fields used for a later UK CGT export.",
+  "oneOf": [
+    { "$ref": "#/$defs/signalReceived" },
+    { "$ref": "#/$defs/riskRejection" },
+    { "$ref": "#/$defs/orderSubmitted" },
+    { "$ref": "#/$defs/fill" },
+    { "$ref": "#/$defs/killSwitch" }
+  ],
+  "$defs": {
+    "uuid": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "asset": {
+      "type": "string",
+      "pattern": "^[A-Z0-9]{1,12}$"
+    },
+    "symbol": {
+      "type": "string",
+      "pattern": "^[A-Z0-9]{1,12}/[A-Z0-9]{1,12}$"
+    },
+    "decimal": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,8})?$"
+    },
+    "signalReceived": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["event_id", "event_type", "occurred_at", "signal_id", "source", "symbol"],
+      "properties": {
+        "event_id": { "$ref": "#/$defs/uuid" },
+        "event_type": { "const": "signal_received" },
+        "occurred_at": { "$ref": "#/$defs/timestamp" },
+        "signal_id": { "$ref": "#/$defs/uuid" },
+        "source": { "type": "string", "enum": ["cuttle", "api"] },
+        "symbol": { "$ref": "#/$defs/symbol" }
+      }
+    },
+    "riskRejection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["event_id", "event_type", "occurred_at", "signal_id", "code", "detail"],
+      "properties": {
+        "event_id": { "$ref": "#/$defs/uuid" },
+        "event_type": { "const": "risk_rejection" },
+        "occurred_at": { "$ref": "#/$defs/timestamp" },
+        "signal_id": { "$ref": "#/$defs/uuid" },
+        "code": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$" },
+        "detail": { "type": "string", "minLength": 1, "maxLength": 500 }
+      }
+    },
+    "orderSubmitted": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["event_id", "event_type", "occurred_at", "order_id", "mode", "symbol"],
+      "properties": {
+        "event_id": { "$ref": "#/$defs/uuid" },
+        "event_type": { "const": "order_submitted" },
+        "occurred_at": { "$ref": "#/$defs/timestamp" },
+        "order_id": { "$ref": "#/$defs/uuid" },
+        "mode": { "type": "string", "enum": ["paper", "live"] },
+        "symbol": { "$ref": "#/$defs/symbol" }
+      }
+    },
+    "fill": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "event_id",
+        "event_type",
+        "occurred_at",
+        "order_id",
+        "base_asset",
+        "quote_asset",
+        "quantity",
+        "price",
+        "fee_amount",
+        "fee_asset",
+        "gbp_value",
+        "gbp_fx_rate"
+      ],
+      "properties": {
+        "event_id": { "$ref": "#/$defs/uuid" },
+        "event_type": { "const": "fill" },
+        "occurred_at": { "$ref": "#/$defs/timestamp" },
+        "order_id": { "$ref": "#/$defs/uuid" },
+        "base_asset": { "$ref": "#/$defs/asset" },
+        "quote_asset": { "$ref": "#/$defs/asset" },
+        "quantity": { "$ref": "#/$defs/decimal" },
+        "price": { "$ref": "#/$defs/decimal" },
+        "fee_amount": { "$ref": "#/$defs/decimal" },
+        "fee_asset": { "$ref": "#/$defs/asset" },
+        "gbp_value": {
+          "$ref": "#/$defs/decimal",
+          "description": "Sterling value of the fill for CGT records."
+        },
+        "gbp_fx_rate": {
+          "$ref": "#/$defs/decimal",
+          "description": "Sterling value of one quote-asset unit. Use 1 when the quote asset is GBP."
+        },
+        "gbp_fx_source": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        }
+      }
+    },
+    "killSwitch": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["event_id", "event_type", "occurred_at", "engaged", "reason", "actor"],
+      "properties": {
+        "event_id": { "$ref": "#/$defs/uuid" },
+        "event_type": { "const": "kill_switch" },
+        "occurred_at": { "$ref": "#/$defs/timestamp" },
+        "engaged": { "type": "boolean" },
+        "reason": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "actor": { "type": "string", "minLength": 1, "maxLength": 64 }
+      }
+    }
+  }
+}
