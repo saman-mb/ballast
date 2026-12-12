@@ -1,4 +1,16 @@
-# ballast
+<p align="center">
+  <img src="docs/assets/readme-header.jpg" alt="Technical nautical illustration of a brass ship hull and weighted ballast keel cutting through dark slate waves beside the ballast wordmark" width="100%">
+</p>
+
+<p align="center">
+  <a href="https://github.com/saman-mb/ballast/actions/workflows/ci.yml"><img src="https://github.com/saman-mb/ballast/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-1.83-orange.svg" alt="Rust 1.83"></a>
+  <img src="https://img.shields.io/badge/status-scaffold-yellow.svg" alt="Status: scaffold">
+  <img src="https://img.shields.io/badge/mode-paper--first-blue.svg" alt="Mode: paper-first">
+  <img src="https://img.shields.io/badge/market-crypto%2024%2F7-teal.svg" alt="Market: crypto 24/7">
+</p>
+
+<p align="center"><strong>Paper-first 24/7 trading scaffold. The Rust engine owns risk; the agent layer only emits signals.</strong></p>
 
 24/7 trading scaffold for an always-on Mac. A deterministic Rust engine owns risk limits, the kill switch, broker calls, and the audit log. A slower agent layer may only emit structured JSON signals. The first market is crypto on Kraken and Coinbase Advanced, and the default mode is paper.
 
