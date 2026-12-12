@@ -1,0 +1,15 @@
+{
+  "event_id": "44444444-4444-4444-8444-444444444444",
+  "event_type": "fill",
+  "occurred_at": "2026-12-12T18:00:03Z",
+  "order_id": "6b9c1d2e-3f4a-4b5c-8d6e-7f8091a2b3c4",
+  "base_asset": "BTC",
+  "quote_asset": "USD",
+  "quantity": "0.001",
+  "price": "95000.00",
+  "fee_amount": "0.10",
+  "fee_asset": "USD",
+  "gbp_value": "75.00",
+  "gbp_fx_rate": "0.79",
+  "gbp_fx_source": "scaffold-placeholder"
+}

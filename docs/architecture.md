@@ -1,0 +1,81 @@
+# Architecture
+
+ballast is two loops on one Mac.
+
+The fast loop is `engine/`, a Rust process that will run under launchd. It owns risk limits, the kill switch, broker calls, and the audit log. The slow loop is `agent/`, which asks a local `cuttle` process or a hosted model API for a view and writes a JSON signal. The engine treats that JSON as untrusted input.
+
+```mermaid
+flowchart TD
+  operator[Operator]
+  cuttle[cuttle local model]
+  api[Hosted model API]
+  spool[Signal JSON]
+  engine[ballast-engine]
+  validate[validate_signal]
+  risk[assess]
+  kill[Kill switch]
+  broker[Broker trait]
+  paper[PaperBroker stub]
+  audit[In-memory audit log]
+  db[(SQLite schema)]
+  kraken[Kraken later]
+  coinbase[Coinbase Advanced later]
+
+  operator --> engine
+  cuttle --> spool
+  api --> spool
+  spool --> validate
+  engine --> kill
+  validate --> risk
+  risk --> kill
+  kill --> broker
+  broker --> paper
+  broker -.-> kraken
+  broker -.-> coinbase
+  validate --> audit
+  risk --> audit
+  kill --> audit
+  broker --> audit
+  audit -.-> db
+```
+
+## Data flow
+
+1. The agent writes one document per idea. The document matches `schemas/signal.schema.json`. The sample is `agent/examples/signal.example.json`.
+2. The engine parses that document in a later phase. Today the Rust `Signal` type is the decision subset: id, canonical symbol, side, and venue. Rationale is not part of the Rust type, so it cannot move a guardrail.
+3. `validate_signal` checks the kill switch, the symbol shape, the paper venue, and the allowlist, in that order.
+4. `assess` compares the order notional, gross exposure, and daily drawdown with `RiskLimits::scaffold_defaults`.
+5. Only a signal that passes both checks is eligible for `Broker::submit`. In this scaffold `PaperBroker::submit` returns `BrokerError::NotImplemented`, so the path ends there.
+6. Audit events use the variants in `engine/src/audit.rs` and the documents in `schemas/audit-event.schema.json`. Persistence will be the tables in `db/schema.sql`. The memory log is what exists now.
+
+Amounts in the risk path are integer pence. Wire documents use decimal strings.
+
+## Kill switch
+
+Current behavior:
+
+- `KillSwitch::engaged_by_default` is the process start state. `run_scaffold` reports that state.
+- `validate_signal` returns `KillSwitchEngaged` while the switch is on, including for an allowlisted paper symbol.
+- `clear` and `engage` require a non-empty reason. The reason is stored trimmed.
+- Clearing the switch does not enable `submit`.
+
+Intended behavior once the paper engine exists:
+
+- A daily drawdown at or beyond `max_daily_drawdown_bps` engages the switch and appends a kill-switch audit event.
+- An unreadable risk file or a broker error streak engages the switch.
+- An operator clear is an explicit, logged action, and it is paper-only until a reviewed live phase.
+
+The launchd template keeps `RunAtLoad` and `KeepAlive` false. The stub binary exits after printing the report, and a `KeepAlive` job would restart that exit in a loop. `ops/launchd/install.sh` does not load the job.
+
+## cuttle and the hosted API
+
+Both sources produce the same schema.
+
+- `agent/cuttle/` is the local model. It runs on the Mac, next to the engine, and writes signals to a spool. It does not receive broker keys.
+- `agent/api/` is the hosted alternative. A model credential lives in the macOS Keychain under the `ballast` service, separate from any broker item. The client writes the same JSON and returns.
+
+The engine does not call the model and does not read the model credential. Signal source is a label on the document (`cuttle` or `api`), which the audit log keeps.
+
+## What this scaffold leaves out
+
+No exchange client, no SQLite writer, no spool reader, no replay runner, and no launchd install. Those land in the phases in `docs/roadmap.md`.

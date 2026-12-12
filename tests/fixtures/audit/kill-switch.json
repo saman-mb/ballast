@@ -1,0 +1,8 @@
+{
+  "event_id": "55555555-5555-4555-8555-555555555555",
+  "event_type": "kill_switch",
+  "occurred_at": "2026-12-12T18:00:04Z",
+  "engaged": true,
+  "reason": "scaffold default: trading disabled until an operator clears the kill switch",
+  "actor": "engine"
+}

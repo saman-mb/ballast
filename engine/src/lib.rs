@@ -1,0 +1,59 @@
+//! Deterministic execution and risk skeleton.
+//!
+//! This crate does not place orders, open sockets, or read secret material.
+//! Order routing stays unimplemented until a later phase.
+
+#![forbid(unsafe_code)]
+
+pub mod audit;
+pub mod broker;
+pub mod config;
+pub mod kill_switch;
+pub mod risk;
+pub mod signal;
+
+pub use audit::{AuditEvent, FillEconomics, MemoryAuditLog};
+pub use broker::{Broker, BrokerError, OrderAck, OrderRequest, PaperBroker};
+pub use config::{load_from_env_file, ConfigError, EngineConfig, TradingMode};
+pub use kill_switch::{KillSwitch, KillSwitchError};
+pub use risk::{assess, Allowlist, ExposureSnapshot, RiskLimits, RiskReject};
+pub use signal::{validate_signal, Side, Signal, SignalReject, Venue};
+
+/// Safe process snapshot for the scaffold binary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScaffoldReport {
+    pub mode: TradingMode,
+    pub kill_switch_engaged: bool,
+    pub broker_name: &'static str,
+    pub submission_implemented: bool,
+}
+
+impl std::fmt::Display for ScaffoldReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "ballast-engine scaffold: mode={} kill_switch_engaged={} broker={} submission_implemented={}",
+            self.mode, self.kill_switch_engaged, self.broker_name, self.submission_implemented
+        )
+    }
+}
+
+/// Report the hard-coded safe defaults. Does not read config files or submit orders.
+#[must_use]
+pub fn run_scaffold() -> ScaffoldReport {
+    let mode = TradingMode::scaffold_default();
+    let kill_switch = KillSwitch::engaged_by_default();
+    let broker = PaperBroker;
+
+    ScaffoldReport {
+        mode,
+        kill_switch_engaged: kill_switch.is_engaged(),
+        broker_name: broker.name(),
+        submission_implemented: false,
+    }
+}
+
+/// Reject live mode until a reviewed phase enables it.
+pub fn enforce_scaffold_mode(mode: TradingMode) -> Result<(), ConfigError> {
+    config::enforce_scaffold_mode(mode)
+}

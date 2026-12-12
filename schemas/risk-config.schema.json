@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ballast.local/schemas/risk-config.schema.json",
+  "title": "RiskConfig",
+  "description": "File shape for a future risk loader. Until that loader exists, engine/src/risk.rs scaffold_defaults are the enforced ceilings.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "mode",
+    "max_position_notional_gbp",
+    "max_gross_exposure_gbp",
+    "max_daily_drawdown_bps",
+    "kill_switch_engaged_on_start",
+    "allowlist_path"
+  ],
+  "properties": {
+    "mode": {
+      "type": "string",
+      "enum": ["paper", "live"]
+    },
+    "max_position_notional_gbp": {
+      "$ref": "#/$defs/decimal",
+      "description": "Maximum notional of one order, in GBP."
+    },
+    "max_gross_exposure_gbp": {
+      "$ref": "#/$defs/decimal",
+      "description": "Maximum gross open exposure, in GBP."
+    },
+    "max_daily_drawdown_bps": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 10000,
+      "description": "Daily drawdown threshold in basis points. The cap itself is a breach."
+    },
+    "kill_switch_engaged_on_start": {
+      "type": "boolean"
+    },
+    "allowlist_path": {
+      "type": "string",
+      "minLength": 1
+    }
+  },
+  "$defs": {
+    "decimal": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]{1,8})?$"
+    }
+  }
+}

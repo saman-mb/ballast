@@ -1,0 +1,41 @@
+# Canonical pairs use BASE/QUOTE.
+# A later Kraken adapter maps BTC to XBT where the venue requires XBT.
+# A later Coinbase Advanced adapter maps BTC/USD to BTC-USD.
+# The loader is not implemented. Allowlist::example_liquid_crypto is the
+# in-code list, and it is the same five pairs.
+
+venues:
+  kraken:
+    pairs:
+      - symbol: BTC/USD
+        base_asset: BTC
+        quote_asset: USD
+      - symbol: ETH/USD
+        base_asset: ETH
+        quote_asset: USD
+      - symbol: BTC/GBP
+        base_asset: BTC
+        quote_asset: GBP
+      - symbol: ETH/GBP
+        base_asset: ETH
+        quote_asset: GBP
+      - symbol: SOL/USD
+        base_asset: SOL
+        quote_asset: USD
+  coinbase_advanced:
+    pairs:
+      - symbol: BTC/USD
+        base_asset: BTC
+        quote_asset: USD
+      - symbol: ETH/USD
+        base_asset: ETH
+        quote_asset: USD
+      - symbol: BTC/GBP
+        base_asset: BTC
+        quote_asset: GBP
+      - symbol: ETH/GBP
+        base_asset: ETH
+        quote_asset: GBP
+      - symbol: SOL/USD
+        base_asset: SOL
+        quote_asset: USD

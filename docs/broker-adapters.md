@@ -1,0 +1,41 @@
+# Broker adapters
+
+The engine talks to venues through `Broker` in `engine/src/broker.rs`. One implementation exists: `PaperBroker`. It returns `BrokerError::NotImplemented` from `submit` and does not record a fill.
+
+```rust
+pub trait Broker {
+    fn name(&self) -> &'static str;
+    fn submit(&self, order: &OrderRequest) -> Result<OrderAck, BrokerError>;
+}
+```
+
+`OrderRequest` carries a canonical symbol, a side, and a decimal quantity string. `OrderAck` is reserved for a later adapter that can return a venue order id.
+
+## Contract
+
+- Adapters receive an order only after `validate_signal` and `assess` have accepted the idea. The scaffold never reaches that call with a successful submit.
+- Canonical symbols are `BASE/QUOTE`, matching the allowlist. Adapters translate them into venue-native names.
+- The trait must not gain `withdraw`, internal transfer, or key-export methods.
+- Credentials come from the macOS Keychain inside the engine. Adapters do not read `agent/` files for secrets.
+- Every accepted submit, fill, and rejection is an audit event. The paper stub emits none, because it does not submit.
+
+Later methods that fit this contract: cancel, open orders, balances, and positions. They are out of scope for the scaffold.
+
+## Paper broker
+
+`PaperBroker` is the first adapter and the only one this tree builds. A later paper phase can record a simulated acknowledgement in the audit log without opening a socket. Until that phase, callers get `NotImplemented`.
+
+## Kraken and Coinbase Advanced
+
+These are the primary live venues, both 24/7 spot crypto.
+
+| Venue | Canonical example | Native symbol the adapter will map |
+| --- | --- | --- |
+| Kraken | BTC/USD, BTC/GBP | XBT/USD, XBT/GBP where Kraken uses XBT |
+| Coinbase Advanced | BTC/USD, ETH/GBP | BTC-USD, ETH-GBP |
+
+The allowlist in `config/allowlist.example.yaml` is the same five pairs on both venues: BTC/USD, ETH/USD, BTC/GBP, ETH/GBP, SOL/USD. Keys are trade-only, with withdrawals disabled. The scaffold's `validate_signal` still rejects `Venue::Kraken` and `Venue::CoinbaseAdvanced`, so a signal cannot select those venues yet.
+
+## Later equities
+
+Interactive Brokers and Alpaca UK are not part of the 24/7 path. A future equities adapter would need a session calendar, a separate allowlist, and the same rule: no withdraw method, paper before live, engine-owned limits. That work waits until the crypto paper soak in `docs/roadmap.md` has finished.

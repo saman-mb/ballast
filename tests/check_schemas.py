@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""Parse the JSON Schemas and validate the checked-in examples."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+from jsonschema import Draft202012Validator, FormatChecker
+from jsonschema.exceptions import ValidationError
+
+ROOT = Path(__file__).resolve().parents[1]
+SCHEMAS = ROOT / "schemas"
+FIXTURES = ROOT / "tests" / "fixtures"
+FORMAT_CHECKER = FormatChecker()
+
+SCHEMA_FILES = (
+    "signal.schema.json",
+    "order.schema.json",
+    "risk-config.schema.json",
+    "audit-event.schema.json",
+)
+
+RISK_YAML_LINES = (
+    "mode: paper",
+    'max_position_notional_gbp: "500.00"',
+    'max_gross_exposure_gbp: "1000.00"',
+    "max_daily_drawdown_bps: 200",
+    "kill_switch_engaged_on_start: true",
+)
+
+ALLOWLIST_SYMBOLS = ("BTC/USD", "ETH/USD", "BTC/GBP", "ETH/GBP", "SOL/USD")
+
+
+def load_json(path: Path) -> object:
+    with path.open(encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def compile_schema(path: Path) -> Draft202012Validator:
+    schema = load_json(path)
+    if not isinstance(schema, dict):
+        raise SystemExit(f"{path} is not a JSON object")
+    Draft202012Validator.check_schema(schema)
+    return Draft202012Validator(schema, format_checker=FORMAT_CHECKER)
+
+
+def expect_invalid(validator: Draft202012Validator, instance: object, label: str) -> None:
+    try:
+        validator.validate(instance)
+    except ValidationError:
+        return
+    raise SystemExit(f"expected {label} to fail schema validation")
+
+
+def check_risk_yaml_alignment() -> None:
+    text = (ROOT / "config" / "risk.example.yaml").read_text(encoding="utf-8")
+    for line in RISK_YAML_LINES:
+        if line not in text:
+            raise SystemExit(f"config/risk.example.yaml is missing {line}")
+
+
+def check_allowlist_pairs() -> None:
+    text = (ROOT / "config" / "allowlist.example.yaml").read_text(encoding="utf-8")
+    for symbol in ALLOWLIST_SYMBOLS:
+        found = text.count(f"symbol: {symbol}")
+        if found != 2:
+            raise SystemExit(
+                f"config/allowlist.example.yaml should list {symbol} twice, found {found}"
+            )
+
+
+def main() -> None:
+    present = sorted(path.name for path in SCHEMAS.glob("*.json"))
+    if present != sorted(SCHEMA_FILES):
+        raise SystemExit(f"unexpected schema files: {present}")
+
+    signal = compile_schema(SCHEMAS / "signal.schema.json")
+    order = compile_schema(SCHEMAS / "order.schema.json")
+    risk = compile_schema(SCHEMAS / "risk-config.schema.json")
+    audit = compile_schema(SCHEMAS / "audit-event.schema.json")
+
+    signal.validate(load_json(ROOT / "agent" / "examples" / "signal.example.json"))
+    order.validate(load_json(FIXTURES / "order.json"))
+    risk.validate(load_json(FIXTURES / "risk-config.json"))
+
+    audit_dir = FIXTURES / "audit"
+    audit_files = sorted(audit_dir.glob("*.json"))
+    if len(audit_files) != 5:
+        raise SystemExit(f"expected 5 audit fixtures, found {len(audit_files)}")
+    for path in audit_files:
+        audit.validate(load_json(path))
+
+    expect_invalid(signal, {"source": "cuttle"}, "signal missing required fields")
+    expect_invalid(
+        signal,
+        {
+            **load_json(ROOT / "agent" / "examples" / "signal.example.json"),
+            "risk_limit_gbp": "1.00",
+        },
+        "signal with an extra field",
+    )
+
+    fill = load_json(audit_dir / "fill.json")
+    if not isinstance(fill, dict):
+        raise SystemExit("fill fixture is not an object")
+    incomplete_fill = dict(fill)
+    del incomplete_fill["gbp_value"]
+    expect_invalid(audit, incomplete_fill, "fill missing gbp_value")
+
+    check_risk_yaml_alignment()
+    check_allowlist_pairs()
+    print("schema sanity: ok")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except ValidationError as exc:
+        print(f"schema sanity failed: {exc.message}", file=sys.stderr)
+        sys.exit(1)
+    except OSError as exc:
+        print(f"schema sanity failed: {exc}", file=sys.stderr)
+        sys.exit(1)

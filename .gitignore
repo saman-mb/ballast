@@ -1,0 +1,32 @@
+# Secrets and local environment files
+.env
+.env.*
+!.env.example
+!**/.env.example
+
+# Private keys and local secret material
+*.pem
+*.key
+*.p12
+secrets/
+
+# SQLite audit databases and their sidecars
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite*
+*-wal
+*-shm
+
+# Logs and Rust build output
+*.log
+logs/
+target/
+
+# macOS
+.DS_Store
+
+# Local Python environments
+__pycache__/
+*.py[cod]
+.venv/
