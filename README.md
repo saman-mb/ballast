@@ -12,9 +12,9 @@
 
 <p align="center"><strong>Paper-first 24/7 trading scaffold. The Rust engine owns risk; the agent layer only emits signals.</strong></p>
 
-24/7 trading scaffold for an always-on Mac. A deterministic Rust engine owns risk limits, the kill switch, broker calls, and the audit log. A slower agent layer may only emit structured JSON signals. The first market is crypto on Kraken and Coinbase Advanced, and the default mode is paper.
+24/7 trading scaffold for always-on hosts. A deterministic Rust engine owns risk limits, the kill switch, broker calls, and the audit log. A slower agent layer may only emit structured JSON signals. The first market is crypto on Kraken and Coinbase Advanced, and the default mode is paper.
 
-This repository is the skeleton. The engine binary prints its safe defaults and exits. It does not open a socket, read the Keychain, or submit an order.
+This repository is the skeleton. The engine binary prints its safe defaults and exits. It does not open a socket, read the Keychain, or submit an order. `ops/launchd/` and the Keychain notes are macOS-oriented today; the crate builds and runs on Linux and other platforms CI covers.
 
 ## Safety invariants
 
