@@ -1,0 +1,143 @@
+use ballast_engine::config::{
+    load_agent_config_yaml, load_allowlist_yaml, load_fees_yaml, load_risk_limits_yaml, AgentMode,
+    ConfigError,
+};
+use ballast_engine::risk::{DailyControlsConfig, ProfitLockMode, RiskManager};
+use ballast_engine::{
+    assess, Allowlist, ExposureSnapshot, KillSwitch, MemoryAuditLog, RiskLimits, RiskReject,
+};
+use chrono::NaiveDate;
+use std::path::Path;
+use tempfile::tempdir;
+
+#[test]
+fn fail_closed_yaml_loaders_accept_reviewed_examples_and_reject_loosening() {
+    let (limits, allowlist_path) =
+        load_risk_limits_yaml(Path::new("../config/risk.example.yaml")).unwrap();
+    assert_eq!(limits, RiskLimits::scaffold_defaults());
+    assert_eq!(allowlist_path, "config/allowlist.example.yaml");
+
+    let allowlist = load_allowlist_yaml(Path::new("../config/allowlist.example.yaml")).unwrap();
+    assert!(allowlist.contains("BTC/GBP"));
+
+    let fees = load_fees_yaml(Path::new("../config/fees.example.yaml")).unwrap();
+    assert!(fees.contains_key("kraken"));
+
+    let agent = load_agent_config_yaml(Path::new("../config/agent.example.yaml")).unwrap();
+    assert_eq!(agent.mode, AgentMode::Off);
+    assert_eq!(agent.feature_schema_version, 1);
+
+    assert!(matches!(
+        load_risk_limits_yaml(Path::new("/nonexistent/risk.yaml")),
+        Err(ConfigError::InvalidFile(_))
+    ));
+
+    let dir = tempdir().unwrap();
+    let loose = dir.path().join("loose.yaml");
+    std::fs::write(
+        &loose,
+        "mode: paper\nmax_position_notional_gbp: \"600.00\"\nmax_gross_exposure_gbp: \"1000.00\"\nmax_daily_drawdown_bps: 200\nkill_switch_engaged_on_start: true\nallowlist_path: config/allowlist.example.yaml\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        load_risk_limits_yaml(&loose),
+        Err(ConfigError::LoosenedLimits(_))
+    ));
+}
+
+#[test]
+fn loosen_ceiling_regression_guard() {
+    let defaults = RiskLimits::scaffold_defaults();
+    assert_eq!(defaults.max_position_notional_gbp_pence, 50_000);
+    assert_eq!(defaults.max_gross_exposure_gbp_pence, 100_000);
+    assert_eq!(defaults.max_daily_drawdown_bps, 200);
+    assert!(KillSwitch::engaged_by_default().is_engaged());
+    assert!(!Allowlist::example_liquid_crypto().contains("DOGE/USD"));
+
+    // Exact cap allowed, 200 bps drawdown is breach.
+    assert_eq!(
+        assess(
+            &defaults,
+            ExposureSnapshot {
+                order_notional_gbp_pence: 50_000,
+                open_gross_exposure_gbp_pence: 50_000,
+                day_drawdown_bps: 199,
+            }
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        assess(
+            &defaults,
+            ExposureSnapshot {
+                order_notional_gbp_pence: 100,
+                open_gross_exposure_gbp_pence: 0,
+                day_drawdown_bps: 200,
+            }
+        ),
+        Err(RiskReject::DailyDrawdown)
+    );
+}
+
+#[test]
+fn daily_loss_halt_utc_rollover_profit_lock_cost_gate_and_breakers() {
+    let d1 = NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
+    let d2 = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
+    let mut rm = RiskManager::new(
+        RiskLimits::scaffold_defaults(),
+        DailyControlsConfig::default(),
+        d1,
+    );
+    let mut audit = MemoryAuditLog::new();
+    let snap = ExposureSnapshot {
+        order_notional_gbp_pence: 10_000,
+        open_gross_exposure_gbp_pence: 0,
+        day_drawdown_bps: 0,
+    };
+
+    // Cost gate: 100 bps move vs 60 bps round-trip * 2.5 = 150 bps -> rejected.
+    assert!(rm
+        .check_cost_gate(100, 60, "sig-1", &mut audit, "2026-12-12T10:00:00Z")
+        .is_err());
+    assert!(rm
+        .check_cost_gate(160, 60, "sig-2", &mut audit, "2026-12-12T10:00:00Z")
+        .is_ok());
+
+    // -200 bps daily loss halt -> blocks new entries, resets on UTC rollover.
+    rm.update_day_pnl_bps(-200, &mut audit, "2026-12-12T11:00:00Z");
+    assert!(rm.daily_loss_halted);
+    assert!(rm.check_new_entry(snap, 100).is_err());
+    rm.on_utc_date(d2);
+    assert!(!rm.daily_loss_halted);
+    assert!(rm.check_new_entry(snap, 101).is_ok());
+
+    // Profit-lock Mode 1 (+75 bps).
+    rm.update_day_pnl_bps(75, &mut audit, "2026-12-13T12:00:00Z");
+    assert!(rm.profit_locked);
+    assert!(rm.check_new_entry(snap, 102).is_err());
+
+    // Profit-lock Mode 2 (40% giveback from 100 bps peak -> <= 60 bps).
+    let mut rm2 = RiskManager::new(
+        RiskLimits::scaffold_defaults(),
+        DailyControlsConfig {
+            profit_lock: ProfitLockMode::PeakGiveback {
+                min_peak_bps: 50,
+                giveback_pct: 40,
+            },
+            ..DailyControlsConfig::default()
+        },
+        d2,
+    );
+    rm2.update_day_pnl_bps(100, &mut audit, "2026-12-13T12:00:00Z");
+    assert!(!rm2.profit_locked);
+    rm2.update_day_pnl_bps(60, &mut audit, "2026-12-13T12:05:00Z");
+    assert!(rm2.profit_locked);
+
+    // Stale feed & error streak halts.
+    rm2.set_feed_stale(120, &mut audit, "2026-12-13T12:10:00Z");
+    assert!(rm2.stale_feed_halted);
+    for _ in 0..5 {
+        rm2.record_error(&mut audit, "2026-12-13T12:11:00Z");
+    }
+    assert!(rm2.manual_or_error_halted);
+}

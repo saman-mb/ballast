@@ -116,3 +116,213 @@ impl Allowlist {
         self.symbols.contains(symbol)
     }
 }
+
+/// Daily profit-lock mode for soak A/B testing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfitLockMode {
+    /// Stop new entries once day PnL reaches `target_bps` (default +75 bps = +0.75%).
+    FixedTarget { target_bps: i64 },
+    /// Stop new entries after `giveback_pct` (default 40%) giveback from day peak (once peak >= `min_peak_bps`).
+    PeakGiveback {
+        min_peak_bps: i64,
+        giveback_pct: i64,
+    },
+}
+
+/// Configuration for [`RiskManager`] daily consistency controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DailyControlsConfig {
+    pub profit_lock: ProfitLockMode,
+    pub cost_gate_multiplier_tenths: i64, // 25 = 2.5x round-trip cost
+    pub max_error_streak: u32,
+    pub max_orders_per_minute: u32,
+    pub max_orders_per_day: u32,
+    pub stale_feed_halt_seconds: i64,
+}
+
+impl Default for DailyControlsConfig {
+    fn default() -> Self {
+        Self {
+            profit_lock: ProfitLockMode::FixedTarget { target_bps: 75 },
+            cost_gate_multiplier_tenths: 25,
+            max_error_streak: 5,
+            max_orders_per_minute: 6,
+            max_orders_per_day: 40,
+            stale_feed_halt_seconds: 120,
+        }
+    }
+}
+
+/// Stateful Risk Manager v2 enforcing daily loss halts, profit locks,
+/// stale-feed circuit breaker, error-streak halt, order-rate caps, and cost gate.
+#[derive(Debug, Clone)]
+pub struct RiskManager {
+    pub limits: RiskLimits,
+    pub controls: DailyControlsConfig,
+    pub current_utc_date: chrono::NaiveDate,
+    pub daily_loss_halted: bool,
+    pub profit_locked: bool,
+    pub manual_or_error_halted: bool,
+    pub stale_feed_halted: bool,
+    pub day_peak_pnl_bps: i64,
+    pub error_streak: u32,
+    pub orders_today: u32,
+    pub orders_this_minute: u32,
+    pub last_order_minute: i64,
+}
+
+impl RiskManager {
+    #[must_use]
+    pub fn new(
+        limits: RiskLimits,
+        controls: DailyControlsConfig,
+        utc_date: chrono::NaiveDate,
+    ) -> Self {
+        Self {
+            limits,
+            controls,
+            current_utc_date: utc_date,
+            daily_loss_halted: false,
+            profit_locked: false,
+            manual_or_error_halted: false,
+            stale_feed_halted: false,
+            day_peak_pnl_bps: 0,
+            error_streak: 0,
+            orders_today: 0,
+            orders_this_minute: 0,
+            last_order_minute: -1,
+        }
+    }
+
+    /// Roll over to a new UTC date: resets daily loss halt, profit lock, and daily counters,
+    /// while preserving persistent manual/error-streak halts.
+    pub fn on_utc_date(&mut self, new_date: chrono::NaiveDate) {
+        if new_date > self.current_utc_date {
+            self.current_utc_date = new_date;
+            self.daily_loss_halted = false;
+            self.profit_locked = false;
+            self.day_peak_pnl_bps = 0;
+            self.orders_today = 0;
+            self.orders_this_minute = 0;
+        }
+    }
+
+    /// Update daily PnL in bps and evaluate -2% daily loss halt and profit lock.
+    pub fn update_day_pnl_bps(
+        &mut self,
+        day_pnl_bps: i64,
+        audit: &mut crate::audit::MemoryAuditLog,
+        now_utc: &str,
+    ) {
+        if day_pnl_bps > self.day_peak_pnl_bps {
+            self.day_peak_pnl_bps = day_pnl_bps;
+        }
+        if day_pnl_bps <= -self.limits.max_daily_drawdown_bps && !self.daily_loss_halted {
+            self.daily_loss_halted = true;
+            audit.append(crate::audit::AuditEvent::KillSwitch {
+                occurred_at_utc: now_utc.to_owned(),
+                engaged: true,
+                reason: format!("daily loss halt at {day_pnl_bps} bps"),
+            });
+        }
+        let lock_triggered = match self.controls.profit_lock {
+            ProfitLockMode::FixedTarget { target_bps } => day_pnl_bps >= target_bps,
+            ProfitLockMode::PeakGiveback {
+                min_peak_bps,
+                giveback_pct,
+            } => {
+                self.day_peak_pnl_bps >= min_peak_bps
+                    && (self.day_peak_pnl_bps - day_pnl_bps) * 100
+                        >= self.day_peak_pnl_bps * giveback_pct
+            }
+        };
+        if lock_triggered && !self.profit_locked {
+            self.profit_locked = true;
+            audit.append(crate::audit::AuditEvent::KillSwitch {
+                occurred_at_utc: now_utc.to_owned(),
+                engaged: true,
+                reason: format!("daily profit lock triggered at {day_pnl_bps} bps"),
+            });
+        }
+    }
+
+    pub fn record_error(&mut self, audit: &mut crate::audit::MemoryAuditLog, now_utc: &str) {
+        self.error_streak = self.error_streak.saturating_add(1);
+        if self.error_streak >= self.controls.max_error_streak && !self.manual_or_error_halted {
+            self.manual_or_error_halted = true;
+            audit.append(crate::audit::AuditEvent::KillSwitch {
+                occurred_at_utc: now_utc.to_owned(),
+                engaged: true,
+                reason: format!("error streak halt ({})", self.error_streak),
+            });
+        }
+    }
+
+    pub fn set_feed_stale(
+        &mut self,
+        stale_seconds: i64,
+        audit: &mut crate::audit::MemoryAuditLog,
+        now_utc: &str,
+    ) {
+        let should_halt = stale_seconds >= self.controls.stale_feed_halt_seconds;
+        if should_halt && !self.stale_feed_halted {
+            self.stale_feed_halted = true;
+            audit.append(crate::audit::AuditEvent::KillSwitch {
+                occurred_at_utc: now_utc.to_owned(),
+                engaged: true,
+                reason: format!("stale feed circuit breaker ({stale_seconds}s)"),
+            });
+        } else if !should_halt {
+            self.stale_feed_halted = false;
+        }
+    }
+
+    /// Check cost gate: `expected_move_bps * 10 >= multiplier_tenths * round_trip_cost_bps`.
+    pub fn check_cost_gate(
+        &self,
+        expected_move_bps: i64,
+        round_trip_cost_bps: i64,
+        signal_id: &str,
+        audit: &mut crate::audit::MemoryAuditLog,
+        now_utc: &str,
+    ) -> Result<(), &'static str> {
+        if expected_move_bps * 10 < self.controls.cost_gate_multiplier_tenths * round_trip_cost_bps
+        {
+            audit.append(crate::audit::AuditEvent::RiskRejection {
+                signal_id: signal_id.to_owned(),
+                rejected_at_utc: now_utc.to_owned(),
+                code: "cost_gate".to_owned(),
+            });
+            return Err("expected move does not clear cost gate");
+        }
+        Ok(())
+    }
+
+    /// Check whether a new entry is permitted (exits/reductions are always allowed).
+    pub fn check_new_entry(
+        &mut self,
+        snapshot: ExposureSnapshot,
+        unix_minute: i64,
+    ) -> Result<(), &'static str> {
+        if self.manual_or_error_halted
+            || self.daily_loss_halted
+            || self.profit_locked
+            || self.stale_feed_halted
+        {
+            return Err("new entries halted by daily consistency controls");
+        }
+        if unix_minute != self.last_order_minute {
+            self.last_order_minute = unix_minute;
+            self.orders_this_minute = 0;
+        }
+        if self.orders_this_minute >= self.controls.max_orders_per_minute
+            || self.orders_today >= self.controls.max_orders_per_day
+        {
+            return Err("order rate cap exceeded");
+        }
+        assess(&self.limits, snapshot).map_err(|_| "risk ceiling breach")?;
+        self.orders_this_minute += 1;
+        self.orders_today += 1;
+        Ok(())
+    }
+}

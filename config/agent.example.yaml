@@ -1,0 +1,11 @@
+# Agent / Meta-Filter configuration (off by default in Phase 1).
+# Never store raw API keys or secrets in this file.
+# Optional credentials use an environment variable name or macOS Keychain label.
+
+mode: off # off | meta_filter | spool
+base_url: "http://127.0.0.1:8080/v1"
+model: "ballast-qwen4-35b"
+api_key_env: ""
+spool_dir: "agent/spool"
+feature_schema_version: 1
+timeout_ms: 5000

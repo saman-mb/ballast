@@ -29,7 +29,10 @@ The engine is the authority for limits. Prompts, signal rationale, and `suggeste
 
 ## Kill switch
 
-The switch starts engaged, with the reason `scaffold default: trading disabled until an operator clears the kill switch`. Empty reasons are rejected. While it is engaged, signal validation fails before venue and allowlist checks. The daily-drawdown result is a separate `RiskReject` today. Wiring that result into an automatic engage is a paper-engine task, described in `docs/architecture.md`.
+- A daily drawdown at or beyond `max_daily_drawdown_bps` (200 bps = -2%) engages the daily loss halt, blocks new entries, appends an audit event, and auto-resets at the next UTC date boundary.
+- Manual halts and error-streak halts persist across restarts and UTC rollovers.
+- Daily profit lock supports Mode 1 (+0.75% / 75 bps day PnL) and Mode 2 (40% giveback from day peak).
+- Cost gate rejects new entries unless `expected_move_bps >= 2.5 * round_trip_cost_bps`.
 
 ## macOS Keychain
 
