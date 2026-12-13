@@ -1,0 +1,23 @@
+# Per-venue public retail spot maker/taker fee schedules (basis points).
+# Cited public schedules:
+# - Kraken Pro starter tier (<$10k 30d volume): 0.25% maker (25 bps) / 0.40% taker (40 bps)
+# - Coinbase Advanced Intro 1 (<$10k 30d volume): 0.60% maker (60 bps) / 1.20% taker (120 bps)
+# - Binance standard spot (regular user, no BNB discount): 0.10% maker (10 bps) / 0.10% taker (10 bps)
+
+venues:
+  kraken:
+    maker_bps: "25"
+    taker_bps: "40"
+    default_slippage_bps: "5"
+  coinbase_advanced:
+    maker_bps: "60"
+    taker_bps: "120"
+    default_slippage_bps: "8"
+  binance:
+    maker_bps: "10"
+    taker_bps: "10"
+    default_slippage_bps: "5"
+  paper:
+    maker_bps: "25"
+    taker_bps: "40"
+    default_slippage_bps: "5"

@@ -11,6 +11,7 @@ pub mod broker;
 pub mod config;
 pub mod domain;
 pub mod kill_switch;
+pub mod paper_broker;
 pub mod risk;
 pub mod signal;
 pub mod transport;
@@ -24,6 +25,7 @@ pub use broker::{
 pub use config::{load_from_env_file, ConfigError, EngineConfig, TradingMode};
 pub use domain::{BookLevel, CandleInterval, FeedStatus, InstrumentMeta, MarketEvent, Symbol};
 pub use kill_switch::{KillSwitch, KillSwitchError};
+pub use paper_broker::{PaperFill, PaperFillBroker, VenueFeeSchedule};
 pub use risk::{assess, Allowlist, ExposureSnapshot, RiskLimits, RiskReject};
 pub use signal::{validate_signal, Side, Signal, SignalReject, Venue};
 

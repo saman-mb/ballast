@@ -1,0 +1,206 @@
+use ballast_engine::paper_broker::{PaperFillBroker, VenueFeeSchedule};
+use ballast_engine::{
+    BookLevel, Broker, BrokerError, InstrumentMeta, MarketEvent, OrderRequest, OrderStatus,
+    OrderType, Side, Symbol, TimeInForce,
+};
+use chrono::{Duration, TimeZone, Utc};
+use proptest::prelude::*;
+use rust_decimal::Decimal;
+use std::str::FromStr;
+
+#[test]
+fn paper_broker_no_look_ahead_and_l2_market_walk_with_slippage() {
+    let broker = PaperFillBroker::new(
+        "kraken",
+        Decimal::new(100_000, 0),
+        VenueFeeSchedule::default(),
+    );
+    broker.set_latency_ms(0);
+    let sym = Symbol::parse("BTC/USD").unwrap();
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 12, 18, 0, 0).unwrap();
+
+    broker.on_market_event(&MarketEvent::BookSnapshot {
+        symbol: sym.clone(),
+        timestamp: t0,
+        bids: vec![BookLevel {
+            price: Decimal::new(9990, 0),
+            quantity: Decimal::new(10, 0),
+        }],
+        asks: vec![
+            BookLevel {
+                price: Decimal::new(10_000, 0),
+                quantity: Decimal::new(1, 0),
+            },
+            BookLevel {
+                price: Decimal::new(10_100, 0),
+                quantity: Decimal::new(2, 0),
+            },
+        ],
+        sequence: 1,
+    });
+
+    let mut req = OrderRequest::market("cid-1", "BTC/USD", Side::Buy, "2");
+    req.created_at_utc = Some(t0);
+    let ack = broker.submit(&req).unwrap();
+    assert_eq!(ack.status, OrderStatus::Open);
+
+    // Same timestamp as signal candle -> MUST NOT fill (no look-ahead).
+    let fills_same = broker.on_market_event(&MarketEvent::Tick {
+        symbol: sym.clone(),
+        timestamp: t0,
+        bid: Decimal::new(9990, 0),
+        ask: Decimal::new(10_000, 0),
+        last: Decimal::new(10_000, 0),
+    });
+    assert!(fills_same.is_empty());
+
+    // Next tick -> walks 1 @ 10000 + 1 @ 10100 = 10050 VWAP + 5 bps slippage.
+    let fills_next = broker.on_market_event(&MarketEvent::Tick {
+        symbol: sym,
+        timestamp: t0 + Duration::seconds(1),
+        bid: Decimal::new(9990, 0),
+        ask: Decimal::new(10_000, 0),
+        last: Decimal::new(10_000, 0),
+    });
+    assert_eq!(fills_next.len(), 1);
+    assert!(fills_next[0].price > Decimal::new(10_050, 0));
+    assert!(fills_next[0].fee_amount > Decimal::ZERO);
+    assert_eq!(broker.position_qty("BTC/USD"), Decimal::new(2, 0));
+}
+
+#[test]
+fn paper_broker_limit_trade_through_latency_partial_post_only_and_idempotency() {
+    let broker = PaperFillBroker::new(
+        "kraken",
+        Decimal::new(100_000, 0),
+        VenueFeeSchedule::default(),
+    );
+    broker.set_latency_ms(100);
+    let sym = Symbol::parse("BTC/USD").unwrap();
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 12, 18, 0, 0).unwrap();
+
+    broker.on_market_event(&MarketEvent::BookSnapshot {
+        symbol: sym.clone(),
+        timestamp: t0,
+        bids: vec![BookLevel {
+            price: Decimal::new(9990, 0),
+            quantity: Decimal::new(5, 0),
+        }],
+        asks: vec![BookLevel {
+            price: Decimal::new(10_000, 0),
+            quantity: Decimal::new(5, 0),
+        }],
+        sequence: 1,
+    });
+
+    // Post-only crossing ask is rejected.
+    let crossing = OrderRequest {
+        client_order_id: "cid-post-fail".to_owned(),
+        symbol: "BTC/USD".to_owned(),
+        side: Side::Buy,
+        order_type: OrderType::Limit,
+        time_in_force: TimeInForce::Gtc,
+        quantity: "1".to_owned(),
+        limit_price: Some(Decimal::new(10_000, 0)),
+        post_only: true,
+        created_at_utc: Some(t0),
+    };
+    assert!(matches!(
+        broker.submit(&crossing),
+        Err(BrokerError::Rejected(_))
+    ));
+
+    // Valid maker limit at 9995.
+    let maker = OrderRequest {
+        client_order_id: "cid-maker".to_owned(),
+        symbol: "BTC/USD".to_owned(),
+        side: Side::Buy,
+        order_type: OrderType::Limit,
+        time_in_force: TimeInForce::Gtc,
+        quantity: "1".to_owned(),
+        limit_price: Some(Decimal::new(9995, 0)),
+        post_only: true,
+        created_at_utc: Some(t0),
+    };
+    let ack1 = broker.submit(&maker).unwrap();
+    let ack2 = broker.submit(&maker).unwrap();
+    assert_eq!(ack1.broker_order_id, ack2.broker_order_id);
+
+    // Before latency (50ms < 100ms) -> no fill.
+    let early = broker.on_market_event(&MarketEvent::Trade {
+        symbol: sym.clone(),
+        timestamp: t0 + Duration::milliseconds(50),
+        price: Decimal::new(9990, 0),
+        quantity: Decimal::new(1, 0),
+        is_buyer_maker: true,
+    });
+    assert!(early.is_empty());
+
+    // After latency, trade size 1.0 * 0.5 max fraction -> partial fill of 0.5.
+    let partial = broker.on_market_event(&MarketEvent::Trade {
+        symbol: sym,
+        timestamp: t0 + Duration::milliseconds(150),
+        price: Decimal::new(9990, 0),
+        quantity: Decimal::new(1, 0),
+        is_buyer_maker: true,
+    });
+    assert_eq!(partial.len(), 1);
+    assert_eq!(partial[0].quantity, Decimal::new(5, 1));
+    assert!(partial[0].is_maker);
+    assert_eq!(broker.open_orders().unwrap().len(), 1);
+}
+
+#[test]
+fn paper_broker_enforces_instrument_minimums_and_long_only_inventory() {
+    let broker = PaperFillBroker::new(
+        "kraken",
+        Decimal::new(10_000, 0),
+        VenueFeeSchedule::default(),
+    );
+    broker.register_instrument(InstrumentMeta {
+        symbol: Symbol::parse("BTC/USD").unwrap(),
+        order_min: Decimal::from_str("0.001").unwrap(),
+        cost_min: Decimal::new(10, 0),
+        tick_decimals: 1,
+        lot_decimals: 4,
+    });
+
+    let too_small = OrderRequest::market("cid-small", "BTC/USD", Side::Buy, "0.0005");
+    assert!(matches!(
+        broker.submit(&too_small),
+        Err(BrokerError::Rejected(_))
+    ));
+
+    let short_sell = OrderRequest::market("cid-short", "BTC/USD", Side::Sell, "0.01");
+    assert!(matches!(
+        broker.submit(&short_sell),
+        Err(BrokerError::Rejected(_))
+    ));
+}
+
+proptest! {
+    #[test]
+    fn prop_idempotent_submit_and_non_negative_fee_and_inventory(qty_millis in 1u64..100u64) {
+        let broker = PaperFillBroker::new("kraken", Decimal::new(1_000_000, 0), VenueFeeSchedule::default());
+        broker.set_latency_ms(0);
+        let qty = Decimal::new(qty_millis as i64, 3);
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 12, 18, 0, 0).unwrap();
+        let mut req = OrderRequest::market("same-id", "BTC/USD", Side::Buy, qty.to_string());
+        req.created_at_utc = Some(t0);
+
+        let a1 = broker.submit(&req).unwrap();
+        let a2 = broker.submit(&req).unwrap();
+        prop_assert_eq!(a1.broker_order_id, a2.broker_order_id);
+
+        let fills = broker.on_market_event(&MarketEvent::Tick {
+            symbol: Symbol::parse("BTC/USD").unwrap(),
+            timestamp: t0 + Duration::seconds(1),
+            bid: Decimal::new(1000, 0),
+            ask: Decimal::new(1001, 0),
+            last: Decimal::new(1000, 0),
+        });
+        prop_assert_eq!(fills.len(), 1);
+        prop_assert!(fills[0].fee_amount >= Decimal::ZERO);
+        prop_assert!(broker.position_qty("BTC/USD") >= Decimal::ZERO);
+    }
+}
