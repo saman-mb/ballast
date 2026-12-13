@@ -22,7 +22,7 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.83.0
+          toolchain: 1.89.0
           components: rustfmt, clippy
 
       - name: Rust format
@@ -30,6 +30,12 @@ jobs:
 
       - name: Rust clippy
         run: cargo clippy --manifest-path engine/Cargo.toml --all-targets -- -D warnings
+
+      - name: Cargo deny
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: engine/Cargo.toml
+          command-arguments: advisories bans licenses sources
 
       - name: Rust tests
         run: cargo test --manifest-path engine/Cargo.toml --all-targets

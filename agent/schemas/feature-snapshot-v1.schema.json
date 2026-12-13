@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ballast.local/agent/schemas/feature-snapshot-v1.schema.json",
+  "title": "FeatureSnapshotV1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "feature_schema_version",
+    "symbol",
+    "regime",
+    "strategy_id",
+    "candle_close_utc",
+    "spread_bps",
+    "expected_move_bps",
+    "round_trip_cost_bps",
+    "day_pnl_bps",
+    "open_positions"
+  ],
+  "properties": {
+    "feature_schema_version": { "const": 1 },
+    "symbol": { "type": "string", "pattern": "^[A-Z0-9]{1,12}/[A-Z0-9]{1,12}$" },
+    "regime": { "type": "string", "enum": ["trend", "range", "chaos", "illiquid", "stale"] },
+    "strategy_id": { "type": "string", "minLength": 1 },
+    "candle_close_utc": { "type": "string", "format": "date-time" },
+    "spread_bps": { "type": "string" },
+    "expected_move_bps": { "type": "integer" },
+    "round_trip_cost_bps": { "type": "integer" },
+    "day_pnl_bps": { "type": "integer" },
+    "open_positions": { "type": "integer", "minimum": 0 },
+    "indicators": { "type": "object" }
+  }
+}

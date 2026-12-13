@@ -1,0 +1,19 @@
+{
+  "error": [],
+  "result": {
+    "XXBTZUSD": {
+      "wsname": "XBT/USD",
+      "ordermin": "0.0001",
+      "costmin": "0.50",
+      "pair_decimals": 1,
+      "lot_decimals": 8
+    },
+    "XXBTZGBP": {
+      "wsname": "XBT/GBP",
+      "ordermin": "0.0001",
+      "costmin": "0.50",
+      "pair_decimals": 1,
+      "lot_decimals": 8
+    }
+  }
+}

@@ -31,7 +31,7 @@
     },
     "venue": {
       "type": "string",
-      "enum": ["paper", "kraken", "coinbase_advanced"]
+      "enum": ["paper", "kraken", "coinbase_advanced", "binance"]
     },
     "symbol": { "$ref": "#/$defs/symbol" },
     "base_asset": { "$ref": "#/$defs/asset" },

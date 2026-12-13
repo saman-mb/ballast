@@ -1,7 +1,7 @@
 {
   "signal_id": "3f1a6c2e-7b14-4d0a-9c2e-6a1b8d4e0f77",
   "emitted_at": "2026-12-12T18:00:00Z",
-  "source": "cuttle",
+  "source": "strategy",
   "venue": "paper",
   "symbol": "BTC/USD",
   "base_asset": "BTC",

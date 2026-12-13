@@ -24,11 +24,11 @@
     "emitted_at": { "$ref": "#/$defs/timestamp" },
     "source": {
       "type": "string",
-      "enum": ["cuttle", "api"]
+      "enum": ["strategy", "api"]
     },
     "venue": {
       "type": "string",
-      "enum": ["paper", "kraken", "coinbase_advanced"]
+      "enum": ["paper", "kraken", "coinbase_advanced", "binance"]
     },
     "symbol": { "$ref": "#/$defs/symbol" },
     "base_asset": { "$ref": "#/$defs/asset" },

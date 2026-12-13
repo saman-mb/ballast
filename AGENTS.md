@@ -18,11 +18,10 @@ These rules apply to every change in this repository, including agent-assisted e
 
 ## Paper first
 
-- Default mode is paper. `enforce_scaffold_mode` rejects live mode in this scaffold.
-- Do not add exchange HTTP, a real paper fill simulator, or a long-running daemon in a drive-by change. Those are later roadmap phases.
-- `PaperBroker::submit` stays unimplemented until the paper-engine phase.
+- Default mode is paper. `enforce_scaffold_mode` rejects live mode.
+- Phase 1 explicitly authorizes reviewed deliverables for public market-data HTTP/WebSocket adapters, a local `PaperBroker` fill simulator, SQLite paper ledger, and a 24/7 paper-only daemon. Do not add private order-routing endpoints or live credentials.
 - The broker trait must not grow a withdraw, transfer, or key-export method.
-- Leave `RunAtLoad` and `KeepAlive` false in `ops/launchd/dev.ballast.engine.plist` until the binary is a real long-running process. `ops/launchd/install.sh` must not copy a plist or call `launchctl`.
+- Keep `BALLAST_MODE=paper` and no secrets in `ops/launchd/dev.ballast.engine.plist` and `ops/systemd/ballast-engine.service`. `ops/launchd/install.sh` must not copy a plist or call `launchctl`.
 
 ## Secrets
 

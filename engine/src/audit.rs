@@ -3,8 +3,10 @@
 //! SQLite persistence is described in `db/schema.sql` and is not opened here.
 //! Fill events carry the GBP fields a later UK CGT export needs.
 
+use serde::{Deserialize, Serialize};
+
 /// Sterling valuation captured with a fill.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FillEconomics {
     pub filled_at_utc: String,
     pub base_asset: String,
@@ -14,10 +16,12 @@ pub struct FillEconomics {
     pub fee_asset: String,
     pub gbp_value: String,
     pub gbp_fx_rate: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gbp_fx_source: Option<String>,
 }
 
 /// One audit record. Variants match `schemas/audit-event.schema.json`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AuditEvent {
     SignalReceived {
         signal_id: String,
@@ -40,6 +44,11 @@ pub enum AuditEvent {
         occurred_at_utc: String,
         engaged: bool,
         reason: String,
+    },
+    StrategyConfigured {
+        occurred_at_utc: String,
+        strategy_id: String,
+        parameters: String,
     },
 }
 

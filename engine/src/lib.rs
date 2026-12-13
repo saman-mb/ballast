@@ -5,17 +5,37 @@
 
 #![forbid(unsafe_code)]
 
+pub mod adapter;
+pub mod agent_client;
 pub mod audit;
+pub mod backtest;
 pub mod broker;
 pub mod config;
+pub mod domain;
+pub mod indicators;
 pub mod kill_switch;
+pub mod ledger;
+pub mod observability;
+pub mod paper_broker;
+pub mod regime;
+pub mod report;
 pub mod risk;
+pub mod runtime;
 pub mod signal;
+pub mod strategy;
+pub mod transport;
 
+pub use adapter::{AdapterError, AdapterRegistry, Capabilities, MarketDataAdapter, QuotePolicy};
 pub use audit::{AuditEvent, FillEconomics, MemoryAuditLog};
-pub use broker::{Broker, BrokerError, OrderAck, OrderRequest, PaperBroker};
+pub use broker::{
+    Broker, BrokerError, CancelAck, OpenOrder, OrderAck, OrderRequest, OrderStatus, OrderType,
+    PaperBroker, TimeInForce,
+};
 pub use config::{load_from_env_file, ConfigError, EngineConfig, TradingMode};
+pub use domain::{BookLevel, CandleInterval, FeedStatus, InstrumentMeta, MarketEvent, Symbol};
 pub use kill_switch::{KillSwitch, KillSwitchError};
+pub use ledger::{LedgerError, PaperLedger, RecoveredState};
+pub use paper_broker::{PaperFill, PaperFillBroker, VenueFeeSchedule};
 pub use risk::{assess, Allowlist, ExposureSnapshot, RiskLimits, RiskReject};
 pub use signal::{validate_signal, Side, Signal, SignalReject, Venue};
 
@@ -43,13 +63,13 @@ impl std::fmt::Display for ScaffoldReport {
 pub fn run_scaffold() -> ScaffoldReport {
     let mode = TradingMode::scaffold_default();
     let kill_switch = KillSwitch::engaged_by_default();
-    let broker = PaperBroker;
+    let broker = PaperBroker::default();
 
     ScaffoldReport {
         mode,
         kill_switch_engaged: kill_switch.is_engaged(),
         broker_name: broker.name(),
-        submission_implemented: false,
+        submission_implemented: true,
     }
 }
 

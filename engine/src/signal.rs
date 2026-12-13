@@ -7,19 +7,24 @@
 use crate::kill_switch::KillSwitch;
 use crate::risk::Allowlist;
 
+use serde::{Deserialize, Serialize};
+
 /// Buy or sell. The scaffold does not size either side.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Side {
     Buy,
     Sell,
 }
 
 /// Venue named on a signal. Only [`Venue::Paper`] passes validation here.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Venue {
     Paper,
     Kraken,
     CoinbaseAdvanced,
+    Binance,
 }
 
 /// Decision fields copied from a signal document.
@@ -77,5 +82,5 @@ pub fn validate_signal(
 }
 
 fn is_canonical_symbol(symbol: &str) -> bool {
-    !symbol.is_empty() && !symbol.chars().any(char::is_whitespace)
+    crate::domain::Symbol::parse(symbol).is_ok()
 }

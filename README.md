@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/saman-mb/ballast/actions/workflows/ci.yml"><img src="https://github.com/saman-mb/ballast/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-1.83-orange.svg" alt="Rust 1.83"></a>
+  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-1.89-orange.svg" alt="Rust 1.89"></a>
   <img src="https://img.shields.io/badge/status-scaffold-yellow.svg" alt="Status: scaffold">
   <img src="https://img.shields.io/badge/mode-paper--first-blue.svg" alt="Mode: paper-first">
   <img src="https://img.shields.io/badge/market-crypto%2024%2F7-teal.svg" alt="Market: crypto 24/7">
@@ -32,7 +32,7 @@ This repository is the skeleton. The engine binary prints its safe defaults and 
 | Path | Role |
 | --- | --- |
 | `engine/` | Rust crate. Config, risk, signal validation, broker trait, kill switch, in-memory audit log. |
-| `agent/` | Signal-layer placeholder for local `cuttle` or a hosted model API. |
+| `agent/` | Signal-layer contract (`schemas/signal.schema.json`) and optional OpenAI-compatible client docs. |
 | `schemas/` | JSON Schemas for signals, orders, risk config, and audit events. |
 | `config/` | Example env, risk ceilings, and the liquid-pair allowlist. |
 | `ops/launchd/` | macOS launchd template and a non-destructive install stub. |
@@ -43,7 +43,7 @@ This repository is the skeleton. The engine binary prints its safe defaults and 
 
 ## Local setup
 
-Rust is pinned to 1.83.0 in `rust-toolchain.toml`, with rustfmt and clippy. Schema checks need Python 3 and the packages in `tests/requirements.txt`. The secret scan needs the open-source [gitleaks](https://github.com/gitleaks/gitleaks) CLI at 8.30.1 (a binary from the GitHub release; no license key).
+Rust is pinned to 1.89.0 in `rust-toolchain.toml`, with rustfmt and clippy. Schema checks need Python 3 and the packages in `tests/requirements.txt`. The secret scan needs the open-source [gitleaks](https://github.com/gitleaks/gitleaks) CLI at 8.30.1 (a binary from the GitHub release; no license key).
 
 ```sh
 python3 -m pip install -r tests/requirements.txt

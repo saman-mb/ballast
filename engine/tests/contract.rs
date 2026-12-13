@@ -31,7 +31,7 @@ fn scaffold_defaults_to_paper_with_the_kill_switch_engaged() {
     assert_eq!(report.mode, TradingMode::Paper);
     assert!(report.kill_switch_engaged);
     assert_eq!(report.broker_name, "paper");
-    assert!(!report.submission_implemented);
+    assert!(report.submission_implemented);
     assert_eq!(TradingMode::scaffold_default(), TradingMode::Paper);
     assert!(TradingMode::Paper.is_paper());
     assert!(!TradingMode::Live.is_paper());
@@ -79,15 +79,15 @@ fn kill_switch_starts_engaged_and_requires_a_reason_to_change() {
 
 #[test]
 fn paper_broker_does_not_submit_orders() {
-    let broker = PaperBroker;
-    let order = OrderRequest {
-        symbol: "BTC/USD".to_owned(),
-        side: Side::Buy,
-        quantity: "0.001".to_owned(),
-    };
+    let broker = PaperBroker::default();
+    let order = OrderRequest::market("ord-1", "BTC/USD", Side::Buy, "0.001");
 
     assert_eq!(broker.name(), "paper");
-    assert_eq!(broker.submit(&order), Err(BrokerError::NotImplemented));
+    let ack = broker.submit(&order).unwrap();
+    assert_eq!(ack.client_order_id, "ord-1");
+
+    let bad = OrderRequest::market("", "BTC/USD", Side::Buy, "0.001");
+    assert!(matches!(broker.submit(&bad), Err(BrokerError::Rejected(_))));
 }
 
 #[test]
@@ -136,7 +136,7 @@ fn cleared_kill_switch_rejects_symbols_outside_the_allowlist() {
     signal.symbol = "btc/usd".to_owned();
     assert_eq!(
         ballast_engine::validate_signal(&signal, &allowlist, &kill_switch),
-        Err(SignalReject::SymbolNotAllowlisted)
+        Err(SignalReject::InvalidSymbol)
     );
 }
 
@@ -340,6 +340,7 @@ fn memory_audit_log_stores_events_including_gbp_fill_fields() {
             fee_asset: "USD".to_owned(),
             gbp_value: "75.00".to_owned(),
             gbp_fx_rate: "0.79".to_owned(),
+            gbp_fx_source: Some("paper_fx".to_owned()),
         },
     });
     log.append(AuditEvent::KillSwitch {
@@ -361,5 +362,48 @@ fn memory_audit_log_stores_events_including_gbp_fill_fields() {
             assert_eq!(economics.gbp_fx_rate, "0.79");
         }
         other => panic!("expected fill, got {other:?}"),
+    }
+}
+
+#[test]
+fn phase1_direct_dependencies_match_allowlist() {
+    let cargo_toml = include_str!("../Cargo.toml");
+    let approved = [
+        "chrono",
+        "chrono-tz",
+        "clap",
+        "crc32fast",
+        "futures-util",
+        "reqwest",
+        "rusqlite",
+        "rust_decimal",
+        "serde",
+        "serde_json",
+        "serde_yaml",
+        "thiserror",
+        "tokio",
+        "tokio-tungstenite",
+        "tracing",
+        "tracing-subscriber",
+        "uuid",
+    ];
+    let mut in_deps = false;
+    for line in cargo_toml.lines() {
+        let trimmed = line.trim();
+        if trimmed == "[dependencies]" {
+            in_deps = true;
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            in_deps = false;
+            continue;
+        }
+        if in_deps && !trimmed.is_empty() && !trimmed.starts_with('#') {
+            let crate_name = trimmed.split('=').next().unwrap_or("").trim();
+            assert!(
+                approved.contains(&crate_name),
+                "unapproved direct dependency in Cargo.toml: {crate_name}"
+            );
+        }
     }
 }

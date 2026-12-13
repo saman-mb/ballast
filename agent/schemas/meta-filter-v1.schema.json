@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ballast.local/agent/schemas/meta-filter-v1.schema.json",
+  "title": "MetaFilterResponseV1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "feature_schema_version",
+    "action",
+    "size_multiplier",
+    "confidence",
+    "rationale"
+  ],
+  "properties": {
+    "feature_schema_version": { "const": 1 },
+    "action": { "type": "string", "enum": ["approve", "veto", "scale"] },
+    "size_multiplier": { "type": "string" },
+    "confidence": { "type": "string" },
+    "rationale": { "type": "string" }
+  }
+}

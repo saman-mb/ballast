@@ -1,0 +1,17 @@
+[Unit]
+Description=Ballast 24/7 Paper Trading Engine
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=__BALLAST_REPO_ROOT__
+ExecStart=__BALLAST_ENGINE_BIN__ run --db __BALLAST_DATA_DIR__/ballast.sqlite
+Environment=BALLAST_MODE=paper
+Restart=on-failure
+RestartSec=5
+StandardOutput=append:/var/log/ballast/engine.log
+StandardError=append:/var/log/ballast/engine.err.log
+
+[Install]
+WantedBy=multi-user.target

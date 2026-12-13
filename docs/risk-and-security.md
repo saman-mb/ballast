@@ -4,7 +4,7 @@ The engine is the authority for limits. Prompts, signal rationale, and `suggeste
 
 ## Hard-coded ceilings
 
-`RiskLimits::scaffold_defaults` in `engine/src/risk.rs` is the enforced set. `config/risk.example.yaml` repeats the same numbers for operators. The YAML loader is not implemented, so a drift between the file and the constants would not change runtime behavior. `tests/check_schemas.py` checks that the example file still contains these lines, and `scaffold_risk_caps_match_the_documented_defaults` locks the constants.
+`RiskLimits::scaffold_defaults` in `engine/src/risk.rs` is the hard-coded ceiling set. `config/risk.example.yaml` and `config/allowlist.example.yaml` are loaded and enforced fail-closed at startup via `load_risk_limits_yaml` and `load_allowlist_yaml` in `engine/src/config.rs`, which reject any configuration that loosens the hard-coded ceilings. `tests/check_schemas.py` checks that the example file still contains these lines, and `scaffold_risk_caps_match_the_documented_defaults` locks the constants.
 
 | Limit | Value | Rule in `assess` |
 | --- | --- | --- |
@@ -29,7 +29,10 @@ The engine is the authority for limits. Prompts, signal rationale, and `suggeste
 
 ## Kill switch
 
-The switch starts engaged, with the reason `scaffold default: trading disabled until an operator clears the kill switch`. Empty reasons are rejected. While it is engaged, signal validation fails before venue and allowlist checks. The daily-drawdown result is a separate `RiskReject` today. Wiring that result into an automatic engage is a paper-engine task, described in `docs/architecture.md`.
+- A daily drawdown at or beyond `max_daily_drawdown_bps` (200 bps = -2%) engages the daily loss halt, blocks new entries, appends an audit event, and auto-resets at the next UTC date boundary.
+- Manual halts and error-streak halts persist across restarts and UTC rollovers.
+- Daily profit lock supports Mode 1 (+0.75% / 75 bps day PnL) and Mode 2 (40% giveback from day peak).
+- Cost gate rejects new entries unless `expected_move_bps >= 2.5 * round_trip_cost_bps`.
 
 ## macOS Keychain
 
@@ -43,7 +46,7 @@ Rules for that later code:
 
 ## Trade-only keys
 
-When a live phase is reviewed, the Kraken and Coinbase Advanced keys used by the engine are trade-only. Withdrawals are disabled on the key at the exchange. The `Broker` trait has `name` and `submit` only, so the engine has no method that could request a withdrawal even if a key were over-permissioned.
+When a live phase is reviewed, the Kraken and Coinbase Advanced keys used by the engine are trade-only. Withdrawals are disabled on the key at the exchange. The `Broker` trait has `name`, `submit`, `cancel`, and `open_orders` only, so the engine has no method that could request a withdrawal even if a key were over-permissioned.
 
 ## Sub-account ring fence
 

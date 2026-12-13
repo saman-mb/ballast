@@ -13,7 +13,7 @@ echo "template: $PLIST"
 echo
 echo "No files were copied. launchctl was not called."
 echo "Replace __BALLAST_ENGINE_BIN__, __BALLAST_REPO_ROOT__, and __BALLAST_HOME__ before any future install."
-echo "Leave RunAtLoad and KeepAlive false until the engine process stays running."
+echo "Keep BALLAST_MODE=paper and RunAtLoad false; KeepAlive=true supervises the 24/7 paper daemon."
 
 if command -v plutil >/dev/null 2>&1; then
   plutil -lint "$PLIST"

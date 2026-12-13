@@ -8,7 +8,7 @@ Nothing in the scaffold opens the database or sends an alert. Callers can append
 
 | Table | Contents |
 | --- | --- |
-| `signals` | Received signal id, UTC time, source (`cuttle` or `api`), venue, canonical symbol, base and quote assets, side, intent, confidence, horizon, rationale, and the raw JSON. |
+| `signals` | Received signal id, UTC time, source (`strategy` or `api`), venue, canonical symbol, base and quote assets, side, intent, confidence, horizon, rationale, and the raw JSON. |
 | `risk_rejections` | Signal id, UTC time, machine code, and a short detail string. |
 | `orders` | Order id, signal id, UTC time, paper or live mode, venue, symbol, assets, side, type, time in force, quantity, limit price, status. |
 | `fills` | Fill id, order id, UTC time, base and quote assets, quantity, price, fee amount, fee asset, `gbp_value`, `gbp_fx_rate`, optional `gbp_fx_source`. |
@@ -27,6 +27,12 @@ The intended hooks, once a writer exists, are new rows of three kinds:
 A notifier would read those rows and page the operator. It is not implemented. The in-memory variants `AuditEvent::Fill`, `AuditEvent::RiskRejection`, and `AuditEvent::KillSwitch` are the stand-in so the payload is fixed before the transport is.
 
 Logs from a future launchd job go to `~/Library/Logs/ballast/`, outside the repository. `*.log` and `logs/` are gitignored.
+
+## Daily Consistency Report & Health Endpoint
+
+- Structured JSON logs include a `trace_id` linking market event, intent, risk decision, and paper fill.
+- Localhost-only health endpoint (`/health`, `/metrics`) refuses non-loopback bind addresses.
+- UTC-daily consistency reports are emitted in JSON and Markdown (including both UTC and `Europe/London` civil dates).
 
 ## UK CGT export
 

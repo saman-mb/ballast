@@ -1,6 +1,5 @@
-# Scaffold risk file. The engine does not load this file yet.
+# Risk configuration loaded fail-closed by engine/src/config.rs (load_risk_limits_yaml).
 # Enforced defaults live in engine/src/risk.rs (RiskLimits::scaffold_defaults).
-# Keep these values aligned with that function until a loader exists.
 # 500.00 GBP = 50000 pence. 1000.00 GBP = 100000 pence. 200 bps = 2%.
 
 mode: paper

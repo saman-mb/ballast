@@ -8,7 +8,8 @@
     { "$ref": "#/$defs/riskRejection" },
     { "$ref": "#/$defs/orderSubmitted" },
     { "$ref": "#/$defs/fill" },
-    { "$ref": "#/$defs/killSwitch" }
+    { "$ref": "#/$defs/killSwitch" },
+    { "$ref": "#/$defs/strategyConfigured" }
   ],
   "$defs": {
     "uuid": {
@@ -40,7 +41,7 @@
         "event_type": { "const": "signal_received" },
         "occurred_at": { "$ref": "#/$defs/timestamp" },
         "signal_id": { "$ref": "#/$defs/uuid" },
-        "source": { "type": "string", "enum": ["cuttle", "api"] },
+        "source": { "type": "string", "enum": ["strategy", "api"] },
         "symbol": { "$ref": "#/$defs/symbol" }
       }
     },
@@ -124,6 +125,18 @@
         "engaged": { "type": "boolean" },
         "reason": { "type": "string", "minLength": 1, "maxLength": 500 },
         "actor": { "type": "string", "minLength": 1, "maxLength": 64 }
+      }
+    },
+    "strategyConfigured": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["event_id", "event_type", "occurred_at", "strategy_id", "parameters"],
+      "properties": {
+        "event_id": { "$ref": "#/$defs/uuid" },
+        "event_type": { "const": "strategy_configured" },
+        "occurred_at": { "$ref": "#/$defs/timestamp" },
+        "strategy_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "parameters": { "type": "string", "minLength": 1, "maxLength": 500 }
       }
     }
   }

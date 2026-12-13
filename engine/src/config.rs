@@ -1,12 +1,19 @@
-//! Process configuration types.
+//! Process configuration types and fail-closed YAML loaders.
 //!
-//! File and environment loading is not implemented. Callers cannot accidentally
-//! turn on live mode through this module.
+//! Live mode is strictly refused (`ConfigError::LiveModeDisabled`).
 
+use crate::paper_broker::VenueFeeSchedule;
+use crate::risk::{Allowlist, RiskLimits};
+use rust_decimal::prelude::ToPrimitive;
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::str::FromStr;
 
 /// Where the engine is allowed to act.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TradingMode {
     Paper,
     Live,
@@ -34,6 +41,42 @@ impl std::fmt::Display for TradingMode {
     }
 }
 
+/// Agent / Meta-Filter operating mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentMode {
+    #[default]
+    Off,
+    MetaFilter,
+    Spool,
+}
+
+/// Optional OpenAI-compatible or spool agent configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentConfig {
+    pub mode: AgentMode,
+    pub base_url: String,
+    pub model: String,
+    pub api_key_env: String,
+    pub spool_dir: String,
+    pub feature_schema_version: u32,
+    pub timeout_ms: u64,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            mode: AgentMode::Off,
+            base_url: "http://127.0.0.1:8080/v1".to_owned(),
+            model: "ballast-qwen4-35b".to_owned(),
+            api_key_env: String::new(),
+            spool_dir: "agent/spool".to_owned(),
+            feature_schema_version: 1,
+            timeout_ms: 5000,
+        }
+    }
+}
+
 /// In-memory view of engine configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EngineConfig {
@@ -49,21 +92,27 @@ impl EngineConfig {
     }
 }
 
-/// Configuration failures for the scaffold.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Configuration failures.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigError {
     /// `load_from_env_file` is a stub and does not read the path.
     NotImplemented,
-    /// Live trading cannot be selected in this scaffold.
+    /// Live trading cannot be selected in Phase 1.
     LiveModeDisabled,
+    /// Missing, unreadable, or malformed config file.
+    InvalidFile(String),
+    /// Configured risk ceilings are looser than the reviewed defaults.
+    LoosenedLimits(String),
 }
 
 impl std::fmt::Display for ConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::NotImplemented => "config file loading is not implemented",
-            Self::LiveModeDisabled => "live mode is disabled in this scaffold",
-        })
+        match self {
+            Self::NotImplemented => f.write_str("config file loading is not implemented"),
+            Self::LiveModeDisabled => f.write_str("live mode is disabled in this scaffold"),
+            Self::InvalidFile(msg) => write!(f, "invalid config file: {msg}"),
+            Self::LoosenedLimits(msg) => write!(f, "risk limits loosened beyond cap: {msg}"),
+        }
     }
 }
 
@@ -79,4 +128,130 @@ pub fn enforce_scaffold_mode(mode: TradingMode) -> Result<(), ConfigError> {
 /// Placeholder loader. Ignores `path` so a missing file cannot change mode.
 pub fn load_from_env_file(_path: &Path) -> Result<EngineConfig, ConfigError> {
     Err(ConfigError::NotImplemented)
+}
+
+#[derive(Debug, Deserialize)]
+struct RiskYaml {
+    mode: TradingMode,
+    max_position_notional_gbp: String,
+    max_gross_exposure_gbp: String,
+    max_daily_drawdown_bps: i64,
+    kill_switch_engaged_on_start: bool,
+    allowlist_path: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AllowlistYaml {
+    venues: BTreeMap<String, VenuePairsYaml>,
+}
+
+#[derive(Debug, Deserialize)]
+struct VenuePairsYaml {
+    pairs: Vec<PairYaml>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PairYaml {
+    symbol: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct FeesYaml {
+    venues: BTreeMap<String, VenueFeeSchedule>,
+}
+
+/// Fail-closed loader for `config/risk.example.yaml`.
+pub fn load_risk_limits_yaml(path: &Path) -> Result<(RiskLimits, String), ConfigError> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| ConfigError::InvalidFile(format!("{}: {e}", path.display())))?;
+    let parsed: RiskYaml = serde_yaml::from_str(&raw)
+        .map_err(|e| ConfigError::InvalidFile(format!("{}: {e}", path.display())))?;
+
+    enforce_scaffold_mode(parsed.mode)?;
+    if !parsed.kill_switch_engaged_on_start {
+        return Err(ConfigError::LoosenedLimits(
+            "kill_switch_engaged_on_start must be true".to_owned(),
+        ));
+    }
+
+    let pos_gbp = Decimal::from_str(&parsed.max_position_notional_gbp)
+        .map_err(|e| ConfigError::InvalidFile(format!("max_position_notional_gbp: {e}")))?;
+    let gross_gbp = Decimal::from_str(&parsed.max_gross_exposure_gbp)
+        .map_err(|e| ConfigError::InvalidFile(format!("max_gross_exposure_gbp: {e}")))?;
+
+    let pos_scaled = pos_gbp * Decimal::new(100, 0);
+    let gross_scaled = gross_gbp * Decimal::new(100, 0);
+    if !pos_scaled.fract().is_zero() || !gross_scaled.fract().is_zero() {
+        return Err(ConfigError::InvalidFile(
+            "GBP ceilings must be whole pence".to_owned(),
+        ));
+    }
+    let pos_pence = pos_scaled
+        .to_i64()
+        .ok_or_else(|| ConfigError::InvalidFile("invalid position pence".to_owned()))?;
+    let gross_pence = gross_scaled
+        .to_i64()
+        .ok_or_else(|| ConfigError::InvalidFile("invalid gross pence".to_owned()))?;
+
+    let defaults = RiskLimits::scaffold_defaults();
+    if pos_pence > defaults.max_position_notional_gbp_pence
+        || gross_pence > defaults.max_gross_exposure_gbp_pence
+        || parsed.max_daily_drawdown_bps > defaults.max_daily_drawdown_bps
+    {
+        return Err(ConfigError::LoosenedLimits(
+            "configured ceilings exceed reviewed scaffold_defaults".to_owned(),
+        ));
+    }
+
+    Ok((
+        RiskLimits {
+            max_position_notional_gbp_pence: pos_pence,
+            max_gross_exposure_gbp_pence: gross_pence,
+            max_daily_drawdown_bps: parsed.max_daily_drawdown_bps,
+        },
+        parsed.allowlist_path,
+    ))
+}
+
+/// Fail-closed loader for `config/allowlist.example.yaml`.
+pub fn load_allowlist_yaml(path: &Path) -> Result<Allowlist, ConfigError> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| ConfigError::InvalidFile(format!("{}: {e}", path.display())))?;
+    let parsed: AllowlistYaml = serde_yaml::from_str(&raw)
+        .map_err(|e| ConfigError::InvalidFile(format!("{}: {e}", path.display())))?;
+
+    let defaults = Allowlist::example_liquid_crypto();
+    let mut syms = Vec::new();
+    for venue in parsed.venues.values() {
+        for pair in &venue.pairs {
+            if !defaults.contains(&pair.symbol) {
+                return Err(ConfigError::LoosenedLimits(format!(
+                    "symbol {} is outside reviewed allowlist",
+                    pair.symbol
+                )));
+            }
+            syms.push(pair.symbol.clone());
+        }
+    }
+    if syms.is_empty() {
+        return Err(ConfigError::InvalidFile("empty allowlist".to_owned()));
+    }
+    Ok(Allowlist::new(syms))
+}
+
+/// Load per-venue fee schedules from `config/fees.example.yaml`.
+pub fn load_fees_yaml(path: &Path) -> Result<BTreeMap<String, VenueFeeSchedule>, ConfigError> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| ConfigError::InvalidFile(format!("{}: {e}", path.display())))?;
+    let parsed: FeesYaml = serde_yaml::from_str(&raw)
+        .map_err(|e| ConfigError::InvalidFile(format!("{}: {e}", path.display())))?;
+    Ok(parsed.venues)
+}
+
+/// Load `config/agent.example.yaml`.
+pub fn load_agent_config_yaml(path: &Path) -> Result<AgentConfig, ConfigError> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| ConfigError::InvalidFile(format!("{}: {e}", path.display())))?;
+    serde_yaml::from_str(&raw)
+        .map_err(|e| ConfigError::InvalidFile(format!("{}: {e}", path.display())))
 }
