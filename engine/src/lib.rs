@@ -63,7 +63,7 @@ impl std::fmt::Display for ScaffoldReport {
 pub fn run_scaffold() -> ScaffoldReport {
     let mode = TradingMode::scaffold_default();
     let kill_switch = KillSwitch::engaged_by_default();
-    let broker = PaperBroker;
+    let broker = PaperBroker::default();
 
     ScaffoldReport {
         mode,

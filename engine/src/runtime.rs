@@ -291,12 +291,22 @@ pub async fn run_daemon_until_shutdown(
         },
     };
 
-    let ws_handle = tokio::spawn(run_public_ws_loop(
-        ws_cfg,
-        Arc::clone(&adapter),
-        ev_tx,
-        shutdown_rx.clone(),
-    ));
+    let ws_shutdown_rx = shutdown_rx.clone();
+    let ws_handle = spawn_supervised(
+        "market_data_adapter",
+        BackoffPolicy::default(),
+        ws_shutdown_rx.clone(),
+        move || {
+            let ws_cfg = ws_cfg.clone();
+            let adapter = Arc::clone(&adapter);
+            let ev_tx = ev_tx.clone();
+            let srx = ws_shutdown_rx.clone();
+            async move {
+                run_public_ws_loop(ws_cfg, adapter, ev_tx, srx).await;
+                Ok(())
+            }
+        },
+    );
 
     let meta_client = if agent_cfg.mode == AgentMode::MetaFilter {
         OpenAiMetaFilterClient::new(agent_cfg.clone()).ok()
@@ -377,7 +387,12 @@ pub async fn run_daemon_until_shutdown(
                     ] {
                         let open_exp: Decimal = last_prices.iter().map(|(s, p)| brk.position_qty(s) * *p).sum();
                         let equity = brk.quote_cash() + open_exp;
+                        let was_engaged = kill_switch.is_engaged();
                         rm.update_equity(equity, starting_equity, &mut kill_switch, &mut audit, &candle.close_time.to_rfc3339());
+                        if !was_engaged && kill_switch.is_engaged() {
+                            let l = ledger.lock().await;
+                            let _ = l.record_kill_switch(&kill_switch, "risk_manager", &mut audit);
+                        }
                         let pos = brk.position_qty(candle.symbol.as_str());
 
                         if let Some(mut intent) = strat.on_closed_candle(&candle, regime, pos, equity) {

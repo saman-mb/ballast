@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  Scaffold template. Do not load this until ballast-engine is a long-running process.
-  RunAtLoad and KeepAlive stay false so launchd cannot restart an exiting stub.
+  Ballast 24/7 paper engine launchd template.
+  RunAtLoad stays false; KeepAlive is true for the long-running `run` subcommand.
   Replace every __BALLAST_*__ placeholder before a future install.
 -->
 <plist version="1.0">

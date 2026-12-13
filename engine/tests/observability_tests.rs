@@ -76,8 +76,22 @@ fn daily_consistency_report_math_and_markdown_json_rendering() {
     assert_eq!(rep.fee_drag_pct, Decimal::new(25, 0));
     assert_eq!(rep.flat_days, 1);
     assert_eq!(rep.green_days_active_pct, Decimal::new(50, 0));
+    assert!(rep.green_days_active_pct <= Decimal::new(100, 0));
     assert_eq!(rep.longest_red_streak, 1);
     assert_eq!(rep.worst_day_gbp, Decimal::new(-6, 0));
+
+    // Zero-trade positive-unrealized day must NOT inflate green_days_active_pct above 100%.
+    let zero_trade_green = DailyDayInput {
+        unrealized_pnl_gbp: Decimal::new(10, 0),
+        realized_pnl_gbp: Decimal::ZERO,
+        fees_gbp: Decimal::ZERO,
+        slippage_gbp: Decimal::ZERO,
+        trade_count: 0,
+        win_count: 0,
+        ..d1.clone()
+    };
+    let rep_cap = compute_report(&d1, &[d1.clone(), zero_trade_green]);
+    assert_eq!(rep_cap.green_days_active_pct, Decimal::new(100, 0));
 
     let md = render_markdown(&rep);
     assert!(md.contains("2026-12-10 UTC / 2026-12-10 London"));

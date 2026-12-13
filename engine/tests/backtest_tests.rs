@@ -1,4 +1,6 @@
-use ballast_engine::backtest::{run_deterministic_replay, slice_events, WalkForwardSplit};
+use ballast_engine::backtest::{
+    run_deterministic_replay, run_walk_forward, slice_events, BacktestKpis, WalkForwardSplit,
+};
 use ballast_engine::paper_broker::VenueFeeSchedule;
 use ballast_engine::strategy::trend_breakout::{TrendBreakoutConfig, TrendBreakoutStrategy};
 use ballast_engine::{CandleInterval, MarketEvent, Symbol};
@@ -95,4 +97,58 @@ fn replay_is_deterministic_and_walks_forward_without_leakage() {
     );
     assert_eq!(k_is.total_events, is_events.len());
     assert_eq!(k_oos.total_events, oos_events.len());
+
+    // Golden KPI fixture check.
+    let fixture_raw = include_str!("../../backtest/fixtures/sample_market.jsonl");
+    let fixture_events: Vec<MarketEvent> = fixture_raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let mut s_gold = TrendBreakoutStrategy::new(TrendBreakoutConfig {
+        fast_lookback: 4,
+        slow_lookback: 8,
+        adx_period: 4,
+        adx_min: Decimal::new(10, 0),
+        atr_period: 4,
+        ..TrendBreakoutConfig::default()
+    });
+    let (k_gold, _) = run_deterministic_replay(
+        &fixture_events,
+        &mut s_gold,
+        Decimal::new(1000, 0),
+        VenueFeeSchedule::default(),
+    );
+    let expected_gold: BacktestKpis =
+        serde_json::from_str(include_str!("../../backtest/fixtures/golden_kpis.json")).unwrap();
+    assert_eq!(k_gold, expected_gold);
+
+    // True walk-forward with fresh strategy + broker per candidate & OOS leg.
+    let candidates = vec![
+        TrendBreakoutConfig {
+            fast_lookback: 3,
+            slow_lookback: 6,
+            adx_period: 3,
+            adx_min: Decimal::new(10, 0),
+            atr_period: 3,
+            ..TrendBreakoutConfig::default()
+        },
+        TrendBreakoutConfig {
+            fast_lookback: 4,
+            slow_lookback: 8,
+            adx_period: 4,
+            adx_min: Decimal::new(10, 0),
+            atr_period: 4,
+            ..TrendBreakoutConfig::default()
+        },
+    ];
+    let wf = run_walk_forward(
+        &events,
+        split,
+        &candidates,
+        Decimal::new(1000, 0),
+        VenueFeeSchedule::default(),
+        |c| Box::new(TrendBreakoutStrategy::new(c.clone())),
+    );
+    assert!(wf.is_some());
 }

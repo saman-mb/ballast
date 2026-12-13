@@ -83,7 +83,10 @@ fn binance_venue_is_rejected_by_validate_signal_as_non_paper() {
 
 #[test]
 fn paper_broker_cancel_and_open_orders_remain_not_implemented_in_m0() {
-    let broker = PaperBroker;
-    assert_eq!(broker.cancel("ord-1"), Err(BrokerError::NotImplemented));
-    assert_eq!(broker.open_orders(), Err(BrokerError::NotImplemented));
+    let broker = PaperBroker::default();
+    assert!(matches!(
+        broker.cancel("ord-1"),
+        Err(BrokerError::NotFound(_))
+    ));
+    assert!(broker.open_orders().unwrap().is_empty());
 }

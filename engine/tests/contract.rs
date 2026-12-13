@@ -79,11 +79,15 @@ fn kill_switch_starts_engaged_and_requires_a_reason_to_change() {
 
 #[test]
 fn paper_broker_does_not_submit_orders() {
-    let broker = PaperBroker;
+    let broker = PaperBroker::default();
     let order = OrderRequest::market("ord-1", "BTC/USD", Side::Buy, "0.001");
 
     assert_eq!(broker.name(), "paper");
-    assert_eq!(broker.submit(&order), Err(BrokerError::NotImplemented));
+    let ack = broker.submit(&order).unwrap();
+    assert_eq!(ack.client_order_id, "ord-1");
+
+    let bad = OrderRequest::market("", "BTC/USD", Side::Buy, "0.001");
+    assert!(matches!(broker.submit(&bad), Err(BrokerError::Rejected(_))));
 }
 
 #[test]

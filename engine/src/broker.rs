@@ -135,25 +135,39 @@ pub trait Broker {
     fn open_orders(&self) -> Result<Vec<OpenOrder>, BrokerError>;
 }
 
-/// Paper adapter stub. `submit`, `cancel`, and `open_orders` return
-/// [`BrokerError::NotImplemented`] until the paper-broker phase.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct PaperBroker;
+/// Paper broker wrapping [`crate::paper_broker::PaperFillBroker`] with
+/// £1,000 starting paper cash and default retail fee schedule.
+#[derive(Debug)]
+pub struct PaperBroker {
+    inner: crate::paper_broker::PaperFillBroker,
+}
+
+impl Default for PaperBroker {
+    fn default() -> Self {
+        Self {
+            inner: crate::paper_broker::PaperFillBroker::new(
+                "paper",
+                Decimal::new(1000, 0),
+                crate::paper_broker::VenueFeeSchedule::default(),
+            ),
+        }
+    }
+}
 
 impl Broker for PaperBroker {
     fn name(&self) -> &'static str {
-        "paper"
+        self.inner.name()
     }
 
-    fn submit(&self, _order: &OrderRequest) -> Result<OrderAck, BrokerError> {
-        Err(BrokerError::NotImplemented)
+    fn submit(&self, order: &OrderRequest) -> Result<OrderAck, BrokerError> {
+        self.inner.submit(order)
     }
 
-    fn cancel(&self, _broker_order_id: &str) -> Result<CancelAck, BrokerError> {
-        Err(BrokerError::NotImplemented)
+    fn cancel(&self, broker_order_id: &str) -> Result<CancelAck, BrokerError> {
+        self.inner.cancel(broker_order_id)
     }
 
     fn open_orders(&self) -> Result<Vec<OpenOrder>, BrokerError> {
-        Err(BrokerError::NotImplemented)
+        self.inner.open_orders()
     }
 }
