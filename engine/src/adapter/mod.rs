@@ -3,6 +3,7 @@
 //! Adapters are strictly public market-data only. They have no credential,
 //! API key, or order-routing parameters.
 
+pub mod kraken;
 pub mod mock;
 
 use crate::domain::{CandleInterval, InstrumentMeta, MarketEvent, Symbol};
@@ -112,6 +113,10 @@ impl AdapterRegistry {
         reg.register(
             "mock",
             Arc::new(|| Box::new(mock::FixtureMockAdapter::new())),
+        );
+        reg.register(
+            "kraken",
+            Arc::new(|| Box::new(kraken::KrakenAdapter::default())),
         );
         reg
     }
