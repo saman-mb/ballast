@@ -104,7 +104,7 @@ def main() -> None:
         signal,
         {
             **load_json(ROOT / "agent" / "examples" / "signal.example.json"),
-            "source": "cuttle",
+            "source": "external_repo",
         },
         "signal with legacy external source",
     )
