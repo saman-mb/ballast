@@ -2,10 +2,11 @@
 all-features = false
 
 [advisories]
-unmaintained = "workspace"
+unmaintained = "none"
 ignore = []
 
 [licenses]
+private = { ignore = true }
 allow = [
     "MIT",
     "Apache-2.0",
