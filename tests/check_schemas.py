@@ -126,6 +126,11 @@ def main() -> None:
 
     check_risk_yaml_alignment()
     check_allowlist_pairs()
+
+    # Validate versioned agent schemas (kept separate from SCHEMA_FILES).
+    compile_schema(ROOT / "agent" / "schemas" / "feature-snapshot-v1.schema.json")
+    compile_schema(ROOT / "agent" / "schemas" / "meta-filter-v1.schema.json")
+
     print("schema sanity: ok")
 
 

@@ -6,15 +6,19 @@
 #![forbid(unsafe_code)]
 
 pub mod adapter;
+pub mod agent_client;
 pub mod audit;
 pub mod broker;
 pub mod config;
 pub mod domain;
+pub mod indicators;
 pub mod kill_switch;
 pub mod ledger;
 pub mod paper_broker;
+pub mod regime;
 pub mod risk;
 pub mod signal;
+pub mod strategy;
 pub mod transport;
 
 pub use adapter::{AdapterError, AdapterRegistry, Capabilities, MarketDataAdapter, QuotePolicy};
