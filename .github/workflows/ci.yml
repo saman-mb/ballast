@@ -34,7 +34,8 @@ jobs:
       - name: Cargo deny
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          arguments: --manifest-path engine/Cargo.toml check advisories bans licenses sources
+          manifest-path: engine/Cargo.toml
+          arguments: advisories bans licenses sources
 
       - name: Rust tests
         run: cargo test --manifest-path engine/Cargo.toml --all-targets
