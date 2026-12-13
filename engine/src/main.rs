@@ -4,7 +4,11 @@
 
 use ballast_engine::agent_client::OpenAiMetaFilterClient;
 use ballast_engine::config::load_agent_config_yaml;
-use ballast_engine::runtime::{cli_clear, cli_halt, cli_status, run_daemon_until_shutdown};
+use ballast_engine::report::{compute_report, render_markdown};
+use ballast_engine::runtime::{
+    cli_clear, cli_halt, cli_status, run_daemon_until_shutdown, DaemonConfig,
+};
+use ballast_engine::PaperLedger;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use tokio::sync::watch;
@@ -24,6 +28,16 @@ enum Command {
     Run {
         #[arg(long, default_value = "data/ballast.sqlite")]
         db: PathBuf,
+        #[arg(long, default_value = "config/risk.example.yaml")]
+        risk_config: PathBuf,
+        #[arg(long, default_value = "config/fees.example.yaml")]
+        fees_config: PathBuf,
+        #[arg(long, default_value = "config/agent.example.yaml")]
+        agent_config: PathBuf,
+        #[arg(long, default_value = "kraken")]
+        venue: String,
+        #[arg(long)]
+        report_dir: Option<PathBuf>,
     },
     /// Show mode, kill-switch state, and open paper orders.
     Status {
@@ -49,6 +63,22 @@ enum Command {
         #[arg(long, default_value = "config/agent.example.yaml")]
         config: PathBuf,
     },
+    /// Generate a daily consistency report from SQLite.
+    Report {
+        #[arg(long, default_value = "data/ballast.sqlite")]
+        db: PathBuf,
+        #[arg(long, default_value = "strategy_a")]
+        account: String,
+    },
+    /// Print 30-day rollup summary from SQLite.
+    Rollup {
+        #[arg(long, default_value = "data/ballast.sqlite")]
+        db: PathBuf,
+        #[arg(long, default_value = "strategy_a")]
+        account: String,
+        #[arg(long, default_value_t = 30)]
+        days: usize,
+    },
 }
 
 #[tokio::main]
@@ -58,13 +88,41 @@ async fn main() {
         Command::Scaffold => {
             println!("{}", ballast_engine::run_scaffold());
         }
-        Command::Run { db } => {
+        Command::Run {
+            db,
+            risk_config,
+            fees_config,
+            agent_config,
+            venue,
+            report_dir,
+        } => {
             let (tx, rx) = watch::channel(false);
             tokio::spawn(async move {
-                let _ = tokio::signal::ctrl_c().await;
+                #[cfg(unix)]
+                {
+                    use tokio::signal::unix::{signal, SignalKind};
+                    let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = term.recv() => {}
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
                 let _ = tx.send(true);
             });
-            if let Err(err) = run_daemon_until_shutdown(&db, rx).await {
+            let cfg = DaemonConfig {
+                db_path: db,
+                risk_config_path: risk_config,
+                fees_config_path: fees_config,
+                agent_config_path: agent_config,
+                venue,
+                report_dir,
+                ..DaemonConfig::default()
+            };
+            if let Err(err) = run_daemon_until_shutdown(cfg, rx).await {
                 eprintln!("daemon error: {err}");
                 std::process::exit(1);
             }
@@ -112,6 +170,32 @@ async fn main() {
                     eprintln!("check-agent failed: {err}");
                     std::process::exit(1);
                 }
+            }
+        }
+        Command::Report { db, account } => {
+            let ledger = PaperLedger::open(&db).unwrap_or_else(|e| {
+                eprintln!("db error: {e}");
+                std::process::exit(1);
+            });
+            let hist = ledger.load_daily_stats(&account, 30).unwrap_or_default();
+            if let Some(latest) = hist.last() {
+                let rep = compute_report(latest, &hist);
+                println!("{}", render_markdown(&rep));
+            } else {
+                println!("no daily_stats recorded yet for {account}");
+            }
+        }
+        Command::Rollup { db, account, days } => {
+            let ledger = PaperLedger::open(&db).unwrap_or_else(|e| {
+                eprintln!("db error: {e}");
+                std::process::exit(1);
+            });
+            let hist = ledger.load_daily_stats(&account, days).unwrap_or_default();
+            if let Some(latest) = hist.last() {
+                let rep = compute_report(latest, &hist);
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+            } else {
+                println!("no daily_stats recorded yet for {account}");
             }
         }
     }

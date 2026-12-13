@@ -5,6 +5,17 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
+/// Initialize structured JSON tracing (idempotent across tests/restarts).
+pub fn init_json_tracing() {
+    let _ = tracing_subscriber::fmt()
+        .json()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .try_init();
+}
+
 #[derive(Debug, Clone)]
 pub struct ObservabilityConfig {
     pub health_bind: SocketAddr,

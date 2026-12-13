@@ -1,18 +1,35 @@
+#![forbid(unsafe_code)]
+
 use ballast_engine::runtime::{
-    cli_clear, cli_halt, cli_status, run_daemon_until_shutdown, spawn_supervised,
+    cli_clear, cli_halt, cli_status, run_daemon_until_shutdown, spawn_supervised, DaemonConfig,
 };
 use ballast_engine::transport::BackoffPolicy;
 use ballast_engine::{enforce_scaffold_mode, ConfigError, TradingMode};
+use futures_util::StreamExt;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::tempdir;
+use tokio::net::TcpListener;
 use tokio::sync::watch;
+use tokio_tungstenite::accept_async;
 
 #[tokio::test]
 async fn supervisor_restarts_failed_task_and_daemon_flushes_on_shutdown() {
     let dir = tempdir().unwrap();
     let db = dir.path().join("runtime.sqlite");
+    let report_dir = dir.path().join("reports");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            let mut ws = accept_async(stream).await.unwrap();
+            let _ = ws.next().await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    });
 
     let (tx, rx) = watch::channel(false);
     let hits = Arc::new(AtomicUsize::new(0));
@@ -40,17 +57,29 @@ async fn supervisor_restarts_failed_task_and_daemon_flushes_on_shutdown() {
         },
     );
 
+    let cfg = DaemonConfig {
+        db_path: db.clone(),
+        risk_config_path: PathBuf::from("../config/risk.example.yaml"),
+        fees_config_path: PathBuf::from("../config/fees.example.yaml"),
+        agent_config_path: PathBuf::from("../config/agent.example.yaml"),
+        venue: "mock".to_owned(),
+        ws_url_override: Some(format!("ws://{ws_addr}")),
+        health_bind: "127.0.0.1:0".parse().unwrap(),
+        report_dir: Some(report_dir.clone()),
+        ..DaemonConfig::default()
+    };
+
     let daemon = tokio::spawn({
-        let db = db.clone();
         let rx = rx.clone();
-        async move { run_daemon_until_shutdown(&db, rx).await }
+        async move { run_daemon_until_shutdown(cfg, rx).await }
     });
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
     let _ = tx.send(true);
     let _ = handle.await;
     daemon.await.unwrap().unwrap();
     assert!(hits.load(Ordering::SeqCst) >= 2);
+    assert!(report_dir.exists());
 
     // Operator CLI: status, clear (rejects empty), halt.
     assert!(cli_clear(&db, "   ").is_err());

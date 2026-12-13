@@ -112,10 +112,8 @@ impl OpenAiMetaFilterClient {
 
         let mut req = self.http.post(&url).json(&payload);
         if !self.config.api_key_env.is_empty() {
-            if let Ok(key) = std::env::var(&self.config.api_key_env) {
-                if !key.trim().is_empty() {
-                    req = req.bearer_auth(key);
-                }
+            if let Some(key) = resolve_model_key(&self.config.api_key_env) {
+                req = req.bearer_auth(key);
             }
         }
 
@@ -159,6 +157,29 @@ impl OpenAiMetaFilterClient {
         };
         probe_client.evaluate(&snapshot).await
     }
+}
+
+fn resolve_model_key(label: &str) -> Option<String> {
+    if let Ok(val) = std::env::var(label) {
+        if !val.trim().is_empty() {
+            return Some(val);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("security")
+            .args(["find-generic-password", "-s", "ballast", "-a", label, "-w"])
+            .output()
+        {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                if !s.is_empty() {
+                    return Some(s);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Read JSON signal files from `spool_dir` (`mode: spool`).

@@ -1,14 +1,35 @@
 //! 24/7 paper-only runtime supervisor, recovery, and graceful shutdown.
 
+use crate::adapter::AdapterRegistry;
+use crate::agent_client::{FeatureSnapshotV1, MetaFilterAction, OpenAiMetaFilterClient};
 use crate::audit::MemoryAuditLog;
-use crate::config::{enforce_scaffold_mode, ConfigError, TradingMode};
+use crate::config::{
+    enforce_scaffold_mode, load_agent_config_yaml, load_allowlist_yaml, load_fees_yaml,
+    load_risk_limits_yaml, AgentConfig, AgentMode, ConfigError, TradingMode,
+};
+use crate::domain::{CandleInterval, FeedStatus, MarketEvent, Symbol};
+use crate::indicators::OhlcBar;
 use crate::kill_switch::KillSwitch;
 use crate::ledger::PaperLedger;
-use crate::transport::BackoffPolicy;
+use crate::observability::{init_json_tracing, serve_health_endpoint, ObservabilityConfig};
+use crate::paper_broker::PaperFillBroker;
+use crate::regime::RegimeRouter;
+use crate::report::{compute_report, render_markdown, DailyDayInput};
+use crate::risk::{DailyControlsConfig, ProfitLockMode, RiskManager};
+use crate::strategy::range_mean_reversion::RangeMeanReversionStrategy;
+use crate::strategy::trend_breakout::TrendBreakoutStrategy;
+use crate::strategy::{route_intent_to_paper_broker, CandleAggregator, Strategy};
+use crate::transport::{run_public_ws_loop, BackoffPolicy, WsTransportConfig};
+use chrono::Utc;
+use rust_decimal::prelude::ToPrimitive;
+use rust_decimal::Decimal;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
-use std::path::Path;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::{watch, Mutex};
+use std::time::Duration;
+use tokio::sync::{mpsc, watch, Mutex};
 use tokio::task::JoinHandle;
 
 /// Validate `BALLAST_MODE` from environment; live mode is always refused.
@@ -21,6 +42,40 @@ pub fn validate_env_mode() -> Result<TradingMode, ConfigError> {
     {
         "paper" | "" => Ok(TradingMode::Paper),
         _ => enforce_scaffold_mode(TradingMode::Live).map(|()| TradingMode::Paper),
+    }
+}
+
+/// Configuration for the 24/7 supervised paper daemon.
+#[derive(Debug, Clone)]
+pub struct DaemonConfig {
+    pub db_path: PathBuf,
+    pub risk_config_path: PathBuf,
+    pub fees_config_path: PathBuf,
+    pub agent_config_path: PathBuf,
+    pub venue: String,
+    pub ws_url_override: Option<String>,
+    pub health_bind: SocketAddr,
+    pub report_dir: Option<PathBuf>,
+    pub profit_lock_mode: ProfitLockMode,
+    pub symbols: Vec<Symbol>,
+    pub intervals: Vec<CandleInterval>,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            db_path: PathBuf::from("data/ballast.sqlite"),
+            risk_config_path: PathBuf::from("config/risk.example.yaml"),
+            fees_config_path: PathBuf::from("config/fees.example.yaml"),
+            agent_config_path: PathBuf::from("config/agent.example.yaml"),
+            venue: "kraken".to_owned(),
+            ws_url_override: None,
+            health_bind: "127.0.0.1:9100".parse().unwrap(),
+            report_dir: None,
+            profit_lock_mode: ProfitLockMode::FixedTarget { target_bps: 75 },
+            symbols: vec![Symbol::parse("BTC/GBP").unwrap()],
+            intervals: vec![CandleInterval::M5, CandleInterval::H1],
+        }
     }
 }
 
@@ -106,29 +161,375 @@ pub fn cli_clear(db_path: &Path, reason: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-/// Run the paper daemon until `shutdown_rx` becomes `true`.
+/// Run the 24/7 supervised paper daemon until `shutdown_rx` becomes `true`.
 pub async fn run_daemon_until_shutdown(
-    db_path: &Path,
-    shutdown_rx: watch::Receiver<bool>,
+    cfg: DaemonConfig,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let _ = validate_env_mode().map_err(|e| e.to_string())?;
+    init_json_tracing();
+
+    let (limits, allowlist_rel) =
+        load_risk_limits_yaml(&cfg.risk_config_path).map_err(|e| e.to_string())?;
+    let allowlist_path = if Path::new(&allowlist_rel).exists() {
+        PathBuf::from(&allowlist_rel)
+    } else {
+        cfg.risk_config_path
+            .parent()
+            .and_then(|p| p.parent())
+            .map_or_else(
+                || PathBuf::from(&allowlist_rel),
+                |root| root.join(&allowlist_rel),
+            )
+    };
+    let allowlist = load_allowlist_yaml(&allowlist_path).map_err(|e| e.to_string())?;
+    let fees_map = load_fees_yaml(&cfg.fees_config_path).map_err(|e| e.to_string())?;
+    let fee_schedule = fees_map.get(&cfg.venue).cloned().unwrap_or_default();
+    let agent_cfg: AgentConfig = load_agent_config_yaml(&cfg.agent_config_path).unwrap_or_default();
+
+    let obs_cfg = ObservabilityConfig {
+        health_bind: cfg.health_bind,
+        alert_webhook_url: None,
+    };
+    let _health_addr = serve_health_endpoint(obs_cfg, shutdown_rx.clone()).await?;
+
     let ledger = Arc::new(Mutex::new(
-        PaperLedger::open(db_path).map_err(|e| e.to_string())?,
+        PaperLedger::open(&cfg.db_path).map_err(|e| e.to_string())?,
     ));
+    let starting_equity = Decimal::new(1000, 0);
+    let today = Utc::now().date_naive();
+
+    let controls = DailyControlsConfig {
+        profit_lock: cfg.profit_lock_mode,
+        ..DailyControlsConfig::default()
+    };
+
+    let broker_a = Arc::new(PaperFillBroker::new(
+        &cfg.venue,
+        starting_equity,
+        fee_schedule.clone(),
+    ));
+    let broker_b = Arc::new(PaperFillBroker::new(
+        &cfg.venue,
+        starting_equity,
+        fee_schedule.clone(),
+    ));
+    broker_a.set_latency_ms(0);
+    broker_b.set_latency_ms(0);
+
+    let mut rm_a = RiskManager::new(limits, controls, today);
+    let mut rm_b = RiskManager::new(limits, controls, today);
+    let mut kill_switch;
+
     {
         let l = ledger.lock().await;
-        l.ensure_account("strategy_a", rust_decimal::Decimal::new(1000, 0))
+        l.ensure_account("strategy_a", starting_equity)
             .map_err(|e| e.to_string())?;
-        l.ensure_account("strategy_b", rust_decimal::Decimal::new(1000, 0))
+        l.ensure_account("strategy_b", starting_equity)
             .map_err(|e| e.to_string())?;
-        let _ = l.recover().map_err(|e| e.to_string())?;
+        let rec = l.recover().map_err(|e| e.to_string())?;
+        kill_switch = rec.kill_switch;
+
+        let cash_a = rec
+            .accounts
+            .iter()
+            .find(|(id, _)| id == "strategy_a")
+            .map_or(starting_equity, |(_, c)| *c);
+        let cash_b = rec
+            .accounts
+            .iter()
+            .find(|(id, _)| id == "strategy_b")
+            .map_or(starting_equity, |(_, c)| *c);
+        let pos_a: HashMap<String, Decimal> = rec
+            .positions
+            .iter()
+            .filter(|(a, _, _)| a == "strategy_a")
+            .map(|(_, s, q)| (s.clone(), *q))
+            .collect();
+        let pos_b: HashMap<String, Decimal> = rec
+            .positions
+            .iter()
+            .filter(|(a, _, _)| a == "strategy_b")
+            .map(|(_, s, q)| (s.clone(), *q))
+            .collect();
+
+        broker_a.rehydrate(cash_a, pos_a, rec.open_orders.clone(), rec.next_seq);
+        broker_b.rehydrate(cash_b, pos_b, rec.open_orders, rec.next_seq);
+        l.load_risk_state("strategy_a", &mut rm_a)
+            .map_err(|e| e.to_string())?;
+        l.load_risk_state("strategy_b", &mut rm_b)
+            .map_err(|e| e.to_string())?;
     }
 
-    let mut rx = shutdown_rx;
-    while !*rx.borrow() {
-        if rx.changed().await.is_err() {
-            break;
+    let registry = AdapterRegistry::with_builtin();
+    let adapter: Arc<dyn crate::adapter::MarketDataAdapter> = Arc::from(
+        registry
+            .create(&cfg.venue)
+            .ok_or_else(|| format!("unknown adapter: {}", cfg.venue))?,
+    );
+    let subscribe_frames = adapter
+        .subscribe_messages(&cfg.symbols, &cfg.intervals)
+        .map_err(|e| e.to_string())?;
+    let ws_url = cfg
+        .ws_url_override
+        .clone()
+        .unwrap_or_else(|| adapter.ws_url().to_owned());
+
+    let (ev_tx, mut ev_rx) = mpsc::channel::<MarketEvent>(256);
+    let ws_cfg = WsTransportConfig {
+        url: ws_url,
+        subscribe_frames,
+        ping_frame: None,
+        backoff: BackoffPolicy::default(),
+        ping_interval: Duration::from_secs(20),
+        stale_timeout: Duration::from_secs(120),
+        require_book_resync: false,
+        max_session_duration: if cfg.venue == "binance" {
+            Some(Duration::from_secs(24 * 3600))
+        } else {
+            None
+        },
+    };
+
+    let ws_handle = tokio::spawn(run_public_ws_loop(
+        ws_cfg,
+        Arc::clone(&adapter),
+        ev_tx,
+        shutdown_rx.clone(),
+    ));
+
+    let meta_client = if agent_cfg.mode == AgentMode::MetaFilter {
+        OpenAiMetaFilterClient::new(agent_cfg.clone()).ok()
+    } else {
+        None
+    };
+
+    let mut strat_a = TrendBreakoutStrategy::default();
+    let mut strat_b = RangeMeanReversionStrategy::default();
+    let mut router = RegimeRouter::default();
+    let mut bars: Vec<OhlcBar> = Vec::new();
+    let mut last_prices: HashMap<String, Decimal> = HashMap::new();
+    let mut audit = MemoryAuditLog::new();
+    let rt_cost_bps = (fee_schedule.maker_bps * Decimal::TWO)
+        .to_i64()
+        .unwrap_or(50);
+
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            maybe_ev = ev_rx.recv() => {
+                let Some(ev) = maybe_ev else { break; };
+                let trace_id = uuid::Uuid::new_v4().to_string();
+
+                if let MarketEvent::Status { status: FeedStatus::Stale, .. } = &ev {
+                    let now_s = Utc::now().to_rfc3339();
+                    rm_a.set_feed_stale(120, &mut audit, &now_s);
+                    rm_b.set_feed_stale(120, &mut audit, &now_s);
+                    let l = ledger.lock().await;
+                    let _ = l.save_risk_state("strategy_a", &rm_a);
+                    let _ = l.save_risk_state("strategy_b", &rm_b);
+                    continue;
+                }
+
+                // Process fills for both independent £1,000 accounts.
+                for (acct, brk, strat) in [
+                    ("strategy_a", &broker_a, &mut strat_a as &mut dyn Strategy),
+                    ("strategy_b", &broker_b, &mut strat_b as &mut dyn Strategy),
+                ] {
+                    let fills = brk.on_market_event(&ev);
+                    for f in fills {
+                        tracing::info!(trace_id = %trace_id, account = acct, fill_id = %f.fill_id, price = %f.price, qty = %f.quantity, "paper fill");
+                        let pos = brk.position_qty(&f.symbol);
+                        if let Ok(sym) = Symbol::parse(&f.symbol) {
+                            strat.on_fill(&sym, f.side, f.price, pos);
+                        }
+                        let l = ledger.lock().await;
+                        let _ = l.record_fill_idempotent(acct, &f, &mut audit);
+                    }
+                }
+
+                match &ev {
+                    MarketEvent::Tick { symbol, last, .. } => {
+                        last_prices.insert(symbol.as_str().to_owned(), *last);
+                    }
+                    MarketEvent::Trade { symbol, price, .. } => {
+                        last_prices.insert(symbol.as_str().to_owned(), *price);
+                    }
+                    _ => {}
+                }
+
+                if let Some(candle) = CandleAggregator::accept(&ev) {
+                    last_prices.insert(candle.symbol.as_str().to_owned(), candle.close);
+                    let c_date = candle.close_time.date_naive();
+                    rm_a.on_utc_date(c_date);
+                    rm_b.on_utc_date(c_date);
+                    bars.push(candle.as_bar());
+                    let adx_v = crate::indicators::adx(&bars, 14).unwrap_or(Decimal::new(20, 0));
+                    let regime = router.update(adx_v, Decimal::new(50, 0), Decimal::new(5, 0), false);
+
+                    for (acct, brk, rm, strat) in [
+                        ("strategy_a", &broker_a, &mut rm_a, &mut strat_a as &mut dyn Strategy),
+                        ("strategy_b", &broker_b, &mut rm_b, &mut strat_b as &mut dyn Strategy),
+                    ] {
+                        let open_exp: Decimal = last_prices.iter().map(|(s, p)| brk.position_qty(s) * *p).sum();
+                        let equity = brk.quote_cash() + open_exp;
+                        rm.update_equity(equity, starting_equity, &mut kill_switch, &mut audit, &candle.close_time.to_rfc3339());
+                        let pos = brk.position_qty(candle.symbol.as_str());
+
+                        if let Some(mut intent) = strat.on_closed_candle(&candle, regime, pos, equity) {
+                            let snap = FeatureSnapshotV1 {
+                                feature_schema_version: 1,
+                                symbol: candle.symbol.as_str().to_owned(),
+                                regime,
+                                strategy_id: strat.id().to_owned(),
+                                candle_close_utc: candle.close_time.to_rfc3339(),
+                                spread_bps: "5".to_owned(),
+                                expected_move_bps: intent.expected_move_bps,
+                                round_trip_cost_bps: rt_cost_bps,
+                                day_pnl_bps: 0,
+                                open_positions: usize::from(pos > Decimal::ZERO),
+                                indicators: BTreeMap::new(),
+                            };
+                            let snap_json = serde_json::to_string(&snap).unwrap_or_default();
+
+                            let mut vetoed = false;
+                            let mut mf_json: Option<String> = None;
+                            if let Some(client) = &meta_client {
+                                match client.evaluate(&snap).await {
+                                    Ok(resp) => {
+                                        mf_json = serde_json::to_string(&resp).ok();
+                                        match resp.action {
+                                            MetaFilterAction::Veto => vetoed = true,
+                                            MetaFilterAction::Scale => {
+                                                if let Ok(m) = resp.validated_multiplier() {
+                                                    intent.quantity *= m;
+                                                }
+                                            }
+                                            MetaFilterAction::Approve => {}
+                                        }
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(trace_id = %trace_id, error = %err, "meta_filter failed; continuing fail-safe");
+                                    }
+                                }
+                            }
+
+                            {
+                                let l = ledger.lock().await;
+                                let _ = l.record_setup_feature(
+                                    &uuid::Uuid::new_v4().to_string(),
+                                    &intent.intent_id,
+                                    acct,
+                                    1,
+                                    &snap_json,
+                                    mf_json.as_deref(),
+                                );
+                            }
+
+                            if !vetoed && intent.quantity > Decimal::ZERO {
+                                let open_pence = (open_exp * Decimal::new(100, 0)).to_i64().unwrap_or(0).max(0);
+                                let not_pence = (intent.quantity * candle.close * Decimal::new(100, 0)).to_i64().unwrap_or(10_000).max(1);
+                                let dd_bps = rm.max_intraday_drawdown_bps;
+                                match route_intent_to_paper_broker(
+                                    &intent,
+                                    &allowlist,
+                                    &kill_switch,
+                                    rm,
+                                    brk.as_ref(),
+                                    &mut audit,
+                                    rt_cost_bps,
+                                    open_pence,
+                                    not_pence,
+                                    dd_bps,
+                                ) {
+                                    Ok(oid) => {
+                                        tracing::info!(trace_id = %trace_id, account = acct, order_id = %oid, "order accepted");
+                                        let l = ledger.lock().await;
+                                        let _ = l.record_order_accepted_full(
+                                            &intent.intent_id,
+                                            &oid,
+                                            &intent.intent_id,
+                                            acct,
+                                            intent.symbol.as_str(),
+                                            if matches!(intent.kind, crate::strategy::IntentKind::EnterLong) { "buy" } else { "sell" },
+                                            intent.order_type,
+                                            crate::broker::TimeInForce::Gtc,
+                                            intent.quantity,
+                                            intent.limit_price,
+                                            intent.post_only,
+                                            intent.candle_close_utc,
+                                            &mut audit,
+                                        );
+                                        let _ = l.save_risk_state(acct, rm);
+                                    }
+                                    Err(reason) => {
+                                        tracing::info!(trace_id = %trace_id, account = acct, reason = %reason, "intent rejected");
+                                        let l = ledger.lock().await;
+                                        let _ = l.record_risk_rejection(&intent.intent_id, "risk_or_kill_switch", &reason);
+                                        let _ = l.save_risk_state(acct, rm);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
+
+    // Flush final snapshots, daily_stats, and optional JSON/Markdown report on shutdown.
+    {
+        let l = ledger.lock().await;
+        for (acct, brk, rm) in [
+            ("strategy_a", &broker_a, &rm_a),
+            ("strategy_b", &broker_b, &rm_b),
+        ] {
+            let open_exp: Decimal = last_prices
+                .iter()
+                .map(|(s, p)| brk.position_qty(s) * *p)
+                .sum();
+            let eq = brk.quote_cash() + open_exp;
+            let _ = l.record_equity_snapshot(acct, eq);
+            let _ = l.save_risk_state(acct, rm);
+            let day_in = DailyDayInput {
+                utc_date: Utc::now().date_naive(),
+                realized_pnl_gbp: eq - starting_equity,
+                unrealized_pnl_gbp: Decimal::ZERO,
+                gross_edge_gbp: (eq - starting_equity).max(Decimal::ZERO),
+                fees_gbp: brk.fills().iter().map(|f| f.fee_amount).sum(),
+                slippage_gbp: Decimal::ZERO,
+                trade_count: brk.fills().len(),
+                win_count: 0,
+                max_intraday_drawdown_bps: rm.max_intraday_drawdown_bps,
+                cost_gate_rejections: 0,
+                stale_feed_seconds: 0,
+                uptime_seconds: 86_400,
+                halt_events: usize::from(rm.daily_loss_halted || rm.manual_or_error_halted),
+                profit_lock_events: usize::from(rm.profit_locked),
+                regime_seconds: BTreeMap::new(),
+            };
+            let _ =
+                l.upsert_daily_stats(acct, &day_in, starting_equity, eq, rm.day_peak_equity_gbp);
+            if let Some(dir) = &cfg.report_dir {
+                let _ = std::fs::create_dir_all(dir);
+                let hist = l.load_daily_stats(acct, 30).unwrap_or_default();
+                let rep = compute_report(&day_in, &hist);
+                let _ = std::fs::write(
+                    dir.join(format!("{acct}-{}.json", rep.utc_date)),
+                    serde_json::to_string_pretty(&rep).unwrap_or_default(),
+                );
+                let _ = std::fs::write(
+                    dir.join(format!("{acct}-{}.md", rep.utc_date)),
+                    render_markdown(&rep),
+                );
+            }
+        }
+    }
+
+    let _ = ws_handle.await;
     Ok(())
 }

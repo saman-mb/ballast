@@ -65,7 +65,7 @@ Intended behavior once the paper engine exists:
 - An unreadable risk file or a broker error streak engages the switch.
 - An operator clear is an explicit, logged action, and it is paper-only until a reviewed live phase.
 
-The launchd template keeps `RunAtLoad` and `KeepAlive` false. The stub binary exits after printing the report, and a `KeepAlive` job would restart that exit in a loop. `ops/launchd/install.sh` does not load the job.
+The launchd template keeps `RunAtLoad` false and sets `KeepAlive` true for the 24/7 `run` subcommand. `ops/launchd/install.sh` does not copy the plist or call `launchctl`.
 
 ## Strategy and the optional model API
 
@@ -76,6 +76,6 @@ Both sources produce the same schema.
 
 The engine does not read model credentials into the broker path. Signal source is a label on the document (`strategy` or `api`), which the audit log keeps.
 
-## What this scaffold leaves out
+## Phase 1 implemented surface
 
-No exchange client, no SQLite writer, no spool reader, no replay runner, and no launchd install. Those land in the phases in `docs/roadmap.md`.
+The engine includes public market-data adapters (Kraken, Coinbase Advanced, Binance vision), the `PaperFillBroker` simulator, SQLite v2 `PaperLedger` with restart recovery, `RiskManager` v2, Strategy A & B, deterministic replay/walk-forward backtest, and the 24/7 supervised paper daemon. Live mode remains refused (`ConfigError::LiveModeDisabled`).
