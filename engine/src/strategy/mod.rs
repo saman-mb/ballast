@@ -4,6 +4,7 @@
 //! `validate_signal` and `RiskManager` (cost gate + `assess`) before reaching
 //! [`PaperFillBroker`].
 
+pub mod range_mean_reversion;
 pub mod trend_breakout;
 
 use crate::audit::{AuditEvent, MemoryAuditLog};
