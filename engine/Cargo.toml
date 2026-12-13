@@ -2,9 +2,29 @@
 name = "ballast-engine"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.83"
+rust-version = "1.85"
 publish = false
-description = "Deterministic execution and risk engine skeleton for ballast"
+description = "Deterministic execution and risk engine for ballast"
 license = "UNLICENSED"
 
 [dependencies]
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal", "io-util"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rust_decimal = { version = "1.36", features = ["serde-with-str", "maths"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml = "0.9"
+rusqlite = { version = "0.32", features = ["bundled"] }
+chrono = { version = "0.4", features = ["serde", "clock"] }
+chrono-tz = "0.10"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
+crc32fast = "1.4"
+uuid = { version = "1.11", features = ["v4"] }
+clap = { version = "4.5", features = ["derive"] }
+
+[dev-dependencies]
+proptest = "1.5"
+tempfile = "3.14"
