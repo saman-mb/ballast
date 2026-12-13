@@ -138,6 +138,7 @@ pub struct DailyControlsConfig {
     pub max_orders_per_minute: u32,
     pub max_orders_per_day: u32,
     pub stale_feed_halt_seconds: i64,
+    pub max_intraday_drawdown_halt_bps: i64,
 }
 
 impl Default for DailyControlsConfig {
@@ -149,6 +150,7 @@ impl Default for DailyControlsConfig {
             max_orders_per_minute: 6,
             max_orders_per_day: 40,
             stale_feed_halt_seconds: 120,
+            max_intraday_drawdown_halt_bps: 200,
         }
     }
 }
@@ -165,6 +167,8 @@ pub struct RiskManager {
     pub manual_or_error_halted: bool,
     pub stale_feed_halted: bool,
     pub day_peak_pnl_bps: i64,
+    pub day_peak_equity_gbp: rust_decimal::Decimal,
+    pub max_intraday_drawdown_bps: i64,
     pub error_streak: u32,
     pub orders_today: u32,
     pub orders_this_minute: u32,
@@ -187,6 +191,8 @@ impl RiskManager {
             manual_or_error_halted: false,
             stale_feed_halted: false,
             day_peak_pnl_bps: 0,
+            day_peak_equity_gbp: rust_decimal::Decimal::ZERO,
+            max_intraday_drawdown_bps: 0,
             error_streak: 0,
             orders_today: 0,
             orders_this_minute: 0,
@@ -202,6 +208,8 @@ impl RiskManager {
             self.daily_loss_halted = false;
             self.profit_locked = false;
             self.day_peak_pnl_bps = 0;
+            self.day_peak_equity_gbp = rust_decimal::Decimal::ZERO;
+            self.max_intraday_drawdown_bps = 0;
             self.orders_today = 0;
             self.orders_this_minute = 0;
         }
@@ -244,6 +252,10 @@ impl RiskManager {
                 reason: format!("daily profit lock triggered at {day_pnl_bps} bps"),
             });
         }
+    }
+
+    pub fn record_success(&mut self) {
+        self.error_streak = 0;
     }
 
     pub fn record_error(&mut self, audit: &mut crate::audit::MemoryAuditLog, now_utc: &str) {
@@ -320,9 +332,69 @@ impl RiskManager {
         {
             return Err("order rate cap exceeded");
         }
-        assess(&self.limits, snapshot).map_err(|_| "risk ceiling breach")?;
+        assess(&self.limits, snapshot).map_err(|e| match e {
+            RiskReject::DailyDrawdown => {
+                self.daily_loss_halted = true;
+                "daily drawdown is at or beyond the kill threshold"
+            }
+            _ => "risk ceiling breach",
+        })?;
         self.orders_this_minute += 1;
         self.orders_today += 1;
         Ok(())
+    }
+
+    /// Update mark-to-market equity, track peak equity & intraday drawdown, and
+    /// engage daily loss halt / profit lock / KillSwitch on breach.
+    pub fn update_equity(
+        &mut self,
+        current_equity_gbp: rust_decimal::Decimal,
+        starting_equity_gbp: rust_decimal::Decimal,
+        kill_switch: &mut crate::kill_switch::KillSwitch,
+        audit: &mut crate::audit::MemoryAuditLog,
+        now_utc: &str,
+    ) {
+        use rust_decimal::prelude::ToPrimitive;
+        use rust_decimal::Decimal;
+
+        if current_equity_gbp > self.day_peak_equity_gbp {
+            self.day_peak_equity_gbp = current_equity_gbp;
+        }
+        if self.day_peak_equity_gbp > Decimal::ZERO {
+            let dd_bps = ((self.day_peak_equity_gbp - current_equity_gbp)
+                * Decimal::new(10_000, 0)
+                / self.day_peak_equity_gbp)
+                .to_i64()
+                .unwrap_or(0)
+                .max(0);
+            if dd_bps > self.max_intraday_drawdown_bps {
+                self.max_intraday_drawdown_bps = dd_bps;
+            }
+            if dd_bps >= self.controls.max_intraday_drawdown_halt_bps && !self.daily_loss_halted {
+                self.daily_loss_halted = true;
+                let reason = format!("intraday drawdown halt at {dd_bps} bps");
+                if let Ok(ks) = crate::kill_switch::KillSwitch::engage(&reason) {
+                    *kill_switch = ks;
+                }
+                audit.append(crate::audit::AuditEvent::KillSwitch {
+                    occurred_at_utc: now_utc.to_owned(),
+                    engaged: true,
+                    reason,
+                });
+            }
+        }
+        if starting_equity_gbp > Decimal::ZERO {
+            let day_pnl_bps = ((current_equity_gbp - starting_equity_gbp)
+                * Decimal::new(10_000, 0)
+                / starting_equity_gbp)
+                .to_i64()
+                .unwrap_or(0);
+            self.update_day_pnl_bps(day_pnl_bps, audit, now_utc);
+            if self.daily_loss_halted && !kill_switch.is_engaged() {
+                if let Ok(ks) = crate::kill_switch::KillSwitch::engage("daily loss halt") {
+                    *kill_switch = ks;
+                }
+            }
+        }
     }
 }

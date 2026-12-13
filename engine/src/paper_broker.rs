@@ -54,7 +54,7 @@ pub struct PaperFill {
     pub economics: FillEconomics,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RehydratedOrder {
     pub broker_order_id: String,
     pub client_order_id: String,

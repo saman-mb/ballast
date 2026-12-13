@@ -1,5 +1,5 @@
--- Ballast audit log (placeholder).
--- The engine does not open this database yet. Decimal amounts are TEXT so
+-- Ballast audit & paper trading ledger (SQLite schema v2).
+-- The engine opens and migrates this database. Decimal amounts are TEXT so
 -- the log does not store binary floating point. Timestamps are UTC ISO-8601.
 
 PRAGMA foreign_keys = ON;
@@ -62,7 +62,7 @@ CREATE TABLE fills (
   fee_asset TEXT NOT NULL,
   gbp_value TEXT NOT NULL,
   gbp_fx_rate TEXT NOT NULL,
-  gbp_fx_source TEXT,
+  gbp_fx_source TEXT NOT NULL,
   FOREIGN KEY (order_id) REFERENCES orders (order_id)
 );
 
@@ -110,9 +110,29 @@ CREATE TABLE paper_open_orders (
   account_id TEXT NOT NULL,
   symbol TEXT NOT NULL,
   side TEXT NOT NULL,
+  order_type TEXT NOT NULL DEFAULT 'market',
+  time_in_force TEXT NOT NULL DEFAULT 'ioc',
   quantity TEXT NOT NULL,
   filled_quantity TEXT NOT NULL,
+  limit_price TEXT,
+  post_only INTEGER NOT NULL DEFAULT 0,
+  created_at_utc TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL,
+  updated_at_utc TEXT NOT NULL
+);
+
+CREATE TABLE risk_state (
+  account_id TEXT PRIMARY KEY,
+  utc_date TEXT NOT NULL,
+  daily_loss_halted INTEGER NOT NULL,
+  profit_locked INTEGER NOT NULL,
+  manual_or_error_halted INTEGER NOT NULL,
+  stale_feed_halted INTEGER NOT NULL,
+  day_peak_pnl_bps INTEGER NOT NULL,
+  day_peak_equity_gbp TEXT NOT NULL,
+  max_intraday_drawdown_bps INTEGER NOT NULL,
+  error_streak INTEGER NOT NULL,
+  orders_today INTEGER NOT NULL,
   updated_at_utc TEXT NOT NULL
 );
 

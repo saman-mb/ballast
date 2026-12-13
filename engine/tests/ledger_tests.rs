@@ -116,6 +116,9 @@ fn kill_mid_order_restart_recovery_and_idempotent_fill() {
     assert!(after.open_order_ids.is_empty());
     assert_eq!(after.positions.len(), 1);
     assert_eq!(after.positions[0].2, Decimal::new(1, 2));
+    // Cash updated from 1000.00 - (0.01 * 50000) - 1.25 = 498.75.
+    assert_eq!(after.accounts[0].1, Decimal::new(49875, 2));
+    assert!(after.next_seq >= 2);
 
     // Risk checks still use integer pence.
     assert_eq!(

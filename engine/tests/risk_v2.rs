@@ -133,11 +133,41 @@ fn daily_loss_halt_utc_rollover_profit_lock_cost_gate_and_breakers() {
     rm2.update_day_pnl_bps(60, &mut audit, "2026-12-13T12:05:00Z");
     assert!(rm2.profit_locked);
 
-    // Stale feed & error streak halts.
+    // Stale feed & error streak halts (record_success resets streak).
     rm2.set_feed_stale(120, &mut audit, "2026-12-13T12:10:00Z");
     assert!(rm2.stale_feed_halted);
-    for _ in 0..5 {
+    for _ in 0..4 {
         rm2.record_error(&mut audit, "2026-12-13T12:11:00Z");
     }
+    assert!(!rm2.manual_or_error_halted);
+    rm2.record_success();
+    assert_eq!(rm2.error_streak, 0);
+    for _ in 0..5 {
+        rm2.record_error(&mut audit, "2026-12-13T12:12:00Z");
+    }
     assert!(rm2.manual_or_error_halted);
+
+    // Intraday drawdown guard engages KillSwitch.
+    let mut rm3 = RiskManager::new(
+        RiskLimits::scaffold_defaults(),
+        DailyControlsConfig::default(),
+        d2,
+    );
+    let mut ks = KillSwitch::clear("active").unwrap();
+    rm3.update_equity(
+        rust_decimal::Decimal::new(1000, 0),
+        rust_decimal::Decimal::new(1000, 0),
+        &mut ks,
+        &mut audit,
+        "2026-12-13T12:00:00Z",
+    );
+    rm3.update_equity(
+        rust_decimal::Decimal::new(979, 0),
+        rust_decimal::Decimal::new(1000, 0),
+        &mut ks,
+        &mut audit,
+        "2026-12-13T12:05:00Z",
+    );
+    assert!(rm3.daily_loss_halted);
+    assert!(ks.is_engaged());
 }

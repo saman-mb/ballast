@@ -5,10 +5,16 @@
 //! A freshly initialized database starts with the kill switch engaged.
 
 use crate::audit::{AuditEvent, MemoryAuditLog};
+use crate::broker::{OrderStatus, OrderType, TimeInForce};
 use crate::kill_switch::KillSwitch;
-use crate::paper_broker::PaperFill;
+use crate::paper_broker::{PaperFill, RehydratedOrder};
+use crate::report::DailyDayInput;
+use crate::risk::RiskManager;
+use crate::signal::Side;
+use chrono::{DateTime, NaiveDate, Utc};
 use rusqlite::{params, Connection};
 use rust_decimal::Decimal;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::str::FromStr;
 
@@ -47,6 +53,8 @@ pub struct RecoveredState {
     pub accounts: Vec<(String, Decimal)>,
     pub positions: Vec<(String, String, Decimal)>,
     pub open_order_ids: Vec<String>,
+    pub open_orders: Vec<RehydratedOrder>,
+    pub next_seq: u64,
     pub fill_count: usize,
 }
 
@@ -78,7 +86,6 @@ impl PaperLedger {
             migrate_v1_to_v2(&conn)?;
         }
 
-        // Ensure fresh DB starts with an engaged kill switch if no events exist.
         let ks_count: i64 =
             conn.query_row("SELECT COUNT(*) FROM kill_switch_events", [], |r| r.get(0))?;
         if ks_count == 0 {
@@ -158,10 +165,54 @@ impl PaperLedger {
         qty: Decimal,
         audit: &mut MemoryAuditLog,
     ) -> Result<(), LedgerError> {
-        let now = chrono::Utc::now().to_rfc3339();
+        self.record_order_accepted_full(
+            signal_id,
+            order_id,
+            client_order_id,
+            account_id,
+            symbol,
+            side,
+            OrderType::Market,
+            TimeInForce::Ioc,
+            qty,
+            None,
+            false,
+            Utc::now(),
+            audit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_order_accepted_full(
+        &self,
+        signal_id: &str,
+        order_id: &str,
+        client_order_id: &str,
+        account_id: &str,
+        symbol: &str,
+        side: &str,
+        order_type: OrderType,
+        time_in_force: TimeInForce,
+        qty: Decimal,
+        limit_price: Option<Decimal>,
+        post_only: bool,
+        created_at: DateTime<Utc>,
+        audit: &mut MemoryAuditLog,
+    ) -> Result<(), LedgerError> {
+        let now = created_at.to_rfc3339();
         let parts: Vec<&str> = symbol.split('/').collect();
         let base = parts.first().copied().unwrap_or("BTC");
         let quote = parts.get(1).copied().unwrap_or("USD");
+        let ot_str = match order_type {
+            OrderType::Market => "market",
+            OrderType::Limit => "limit",
+        };
+        let tif_str = match time_in_force {
+            TimeInForce::Gtc => "gtc",
+            TimeInForce::Ioc => "ioc",
+            TimeInForce::Fok => "fok",
+        };
+        let lp_str = limit_price.map(|p| p.to_string());
 
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
@@ -171,13 +222,13 @@ impl PaperLedger {
         )?;
         tx.execute(
             "INSERT OR IGNORE INTO orders (order_id, signal_id, created_at_utc, mode, venue, symbol, base_asset, quote_asset, side, order_type, time_in_force, quantity, limit_price, status)
-             VALUES (?1, ?2, ?3, 'paper', 'paper', ?4, ?5, ?6, ?7, 'market', 'ioc', ?8, NULL, 'open')",
-            params![order_id, signal_id, now, symbol, base, quote, side, qty.to_string()],
+             VALUES (?1, ?2, ?3, 'paper', 'paper', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'open')",
+            params![order_id, signal_id, now, symbol, base, quote, side, ot_str, tif_str, qty.to_string(), lp_str],
         )?;
         tx.execute(
-            "INSERT OR IGNORE INTO paper_open_orders (order_id, client_order_id, account_id, symbol, side, quantity, filled_quantity, status, updated_at_utc)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, '0', 'open', ?7)",
-            params![order_id, client_order_id, account_id, symbol, side, qty.to_string(), now],
+            "INSERT OR IGNORE INTO paper_open_orders (order_id, client_order_id, account_id, symbol, side, order_type, time_in_force, quantity, filled_quantity, limit_price, post_only, created_at_utc, status, updated_at_utc)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '0', ?9, ?10, ?11, 'open', ?11)",
+            params![order_id, client_order_id, account_id, symbol, side, ot_str, tif_str, qty.to_string(), lp_str, i32::from(post_only), now],
         )?;
         tx.commit()?;
 
@@ -188,7 +239,49 @@ impl PaperLedger {
         Ok(())
     }
 
-    /// Idempotently record a paper fill and update position + order status in one transaction.
+    pub fn record_order_cancelled(&self, order_id: &str) -> Result<(), LedgerError> {
+        let now = Utc::now().to_rfc3339();
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE paper_open_orders SET status = 'cancelled', updated_at_utc = ?2 WHERE order_id = ?1",
+            params![order_id, now],
+        )?;
+        tx.execute(
+            "UPDATE orders SET status = 'cancelled' WHERE order_id = ?1",
+            params![order_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn record_risk_rejection(
+        &self,
+        signal_id: &str,
+        code: &str,
+        detail: &str,
+    ) -> Result<(), LedgerError> {
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "INSERT OR IGNORE INTO signals (signal_id, received_at_utc, source, venue, symbol, base_asset, quote_asset, side, intent, confidence, horizon, rationale, raw_json)
+             VALUES (?1, ?2, 'strategy', 'paper', 'BTC/GBP', 'BTC', 'GBP', 'buy', 'enter', '1.0', 'intraday', 'rejected', '{}')",
+            params![signal_id, now],
+        )?;
+        self.conn.execute(
+            "INSERT INTO risk_rejections (rejection_id, signal_id, rejected_at_utc, code, detail)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                uuid::Uuid::new_v4().to_string(),
+                signal_id,
+                now,
+                code,
+                detail
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Idempotently record a paper fill and atomically update cash, balances,
+    /// position, and partial/full order status.
     pub fn record_fill_idempotent(
         &self,
         account_id: &str,
@@ -205,13 +298,14 @@ impl PaperLedger {
             return Ok(false);
         }
 
+        let ts_str = fill.filled_at_utc.to_rfc3339();
         tx.execute(
             "INSERT INTO fills (fill_id, order_id, filled_at_utc, base_asset, quote_asset, quantity, price, fee_amount, fee_asset, gbp_value, gbp_fx_rate, gbp_fx_source)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'paper_fx')",
             params![
                 fill.fill_id,
                 fill.broker_order_id,
-                fill.filled_at_utc.to_rfc3339(),
+                ts_str,
                 fill.economics.base_asset,
                 fill.economics.quote_asset,
                 fill.quantity.to_string(),
@@ -223,39 +317,92 @@ impl PaperLedger {
             ],
         )?;
 
-        let cur_qty_str: Option<String> = tx
+        // Update cash_gbp on paper_accounts.
+        let cash_str: String = tx.query_row(
+            "SELECT cash_gbp FROM paper_accounts WHERE account_id = ?1",
+            params![account_id],
+            |r| r.get(0),
+        )?;
+        let cur_cash =
+            Decimal::from_str(&cash_str).map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?;
+        let notional = fill.quantity * fill.price;
+        let new_cash = match fill.side {
+            Side::Buy => cur_cash - notional - fill.fee_amount,
+            Side::Sell => cur_cash + notional - fill.fee_amount,
+        };
+        tx.execute(
+            "UPDATE paper_accounts SET cash_gbp = ?2, updated_at_utc = ?3 WHERE account_id = ?1",
+            params![account_id, new_cash.to_string(), ts_str],
+        )?;
+        tx.execute(
+            "INSERT INTO paper_balances (account_id, asset, available) VALUES (?1, ?2, ?3)
+             ON CONFLICT(account_id, asset) DO UPDATE SET available = excluded.available",
+            params![account_id, fill.economics.quote_asset, new_cash.to_string()],
+        )?;
+
+        // Update position.
+        let cur_pos: Option<(String, String)> = tx
             .query_row(
-                "SELECT quantity FROM paper_positions WHERE account_id = ?1 AND symbol = ?2",
+                "SELECT quantity, avg_entry_price FROM paper_positions WHERE account_id = ?1 AND symbol = ?2",
                 params![account_id, fill.symbol],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .ok();
-        let cur_qty = cur_qty_str
-            .as_deref()
-            .map(Decimal::from_str)
-            .transpose()
-            .map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?
-            .unwrap_or(Decimal::ZERO);
-        let new_qty = match fill.side {
-            crate::signal::Side::Buy => cur_qty + fill.quantity,
-            crate::signal::Side::Sell => (cur_qty - fill.quantity).max(Decimal::ZERO),
+        let (cur_qty, cur_avg) = match cur_pos {
+            Some((q, p)) => (
+                Decimal::from_str(&q).map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?,
+                Decimal::from_str(&p).map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?,
+            ),
+            None => (Decimal::ZERO, Decimal::ZERO),
+        };
+        let (new_qty, new_avg) = match fill.side {
+            Side::Buy => {
+                let total_q = cur_qty + fill.quantity;
+                let avg = if total_q > Decimal::ZERO {
+                    ((cur_qty * cur_avg) + (fill.quantity * fill.price)) / total_q
+                } else {
+                    Decimal::ZERO
+                };
+                (total_q, avg)
+            }
+            Side::Sell => ((cur_qty - fill.quantity).max(Decimal::ZERO), cur_avg),
         };
         tx.execute(
             "INSERT INTO paper_positions (account_id, symbol, quantity, avg_entry_price, updated_at_utc)
              VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(account_id, symbol) DO UPDATE SET quantity = excluded.quantity, updated_at_utc = excluded.updated_at_utc",
-            params![
-                account_id,
-                fill.symbol,
-                new_qty.to_string(),
-                fill.price.to_string(),
-                fill.filled_at_utc.to_rfc3339(),
-            ],
+             ON CONFLICT(account_id, symbol) DO UPDATE SET quantity = excluded.quantity, avg_entry_price = excluded.avg_entry_price, updated_at_utc = excluded.updated_at_utc",
+            params![account_id, fill.symbol, new_qty.to_string(), new_avg.to_string(), ts_str],
+        )?;
+        tx.execute(
+            "INSERT INTO paper_balances (account_id, asset, available) VALUES (?1, ?2, ?3)
+             ON CONFLICT(account_id, asset) DO UPDATE SET available = excluded.available",
+            params![account_id, fill.economics.base_asset, new_qty.to_string()],
         )?;
 
+        // Update partial vs full order status.
+        let (ord_qty_s, cur_filled_s): (String, String) = tx.query_row(
+            "SELECT quantity, filled_quantity FROM paper_open_orders WHERE order_id = ?1",
+            params![fill.broker_order_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let ord_qty = Decimal::from_str(&ord_qty_s)
+            .map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?;
+        let cur_filled = Decimal::from_str(&cur_filled_s)
+            .map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?;
+        let new_filled = cur_filled + fill.quantity;
+        let new_status = if new_filled >= ord_qty {
+            "filled"
+        } else {
+            "partially_filled"
+        };
+
         tx.execute(
-            "UPDATE paper_open_orders SET status = 'filled', filled_quantity = quantity, updated_at_utc = ?2 WHERE order_id = ?1",
-            params![fill.broker_order_id, fill.filled_at_utc.to_rfc3339()],
+            "UPDATE paper_open_orders SET status = ?2, filled_quantity = ?3, updated_at_utc = ?4 WHERE order_id = ?1",
+            params![fill.broker_order_id, new_status, new_filled.to_string(), ts_str],
+        )?;
+        tx.execute(
+            "UPDATE orders SET status = ?2 WHERE order_id = ?1",
+            params![fill.broker_order_id, new_status],
         )?;
         tx.commit()?;
 
@@ -264,6 +411,235 @@ impl PaperLedger {
             economics: fill.economics.clone(),
         });
         Ok(true)
+    }
+
+    pub fn record_equity_snapshot(
+        &self,
+        account_id: &str,
+        equity_gbp: Decimal,
+    ) -> Result<(), LedgerError> {
+        self.conn.execute(
+            "INSERT INTO equity_snapshots (snapshot_id, account_id, recorded_at_utc, equity_gbp)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                uuid::Uuid::new_v4().to_string(),
+                account_id,
+                Utc::now().to_rfc3339(),
+                equity_gbp.to_string(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_daily_stats(
+        &self,
+        account_id: &str,
+        day: &DailyDayInput,
+        starting_equity_gbp: Decimal,
+        ending_equity_gbp: Decimal,
+        peak_equity_gbp: Decimal,
+    ) -> Result<(), LedgerError> {
+        let regime_json =
+            serde_json::to_string(&day.regime_seconds).unwrap_or_else(|_| "{}".to_owned());
+        self.conn.execute(
+            "INSERT INTO daily_stats (
+                utc_date, account_id, starting_equity_gbp, ending_equity_gbp, peak_equity_gbp,
+                realized_pnl_gbp, unrealized_pnl_gbp, gross_edge_gbp, fees_gbp, slippage_gbp,
+                net_pnl_gbp, trade_count, win_count, max_intraday_drawdown_bps, cost_gate_rejections,
+                stale_feed_seconds, uptime_seconds, halt_count, profit_lock_count, regime_seconds_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+             ON CONFLICT(utc_date, account_id) DO UPDATE SET
+                ending_equity_gbp = excluded.ending_equity_gbp,
+                peak_equity_gbp = excluded.peak_equity_gbp,
+                realized_pnl_gbp = excluded.realized_pnl_gbp,
+                unrealized_pnl_gbp = excluded.unrealized_pnl_gbp,
+                gross_edge_gbp = excluded.gross_edge_gbp,
+                fees_gbp = excluded.fees_gbp,
+                slippage_gbp = excluded.slippage_gbp,
+                net_pnl_gbp = excluded.net_pnl_gbp,
+                trade_count = excluded.trade_count,
+                win_count = excluded.win_count,
+                max_intraday_drawdown_bps = excluded.max_intraday_drawdown_bps,
+                cost_gate_rejections = excluded.cost_gate_rejections,
+                stale_feed_seconds = excluded.stale_feed_seconds,
+                uptime_seconds = excluded.uptime_seconds,
+                halt_count = excluded.halt_count,
+                profit_lock_count = excluded.profit_lock_count,
+                regime_seconds_json = excluded.regime_seconds_json",
+            params![
+                day.utc_date.to_string(),
+                account_id,
+                starting_equity_gbp.to_string(),
+                ending_equity_gbp.to_string(),
+                peak_equity_gbp.to_string(),
+                day.realized_pnl_gbp.to_string(),
+                day.unrealized_pnl_gbp.to_string(),
+                day.gross_edge_gbp.to_string(),
+                day.fees_gbp.to_string(),
+                day.slippage_gbp.to_string(),
+                day.net_pnl_gbp().to_string(),
+                day.trade_count as i64,
+                day.win_count as i64,
+                day.max_intraday_drawdown_bps,
+                day.cost_gate_rejections as i64,
+                day.stale_feed_seconds as i64,
+                day.uptime_seconds as i64,
+                day.halt_events as i64,
+                day.profit_lock_events as i64,
+                regime_json,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_daily_stats(
+        &self,
+        account_id: &str,
+        limit_days: usize,
+    ) -> Result<Vec<DailyDayInput>, LedgerError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT utc_date, realized_pnl_gbp, unrealized_pnl_gbp, gross_edge_gbp, fees_gbp,
+                    slippage_gbp, trade_count, win_count, max_intraday_drawdown_bps,
+                    cost_gate_rejections, stale_feed_seconds, uptime_seconds, halt_count,
+                    profit_lock_count, regime_seconds_json
+             FROM daily_stats WHERE account_id = ?1 ORDER BY utc_date ASC LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![account_id, limit_days as i64], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, i64>(8)?,
+                    r.get::<_, i64>(9)?,
+                    r.get::<_, i64>(10)?,
+                    r.get::<_, i64>(11)?,
+                    r.get::<_, i64>(12)?,
+                    r.get::<_, i64>(13)?,
+                    r.get::<_, String>(14)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for (d, rp, up, ge, fees, slip, tc, wc, dd, cg, sf, up_s, hc, plc, reg_j) in rows {
+            let utc_date = NaiveDate::parse_from_str(&d, "%Y-%m-%d")
+                .map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?;
+            let regime_seconds: BTreeMap<String, u64> =
+                serde_json::from_str(&reg_j).unwrap_or_default();
+            out.push(DailyDayInput {
+                utc_date,
+                realized_pnl_gbp: Decimal::from_str(&rp)
+                    .map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?,
+                unrealized_pnl_gbp: Decimal::from_str(&up)
+                    .map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?,
+                gross_edge_gbp: Decimal::from_str(&ge)
+                    .map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?,
+                fees_gbp: Decimal::from_str(&fees)
+                    .map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?,
+                slippage_gbp: Decimal::from_str(&slip)
+                    .map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?,
+                trade_count: tc.max(0) as usize,
+                win_count: wc.max(0) as usize,
+                max_intraday_drawdown_bps: dd,
+                cost_gate_rejections: cg.max(0) as usize,
+                stale_feed_seconds: sf.max(0) as u64,
+                uptime_seconds: up_s.max(0) as u64,
+                halt_events: hc.max(0) as usize,
+                profit_lock_events: plc.max(0) as usize,
+                regime_seconds,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn save_risk_state(&self, account_id: &str, rm: &RiskManager) -> Result<(), LedgerError> {
+        self.conn.execute(
+            "INSERT INTO risk_state (
+                account_id, utc_date, daily_loss_halted, profit_locked, manual_or_error_halted,
+                stale_feed_halted, day_peak_pnl_bps, day_peak_equity_gbp, max_intraday_drawdown_bps,
+                error_streak, orders_today, updated_at_utc
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(account_id) DO UPDATE SET
+                utc_date = excluded.utc_date,
+                daily_loss_halted = excluded.daily_loss_halted,
+                profit_locked = excluded.profit_locked,
+                manual_or_error_halted = excluded.manual_or_error_halted,
+                stale_feed_halted = excluded.stale_feed_halted,
+                day_peak_pnl_bps = excluded.day_peak_pnl_bps,
+                day_peak_equity_gbp = excluded.day_peak_equity_gbp,
+                max_intraday_drawdown_bps = excluded.max_intraday_drawdown_bps,
+                error_streak = excluded.error_streak,
+                orders_today = excluded.orders_today,
+                updated_at_utc = excluded.updated_at_utc",
+            params![
+                account_id,
+                rm.current_utc_date.to_string(),
+                i32::from(rm.daily_loss_halted),
+                i32::from(rm.profit_locked),
+                i32::from(rm.manual_or_error_halted),
+                i32::from(rm.stale_feed_halted),
+                rm.day_peak_pnl_bps,
+                rm.day_peak_equity_gbp.to_string(),
+                rm.max_intraday_drawdown_bps,
+                i64::from(rm.error_streak),
+                i64::from(rm.orders_today),
+                Utc::now().to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn load_risk_state(
+        &self,
+        account_id: &str,
+        rm: &mut RiskManager,
+    ) -> Result<(), LedgerError> {
+        let row: Option<(String, i32, i32, i32, i32, i64, String, i64, i64, i64)> = self
+            .conn
+            .query_row(
+                "SELECT utc_date, daily_loss_halted, profit_locked, manual_or_error_halted,
+                        stale_feed_halted, day_peak_pnl_bps, day_peak_equity_gbp,
+                        max_intraday_drawdown_bps, error_streak, orders_today
+                 FROM risk_state WHERE account_id = ?1",
+                params![account_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                    ))
+                },
+            )
+            .ok();
+        if let Some((d, dlh, pl, meh, sfh, dpp, dpe, mdd, es, ot)) = row {
+            if let Ok(nd) = NaiveDate::parse_from_str(&d, "%Y-%m-%d") {
+                rm.current_utc_date = nd;
+            }
+            rm.daily_loss_halted = dlh != 0;
+            rm.profit_locked = pl != 0;
+            rm.manual_or_error_halted = meh != 0;
+            rm.stale_feed_halted = sfh != 0;
+            rm.day_peak_pnl_bps = dpp;
+            rm.day_peak_equity_gbp = Decimal::from_str(&dpe).unwrap_or(Decimal::ZERO);
+            rm.max_intraday_drawdown_bps = mdd;
+            rm.error_streak = es.max(0) as u32;
+            rm.orders_today = ot.max(0) as u32;
+        }
+        Ok(())
     }
 
     pub fn record_setup_feature(
@@ -307,11 +683,7 @@ impl PaperLedger {
             .conn
             .prepare("SELECT account_id, cash_gbp FROM paper_accounts")?;
         let accounts = stmt
-            .query_map([], |r| {
-                let id: String = r.get(0)?;
-                let cash: String = r.get(1)?;
-                Ok((id, cash))
-            })?
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
             .collect::<Result<Vec<_>, _>>()?
             .into_iter()
             .map(|(id, c)| {
@@ -342,21 +714,96 @@ impl PaperLedger {
             .collect::<Result<Vec<_>, LedgerError>>()?;
 
         let mut ostmt = self.conn.prepare(
-            "SELECT order_id FROM paper_open_orders WHERE status IN ('open', 'partially_filled')",
+            "SELECT order_id, client_order_id, symbol, side, order_type, time_in_force,
+                    quantity, filled_quantity, limit_price, post_only, created_at_utc, status
+             FROM paper_open_orders WHERE status IN ('open', 'partially_filled')",
         )?;
-        let open_order_ids = ostmt
-            .query_map([], |r| r.get::<_, String>(0))?
+        let open_rows = ostmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                    r.get::<_, i32>(9)?,
+                    r.get::<_, String>(10)?,
+                    r.get::<_, String>(11)?,
+                ))
+            })?
             .collect::<Result<Vec<_>, _>>()?;
+
+        let mut open_order_ids = Vec::with_capacity(open_rows.len());
+        let mut open_orders = Vec::with_capacity(open_rows.len());
+        for (oid, cid, sym, side_s, ot_s, tif_s, q_s, fq_s, lp_s, po_i, cat_s, st_s) in open_rows {
+            open_order_ids.push(oid.clone());
+            let side = if side_s == "sell" {
+                Side::Sell
+            } else {
+                Side::Buy
+            };
+            let order_type = if ot_s == "limit" {
+                OrderType::Limit
+            } else {
+                OrderType::Market
+            };
+            let time_in_force = match tif_s.as_str() {
+                "gtc" => TimeInForce::Gtc,
+                "fok" => TimeInForce::Fok,
+                _ => TimeInForce::Ioc,
+            };
+            let quantity =
+                Decimal::from_str(&q_s).map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?;
+            let filled_quantity =
+                Decimal::from_str(&fq_s).map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?;
+            let limit_price = lp_s
+                .as_deref()
+                .map(Decimal::from_str)
+                .transpose()
+                .map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?;
+            let created_at_utc = DateTime::parse_from_rfc3339(&cat_s)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            let status = if st_s == "partially_filled" {
+                OrderStatus::PartiallyFilled
+            } else {
+                OrderStatus::Open
+            };
+            open_orders.push(RehydratedOrder {
+                broker_order_id: oid,
+                client_order_id: cid,
+                symbol: sym,
+                side,
+                order_type,
+                time_in_force,
+                quantity,
+                filled_quantity,
+                limit_price,
+                post_only: po_i != 0,
+                created_at_utc,
+                status,
+            });
+        }
 
         let fill_count: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM fills", [], |r| r.get(0))?;
+        let order_count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM orders", [], |r| r.get(0))?;
+        let next_seq = (fill_count.max(order_count).max(0) as u64) + 1;
 
         Ok(RecoveredState {
             kill_switch,
             accounts,
             positions,
             open_order_ids,
+            open_orders,
+            next_seq,
             fill_count: fill_count as usize,
         })
     }
@@ -397,8 +844,13 @@ fn migrate_v1_to_v2(conn: &Connection) -> Result<(), LedgerError> {
           account_id TEXT NOT NULL,
           symbol TEXT NOT NULL,
           side TEXT NOT NULL,
+          order_type TEXT NOT NULL DEFAULT 'market',
+          time_in_force TEXT NOT NULL DEFAULT 'ioc',
           quantity TEXT NOT NULL,
           filled_quantity TEXT NOT NULL,
+          limit_price TEXT,
+          post_only INTEGER NOT NULL DEFAULT 0,
+          created_at_utc TEXT NOT NULL DEFAULT '',
           status TEXT NOT NULL,
           updated_at_utc TEXT NOT NULL
         );
@@ -432,6 +884,21 @@ fn migrate_v1_to_v2(conn: &Connection) -> Result<(), LedgerError> {
           profit_lock_count INTEGER NOT NULL,
           regime_seconds_json TEXT NOT NULL,
           PRIMARY KEY (utc_date, account_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS risk_state (
+          account_id TEXT PRIMARY KEY,
+          utc_date TEXT NOT NULL,
+          daily_loss_halted INTEGER NOT NULL,
+          profit_locked INTEGER NOT NULL,
+          manual_or_error_halted INTEGER NOT NULL,
+          stale_feed_halted INTEGER NOT NULL,
+          day_peak_pnl_bps INTEGER NOT NULL,
+          day_peak_equity_gbp TEXT NOT NULL,
+          max_intraday_drawdown_bps INTEGER NOT NULL,
+          error_streak INTEGER NOT NULL,
+          orders_today INTEGER NOT NULL,
+          updated_at_utc TEXT NOT NULL
         );
 
         CREATE TABLE IF NOT EXISTS setup_features (

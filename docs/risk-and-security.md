@@ -46,7 +46,7 @@ Rules for that later code:
 
 ## Trade-only keys
 
-When a live phase is reviewed, the Kraken and Coinbase Advanced keys used by the engine are trade-only. Withdrawals are disabled on the key at the exchange. The `Broker` trait has `name` and `submit` only, so the engine has no method that could request a withdrawal even if a key were over-permissioned.
+When a live phase is reviewed, the Kraken and Coinbase Advanced keys used by the engine are trade-only. Withdrawals are disabled on the key at the exchange. The `Broker` trait has `name`, `submit`, `cancel`, and `open_orders` only, so the engine has no method that could request a withdrawal even if a key were over-permissioned.
 
 ## Sub-account ring fence
 

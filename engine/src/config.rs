@@ -4,6 +4,7 @@
 
 use crate::paper_broker::VenueFeeSchedule;
 use crate::risk::{Allowlist, RiskLimits};
+use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -178,20 +179,19 @@ pub fn load_risk_limits_yaml(path: &Path) -> Result<(RiskLimits, String), Config
     let gross_gbp = Decimal::from_str(&parsed.max_gross_exposure_gbp)
         .map_err(|e| ConfigError::InvalidFile(format!("max_gross_exposure_gbp: {e}")))?;
 
-    let pos_pence = (pos_gbp * Decimal::new(100, 0))
-        .to_string()
-        .split('.')
-        .next()
-        .unwrap_or("0")
-        .parse::<i64>()
-        .map_err(|_| ConfigError::InvalidFile("invalid position pence".to_owned()))?;
-    let gross_pence = (gross_gbp * Decimal::new(100, 0))
-        .to_string()
-        .split('.')
-        .next()
-        .unwrap_or("0")
-        .parse::<i64>()
-        .map_err(|_| ConfigError::InvalidFile("invalid gross pence".to_owned()))?;
+    let pos_scaled = pos_gbp * Decimal::new(100, 0);
+    let gross_scaled = gross_gbp * Decimal::new(100, 0);
+    if !pos_scaled.fract().is_zero() || !gross_scaled.fract().is_zero() {
+        return Err(ConfigError::InvalidFile(
+            "GBP ceilings must be whole pence".to_owned(),
+        ));
+    }
+    let pos_pence = pos_scaled
+        .to_i64()
+        .ok_or_else(|| ConfigError::InvalidFile("invalid position pence".to_owned()))?;
+    let gross_pence = gross_scaled
+        .to_i64()
+        .ok_or_else(|| ConfigError::InvalidFile("invalid gross pence".to_owned()))?;
 
     let defaults = RiskLimits::scaffold_defaults();
     if pos_pence > defaults.max_position_notional_gbp_pence
