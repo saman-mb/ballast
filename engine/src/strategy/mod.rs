@@ -4,6 +4,8 @@
 //! `validate_signal` and `RiskManager` (cost gate + `assess`) before reaching
 //! [`PaperFillBroker`].
 
+pub mod trend_breakout;
+
 use crate::audit::{AuditEvent, MemoryAuditLog};
 use crate::broker::{Broker, OrderRequest, OrderType, TimeInForce};
 use crate::domain::{CandleInterval, MarketEvent, Symbol, UtcTimestamp};
