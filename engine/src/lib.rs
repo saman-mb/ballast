@@ -8,6 +8,7 @@
 pub mod adapter;
 pub mod agent_client;
 pub mod audit;
+pub mod backtest;
 pub mod broker;
 pub mod config;
 pub mod domain;
