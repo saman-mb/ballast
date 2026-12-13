@@ -1,5 +1,5 @@
-# Hosted model API
+# OpenAI-compatible model API
 
-Alternative signal source with the same JSON schema as `cuttle/`. A provider credential, when one is needed, belongs in the macOS Keychain under the `ballast` service. It is a model credential, separate from any broker key.
+Optional signal/meta-filter client configured entirely inside `ballast` via an OpenAI-compatible `/v1/chat/completions` endpoint (`llama-server`, `ollama`, `mlx_lm.server`, `oMLX`, or a hosted API). When a provider credential is needed, it belongs in the macOS Keychain under the `ballast` service or an env var—separate from any broker key.
 
-The client that calls the provider will live here in a later phase. It will write signals to the spool and return. It will not submit orders.
+The client writes signals or meta-filter decisions using the versioned JSON schemas and returns. It never holds broker credentials or submits orders.

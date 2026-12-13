@@ -32,7 +32,7 @@ This repository is the skeleton. The engine binary prints its safe defaults and 
 | Path | Role |
 | --- | --- |
 | `engine/` | Rust crate. Config, risk, signal validation, broker trait, kill switch, in-memory audit log. |
-| `agent/` | Signal-layer placeholder for local `cuttle` or a hosted model API. |
+| `agent/` | Signal-layer contract (`schemas/signal.schema.json`) and optional OpenAI-compatible client docs. |
 | `schemas/` | JSON Schemas for signals, orders, risk config, and audit events. |
 | `config/` | Example env, risk ceilings, and the liquid-pair allowlist. |
 | `ops/launchd/` | macOS launchd template and a non-destructive install stub. |

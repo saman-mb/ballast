@@ -92,7 +92,15 @@ def main() -> None:
     for path in audit_files:
         audit.validate(load_json(path))
 
-    expect_invalid(signal, {"source": "cuttle"}, "signal missing required fields")
+    expect_invalid(signal, {"source": "strategy"}, "signal missing required fields")
+    expect_invalid(
+        signal,
+        {
+            **load_json(ROOT / "agent" / "examples" / "signal.example.json"),
+            "source": "cuttle",
+        },
+        "signal with legacy external source",
+    )
     expect_invalid(
         signal,
         {

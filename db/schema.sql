@@ -8,7 +8,7 @@ PRAGMA user_version = 1;
 CREATE TABLE signals (
   signal_id TEXT PRIMARY KEY,
   received_at_utc TEXT NOT NULL,
-  source TEXT NOT NULL CHECK (source IN ('cuttle', 'api')),
+  source TEXT NOT NULL CHECK (source IN ('strategy', 'api')),
   venue TEXT NOT NULL CHECK (venue IN ('paper', 'kraken', 'coinbase_advanced')),
   symbol TEXT NOT NULL,
   base_asset TEXT NOT NULL,

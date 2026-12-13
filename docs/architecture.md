@@ -2,13 +2,13 @@
 
 ballast is two loops on one Mac.
 
-The fast loop is `engine/`, a Rust process that will run under launchd. It owns risk limits, the kill switch, broker calls, and the audit log. The slow loop is `agent/`, which asks a local `cuttle` process or a hosted model API for a view and writes a JSON signal. The engine treats that JSON as untrusted input.
+The fast loop is `engine/`, a Rust process that will run under launchd. It owns risk limits, the kill switch, broker calls, and the audit log. The slow loop is `agent/`, an optional in-repo OpenAI-compatible client or spool producer that emits a JSON signal. The engine treats that JSON as untrusted input.
 
 ```mermaid
 flowchart TD
   operator[Operator]
-  cuttle[cuttle local model]
-  api[Hosted model API]
+  strategy[In-repo strategy]
+  api[OpenAI-compatible API / spool]
   spool[Signal JSON]
   engine[ballast-engine]
   validate[validate_signal]
@@ -22,7 +22,7 @@ flowchart TD
   coinbase[Coinbase Advanced later]
 
   operator --> engine
-  cuttle --> spool
+  strategy --> spool
   api --> spool
   spool --> validate
   engine --> kill
@@ -67,14 +67,14 @@ Intended behavior once the paper engine exists:
 
 The launchd template keeps `RunAtLoad` and `KeepAlive` false. The stub binary exits after printing the report, and a `KeepAlive` job would restart that exit in a loop. `ops/launchd/install.sh` does not load the job.
 
-## cuttle and the hosted API
+## Strategy and the optional model API
 
 Both sources produce the same schema.
 
-- `agent/cuttle/` is the local model. It runs on the Mac, next to the engine, and writes signals to a spool. It does not receive broker keys.
-- `agent/api/` is the hosted alternative. A model credential lives in the macOS Keychain under the `ballast` service, separate from any broker item. The client writes the same JSON and returns.
+- `strategy` is the deterministic in-repo strategy layer. It does not receive broker keys.
+- `agent/api/` is the optional OpenAI-compatible client (local or hosted). A model credential, when needed, lives in the macOS Keychain under the `ballast` service, separate from any broker item. The client writes the same JSON and returns.
 
-The engine does not call the model and does not read the model credential. Signal source is a label on the document (`cuttle` or `api`), which the audit log keeps.
+The engine does not read model credentials into the broker path. Signal source is a label on the document (`strategy` or `api`), which the audit log keeps.
 
 ## What this scaffold leaves out
 

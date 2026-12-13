@@ -8,7 +8,7 @@ Nothing in the scaffold opens the database or sends an alert. Callers can append
 
 | Table | Contents |
 | --- | --- |
-| `signals` | Received signal id, UTC time, source (`cuttle` or `api`), venue, canonical symbol, base and quote assets, side, intent, confidence, horizon, rationale, and the raw JSON. |
+| `signals` | Received signal id, UTC time, source (`strategy` or `api`), venue, canonical symbol, base and quote assets, side, intent, confidence, horizon, rationale, and the raw JSON. |
 | `risk_rejections` | Signal id, UTC time, machine code, and a short detail string. |
 | `orders` | Order id, signal id, UTC time, paper or live mode, venue, symbol, assets, side, type, time in force, quantity, limit price, status. |
 | `fills` | Fill id, order id, UTC time, base and quote assets, quantity, price, fee amount, fee asset, `gbp_value`, `gbp_fx_rate`, optional `gbp_fx_source`. |

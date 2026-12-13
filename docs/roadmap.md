@@ -16,7 +16,7 @@ This tree. Rust stubs compile under `cargo fmt --check`, `cargo clippy --all-tar
 
 ## 3. Agent layer
 
-- A local `cuttle` process, or the hosted API client, writes `schemas/signal.schema.json` documents into a spool.
+- An in-repo strategy or optional OpenAI-compatible API client writes `schemas/signal.schema.json` documents into a spool.
 - Prompts stay free of numeric limits. A fixture test rejects a prompt that contains the scaffold ceilings.
 - The engine reads the spool, runs `validate_signal` and `assess`, and records the result. Broker keys stay out of the agent process.
 

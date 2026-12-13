@@ -40,7 +40,7 @@
         "event_type": { "const": "signal_received" },
         "occurred_at": { "$ref": "#/$defs/timestamp" },
         "signal_id": { "$ref": "#/$defs/uuid" },
-        "source": { "type": "string", "enum": ["cuttle", "api"] },
+        "source": { "type": "string", "enum": ["strategy", "api"] },
         "symbol": { "$ref": "#/$defs/symbol" }
       }
     },
