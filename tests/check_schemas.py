@@ -82,7 +82,14 @@ def main() -> None:
     audit = compile_schema(SCHEMAS / "audit-event.schema.json")
 
     signal.validate(load_json(ROOT / "agent" / "examples" / "signal.example.json"))
+    signal.validate(
+        {
+            **load_json(ROOT / "agent" / "examples" / "signal.example.json"),
+            "venue": "binance",
+        }
+    )
     order.validate(load_json(FIXTURES / "order.json"))
+    order.validate({**load_json(FIXTURES / "order.json"), "venue": "binance"})
     risk.validate(load_json(FIXTURES / "risk-config.json"))
 
     audit_dir = FIXTURES / "audit"

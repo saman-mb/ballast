@@ -5,16 +5,23 @@
 
 #![forbid(unsafe_code)]
 
+pub mod adapter;
 pub mod audit;
 pub mod broker;
 pub mod config;
+pub mod domain;
 pub mod kill_switch;
 pub mod risk;
 pub mod signal;
 
+pub use adapter::{AdapterError, AdapterRegistry, Capabilities, MarketDataAdapter, QuotePolicy};
 pub use audit::{AuditEvent, FillEconomics, MemoryAuditLog};
-pub use broker::{Broker, BrokerError, OrderAck, OrderRequest, PaperBroker};
+pub use broker::{
+    Broker, BrokerError, CancelAck, OpenOrder, OrderAck, OrderRequest, OrderStatus, OrderType,
+    PaperBroker, TimeInForce,
+};
 pub use config::{load_from_env_file, ConfigError, EngineConfig, TradingMode};
+pub use domain::{BookLevel, CandleInterval, FeedStatus, InstrumentMeta, MarketEvent, Symbol};
 pub use kill_switch::{KillSwitch, KillSwitchError};
 pub use risk::{assess, Allowlist, ExposureSnapshot, RiskLimits, RiskReject};
 pub use signal::{validate_signal, Side, Signal, SignalReject, Venue};

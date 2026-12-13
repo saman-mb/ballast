@@ -1,0 +1,132 @@
+//! Public market-data adapter contracts and registry.
+//!
+//! Adapters are strictly public market-data only. They have no credential,
+//! API key, or order-routing parameters.
+
+pub mod mock;
+
+use crate::domain::{CandleInterval, InstrumentMeta, MarketEvent, Symbol};
+use crate::signal::Venue;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Quote-asset policy advertised by a market-data adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotePolicy {
+    GbpAndUsd,
+    UsdtOnly,
+    Any,
+}
+
+/// Static capabilities of a [`MarketDataAdapter`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Capabilities {
+    pub has_gbp_pairs: bool,
+    pub quote_policy: QuotePolicy,
+    pub supports_l2_checksum: bool,
+    pub supports_rest_backfill: bool,
+    pub max_candles_per_request: usize,
+    pub max_outbound_msgs_per_sec: u32,
+}
+
+/// Normalized adapter error taxonomy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdapterError {
+    Transient(String),
+    RateLimited {
+        retry_after: Option<Duration>,
+        detail: String,
+    },
+    Fatal(String),
+    Desync(String),
+    Unsupported(String),
+}
+
+impl fmt::Display for AdapterError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Transient(msg) => write!(f, "transient adapter error: {msg}"),
+            Self::RateLimited {
+                retry_after,
+                detail,
+            } => write!(f, "rate limited (retry_after={retry_after:?}): {detail}"),
+            Self::Fatal(msg) => write!(f, "fatal adapter error: {msg}"),
+            Self::Desync(msg) => write!(f, "book/stream desync: {msg}"),
+            Self::Unsupported(msg) => write!(f, "unsupported: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for AdapterError {}
+
+/// Public market-data adapter contract.
+///
+/// Implementations must never accept or store exchange credentials.
+pub trait MarketDataAdapter: Send + Sync {
+    fn name(&self) -> &'static str;
+
+    fn venue(&self) -> Venue;
+
+    fn capabilities(&self) -> Capabilities;
+
+    fn ws_url(&self) -> &'static str;
+
+    fn to_native_symbol(&self, symbol: &Symbol) -> Result<String, AdapterError>;
+
+    #[allow(clippy::wrong_self_convention)]
+    fn from_native_symbol(&self, native: &str) -> Result<Symbol, AdapterError>;
+
+    fn subscribe_messages(
+        &self,
+        symbols: &[Symbol],
+        intervals: &[CandleInterval],
+    ) -> Result<Vec<String>, AdapterError>;
+
+    fn parse_ws_message(&self, raw: &str) -> Result<Vec<MarketEvent>, AdapterError>;
+
+    fn parse_instrument_meta(&self, raw_json: &str) -> Result<Vec<InstrumentMeta>, AdapterError>;
+}
+
+pub type AdapterFactory = Arc<dyn Fn() -> Box<dyn MarketDataAdapter> + Send + Sync>;
+
+/// Registry factory for constructing [`MarketDataAdapter`] instances by name.
+#[derive(Default)]
+pub struct AdapterRegistry {
+    factories: BTreeMap<String, AdapterFactory>,
+}
+
+impl AdapterRegistry {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Build a registry pre-populated with all built-in public adapters.
+    #[must_use]
+    pub fn with_builtin() -> Self {
+        let mut reg = Self::new();
+        reg.register(
+            "mock",
+            Arc::new(|| Box::new(mock::FixtureMockAdapter::new())),
+        );
+        reg
+    }
+
+    pub fn register(&mut self, name: impl Into<String>, factory: AdapterFactory) {
+        self.factories.insert(name.into(), factory);
+    }
+
+    #[must_use]
+    pub fn create(&self, name: &str) -> Option<Box<dyn MarketDataAdapter>> {
+        self.factories.get(name).map(|f| f())
+    }
+
+    #[must_use]
+    pub fn registered_names(&self) -> Vec<&str> {
+        self.factories.keys().map(String::as_str).collect()
+    }
+}

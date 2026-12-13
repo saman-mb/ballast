@@ -80,11 +80,7 @@ fn kill_switch_starts_engaged_and_requires_a_reason_to_change() {
 #[test]
 fn paper_broker_does_not_submit_orders() {
     let broker = PaperBroker;
-    let order = OrderRequest {
-        symbol: "BTC/USD".to_owned(),
-        side: Side::Buy,
-        quantity: "0.001".to_owned(),
-    };
+    let order = OrderRequest::market("ord-1", "BTC/USD", Side::Buy, "0.001");
 
     assert_eq!(broker.name(), "paper");
     assert_eq!(broker.submit(&order), Err(BrokerError::NotImplemented));
@@ -136,7 +132,7 @@ fn cleared_kill_switch_rejects_symbols_outside_the_allowlist() {
     signal.symbol = "btc/usd".to_owned();
     assert_eq!(
         ballast_engine::validate_signal(&signal, &allowlist, &kill_switch),
-        Err(SignalReject::SymbolNotAllowlisted)
+        Err(SignalReject::InvalidSymbol)
     );
 }
 
