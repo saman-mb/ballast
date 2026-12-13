@@ -13,6 +13,7 @@ pub mod domain;
 pub mod kill_switch;
 pub mod risk;
 pub mod signal;
+pub mod transport;
 
 pub use adapter::{AdapterError, AdapterRegistry, Capabilities, MarketDataAdapter, QuotePolicy};
 pub use audit::{AuditEvent, FillEconomics, MemoryAuditLog};
