@@ -56,10 +56,16 @@ pub fn run_deterministic_replay(
     );
     let mut router = RegimeRouter::default();
     let mut audit = MemoryAuditLog::new();
-    let mut bars: Vec<OhlcBar> = Vec::new();
+    let mut bars: HashMap<(crate::domain::Symbol, crate::domain::CandleInterval), Vec<OhlcBar>> =
+        HashMap::new();
     let mut last_prices: HashMap<String, Decimal> = HashMap::new();
     let mut day_end_equity: BTreeMap<NaiveDate, Decimal> = BTreeMap::new();
     let mut training_rows = Vec::new();
+    audit.append(crate::audit::AuditEvent::StrategyConfigured {
+        occurred_at_utc: chrono::Utc::now().to_rfc3339(),
+        strategy_id: strategy.id().to_owned(),
+        parameters: strategy.parameters_summary(),
+    });
 
     for ev in events {
         let fills = broker.on_market_event(ev);
@@ -99,8 +105,11 @@ pub fn run_deterministic_replay(
             );
             day_end_equity.insert(date, current_equity);
 
-            bars.push(candle.as_bar());
-            let adx_val = crate::indicators::adx(&bars, 5).unwrap_or(Decimal::new(20, 0));
+            let iv_bars = bars
+                .entry((candle.symbol.clone(), candle.interval))
+                .or_default();
+            iv_bars.push(candle.as_bar());
+            let adx_val = crate::indicators::adx(iv_bars, 5).unwrap_or(Decimal::new(20, 0));
             let regime = router.update(adx_val, Decimal::new(50, 0), Decimal::new(5, 0), false);
             let pos = broker.position_qty(candle.symbol.as_str());
 
@@ -146,6 +155,9 @@ pub fn run_deterministic_replay(
                     dd_bps,
                 )
                 .is_ok();
+                if !accepted {
+                    strategy.on_reject(&intent.symbol, intent.kind);
+                }
 
                 training_rows.push(FeatureTrainingRow {
                     snapshot: snap,

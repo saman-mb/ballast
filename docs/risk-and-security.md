@@ -4,7 +4,7 @@ The engine is the authority for limits. Prompts, signal rationale, and `suggeste
 
 ## Hard-coded ceilings
 
-`RiskLimits::scaffold_defaults` in `engine/src/risk.rs` is the enforced set. `config/risk.example.yaml` repeats the same numbers for operators. The YAML loader is not implemented, so a drift between the file and the constants would not change runtime behavior. `tests/check_schemas.py` checks that the example file still contains these lines, and `scaffold_risk_caps_match_the_documented_defaults` locks the constants.
+`RiskLimits::scaffold_defaults` in `engine/src/risk.rs` is the hard-coded ceiling set. `config/risk.example.yaml` and `config/allowlist.example.yaml` are loaded and enforced fail-closed at startup via `load_risk_limits_yaml` and `load_allowlist_yaml` in `engine/src/config.rs`, which reject any configuration that loosens the hard-coded ceilings. `tests/check_schemas.py` checks that the example file still contains these lines, and `scaffold_risk_caps_match_the_documented_defaults` locks the constants.
 
 | Limit | Value | Rule in `assess` |
 | --- | --- | --- |

@@ -69,3 +69,163 @@ fn strategy_a_deterministic_replay_regime_gating_and_exits() {
             .is_none());
     }
 }
+
+#[test]
+fn strategy_a_regime_guards_and_reject_recovery() {
+    use ballast_engine::signal::Side;
+    use ballast_engine::strategy::{CandleAggregator, IntentKind};
+
+    let mut strat = TrendBreakoutStrategy::default();
+    let sym = Symbol::parse("BTC/GBP").unwrap();
+    let t0 = Utc::now();
+
+    // Unclosed candle ignored by CandleAggregator.
+    let unclosed = ballast_engine::domain::MarketEvent::Candle {
+        symbol: sym.clone(),
+        interval: CandleInterval::H1,
+        open_time: t0,
+        close_time: t0 + Duration::hours(1),
+        open: Decimal::new(50_000, 0),
+        high: Decimal::new(51_000, 0),
+        low: Decimal::new(49_500, 0),
+        close: Decimal::new(50_800, 0),
+        volume: Decimal::ONE,
+        closed: false,
+    };
+    assert!(CandleAggregator::accept(&unclosed).is_none());
+
+    // Chaos / Illiquid / Stale regimes never emit entries.
+    for r in [Regime::Chaos, Regime::Illiquid, Regime::Stale] {
+        let c = ClosedCandle {
+            symbol: sym.clone(),
+            interval: CandleInterval::H1,
+            open_time: t0,
+            close_time: t0 + Duration::hours(1),
+            open: Decimal::new(50_000, 0),
+            high: Decimal::new(51_000, 0),
+            low: Decimal::new(49_500, 0),
+            close: Decimal::new(50_800, 0),
+            volume: Decimal::ONE,
+        };
+        assert!(strat
+            .on_closed_candle(&c, r, Decimal::ZERO, Decimal::new(1000, 0))
+            .is_none());
+    }
+
+    // Warm up Strategy A with rising H1 candles until it emits EnterLong.
+    let mut emitted_entry = false;
+    let mut bar_idx = 1i64;
+    for i in 1..=50 {
+        bar_idx = i;
+        let c = ClosedCandle {
+            symbol: sym.clone(),
+            interval: CandleInterval::H1,
+            open_time: t0 + Duration::hours(i),
+            close_time: t0 + Duration::hours(i + 1),
+            open: Decimal::new(50_000 + i * 50, 0),
+            high: Decimal::new(50_100 + i * 50, 0),
+            low: Decimal::new(49_950 + i * 50, 0),
+            close: Decimal::new(50_080 + i * 50, 0),
+            volume: Decimal::ONE,
+        };
+        if let Some(intent) =
+            strat.on_closed_candle(&c, Regime::Trend, Decimal::ZERO, Decimal::new(1000, 0))
+        {
+            assert_eq!(intent.kind, IntentKind::EnterLong);
+            emitted_entry = true;
+            break;
+        }
+    }
+    assert!(
+        emitted_entry,
+        "expected TrendBreakoutStrategy to emit EnterLong"
+    );
+
+    // Next breakout candle while pending_entry == true must return None.
+    bar_idx += 1;
+    let blocked_c = ClosedCandle {
+        symbol: sym.clone(),
+        interval: CandleInterval::H1,
+        open_time: t0 + Duration::hours(bar_idx),
+        close_time: t0 + Duration::hours(bar_idx + 1),
+        open: Decimal::new(50_000 + bar_idx * 100, 0),
+        high: Decimal::new(50_200 + bar_idx * 100, 0),
+        low: Decimal::new(49_950 + bar_idx * 100, 0),
+        close: Decimal::new(50_180 + bar_idx * 100, 0),
+        volume: Decimal::ONE,
+    };
+    assert!(strat
+        .on_closed_candle(
+            &blocked_c,
+            Regime::Trend,
+            Decimal::ZERO,
+            Decimal::new(1000, 0)
+        )
+        .is_none());
+
+    // on_reject clears pending_entry so subsequent breakout emits EnterLong again.
+    strat.on_reject(&sym, IntentKind::EnterLong);
+    bar_idx += 1;
+    let retry_c = ClosedCandle {
+        symbol: sym.clone(),
+        interval: CandleInterval::H1,
+        open_time: t0 + Duration::hours(bar_idx),
+        close_time: t0 + Duration::hours(bar_idx + 1),
+        open: Decimal::new(50_000 + bar_idx * 100, 0),
+        high: Decimal::new(50_200 + bar_idx * 100, 0),
+        low: Decimal::new(49_950 + bar_idx * 100, 0),
+        close: Decimal::new(50_180 + bar_idx * 100, 0),
+        volume: Decimal::ONE,
+    };
+    let retry_intent = strat
+        .on_closed_candle(
+            &retry_c,
+            Regime::Trend,
+            Decimal::ZERO,
+            Decimal::new(1000, 0),
+        )
+        .expect("on_reject must clear pending_entry");
+    assert_eq!(retry_intent.kind, IntentKind::EnterLong);
+
+    // Fill entry, then drop below 3% hard stop -> ExitLong; reject exit -> hard stop still fires.
+    strat.on_fill(&sym, Side::Buy, Decimal::new(50_000, 0), Decimal::new(1, 2));
+    bar_idx += 1;
+    let drop_c = ClosedCandle {
+        symbol: sym.clone(),
+        interval: CandleInterval::H1,
+        open_time: t0 + Duration::hours(bar_idx),
+        close_time: t0 + Duration::hours(bar_idx + 1),
+        open: Decimal::new(48_000, 0),
+        high: Decimal::new(48_100, 0),
+        low: Decimal::new(46_900, 0),
+        close: Decimal::new(47_000, 0),
+        volume: Decimal::ONE,
+    };
+    let exit_intent = strat
+        .on_closed_candle(
+            &drop_c,
+            Regime::Trend,
+            Decimal::new(1, 2),
+            Decimal::new(1000, 0),
+        )
+        .expect("hard stop must emit ExitLong");
+    assert_eq!(exit_intent.kind, IntentKind::ExitLong);
+
+    strat.on_reject(&sym, IntentKind::ExitLong);
+    bar_idx += 1;
+    let drop_c2 = ClosedCandle {
+        open_time: t0 + Duration::hours(bar_idx),
+        close_time: t0 + Duration::hours(bar_idx + 1),
+        ..drop_c
+    };
+    let exit_intent2 = strat
+        .on_closed_candle(
+            &drop_c2,
+            Regime::Trend,
+            Decimal::new(1, 2),
+            Decimal::new(1000, 0),
+        )
+        .expect("rejected exit must preserve entry_price/hard stop");
+    assert_eq!(exit_intent2.kind, IntentKind::ExitLong);
+    strat.on_fill(&sym, Side::Sell, Decimal::new(47_000, 0), Decimal::ZERO);
+}

@@ -301,7 +301,7 @@ impl PaperLedger {
         let ts_str = fill.filled_at_utc.to_rfc3339();
         tx.execute(
             "INSERT INTO fills (fill_id, order_id, filled_at_utc, base_asset, quote_asset, quantity, price, fee_amount, fee_asset, gbp_value, gbp_fx_rate, gbp_fx_source)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'paper_fx')",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 fill.fill_id,
                 fill.broker_order_id,
@@ -314,6 +314,7 @@ impl PaperLedger {
                 fill.fee_asset,
                 fill.economics.gbp_value,
                 fill.economics.gbp_fx_rate,
+                fill.economics.gbp_fx_source.as_deref().unwrap_or("paper_fx"),
             ],
         )?;
 
@@ -714,7 +715,7 @@ impl PaperLedger {
             .collect::<Result<Vec<_>, LedgerError>>()?;
 
         let mut ostmt = self.conn.prepare(
-            "SELECT order_id, client_order_id, symbol, side, order_type, time_in_force,
+            "SELECT account_id, order_id, client_order_id, symbol, side, order_type, time_in_force,
                     quantity, filled_quantity, limit_price, post_only, created_at_utc, status
              FROM paper_open_orders WHERE status IN ('open', 'partially_filled')",
         )?;
@@ -729,17 +730,20 @@ impl PaperLedger {
                     r.get::<_, String>(5)?,
                     r.get::<_, String>(6)?,
                     r.get::<_, String>(7)?,
-                    r.get::<_, Option<String>>(8)?,
-                    r.get::<_, i32>(9)?,
-                    r.get::<_, String>(10)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, Option<String>>(9)?,
+                    r.get::<_, i32>(10)?,
                     r.get::<_, String>(11)?,
+                    r.get::<_, String>(12)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut open_order_ids = Vec::with_capacity(open_rows.len());
         let mut open_orders = Vec::with_capacity(open_rows.len());
-        for (oid, cid, sym, side_s, ot_s, tif_s, q_s, fq_s, lp_s, po_i, cat_s, st_s) in open_rows {
+        for (account_id, oid, cid, sym, side_s, ot_s, tif_s, q_s, fq_s, lp_s, po_i, cat_s, st_s) in
+            open_rows
+        {
             open_order_ids.push(oid.clone());
             let side = if side_s == "sell" {
                 Side::Sell
@@ -774,6 +778,7 @@ impl PaperLedger {
                 OrderStatus::Open
             };
             open_orders.push(RehydratedOrder {
+                account_id,
                 broker_order_id: oid,
                 client_order_id: cid,
                 symbol: sym,
@@ -795,7 +800,19 @@ impl PaperLedger {
         let order_count: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM orders", [], |r| r.get(0))?;
-        let next_seq = (fill_count.max(order_count).max(0) as u64) + 1;
+        let mut max_parsed: u64 = 0;
+        let mut id_stmt = self
+            .conn
+            .prepare("SELECT order_id FROM orders UNION ALL SELECT fill_id FROM fills")?;
+        let ids = id_stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for id in ids {
+            if let Some(seq_num) = id.rsplit('-').next().and_then(|s| s.parse::<u64>().ok()) {
+                max_parsed = max_parsed.max(seq_num);
+            }
+        }
+        let next_seq = max_parsed.max((order_count + fill_count).max(0) as u64) + 1;
 
         Ok(RecoveredState {
             kill_switch,

@@ -136,16 +136,19 @@ fn daily_loss_halt_utc_rollover_profit_lock_cost_gate_and_breakers() {
     // Stale feed & error streak halts (record_success resets streak).
     rm2.set_feed_stale(120, &mut audit, "2026-12-13T12:10:00Z");
     assert!(rm2.stale_feed_halted);
+    let mut ks = ballast_engine::KillSwitch::clear("test").unwrap();
     for _ in 0..4 {
-        rm2.record_error(&mut audit, "2026-12-13T12:11:00Z");
+        rm2.record_error(&mut ks, &mut audit, "2026-12-13T12:11:00Z");
     }
     assert!(!rm2.manual_or_error_halted);
+    assert!(!ks.is_engaged());
     rm2.record_success();
     assert_eq!(rm2.error_streak, 0);
     for _ in 0..5 {
-        rm2.record_error(&mut audit, "2026-12-13T12:12:00Z");
+        rm2.record_error(&mut ks, &mut audit, "2026-12-13T12:12:00Z");
     }
     assert!(rm2.manual_or_error_halted);
+    assert!(ks.is_engaged());
 
     // Intraday drawdown guard engages KillSwitch.
     let mut rm3 = RiskManager::new(
@@ -170,4 +173,61 @@ fn daily_loss_halt_utc_rollover_profit_lock_cost_gate_and_breakers() {
     );
     assert!(rm3.daily_loss_halted);
     assert!(ks.is_engaged());
+}
+
+#[test]
+fn order_rate_caps_and_risk_state_restart_survival() {
+    use ballast_engine::ledger::PaperLedger;
+    use rust_decimal::Decimal;
+    use tempfile::tempdir;
+
+    let d1 = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
+    let controls = DailyControlsConfig {
+        max_orders_per_minute: 2,
+        max_orders_per_day: 3,
+        ..DailyControlsConfig::default()
+    };
+    let mut rm = RiskManager::new(RiskLimits::scaffold_defaults(), controls, d1);
+    let snap = ExposureSnapshot {
+        open_gross_exposure_gbp_pence: 0,
+        order_notional_gbp_pence: 10_000,
+        day_drawdown_bps: 0,
+    };
+    assert!(rm.check_new_entry(snap, 100).is_ok());
+    assert!(rm.check_new_entry(snap, 100).is_ok());
+    // 3rd order in same minute rejected.
+    assert!(rm.check_new_entry(snap, 100).is_err());
+    // Next minute allows 3rd order of the day, then 4th hits daily cap.
+    assert!(rm.check_new_entry(snap, 101).is_ok());
+    assert!(rm.check_new_entry(snap, 102).is_err());
+
+    // Restart survival of daily_loss_halted, profit_locked, manual_or_error_halted.
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("risk_state.sqlite");
+    {
+        let ledger = PaperLedger::open(&db).unwrap();
+        let mut audit = MemoryAuditLog::new();
+        let mut ks = ballast_engine::KillSwitch::clear("test").unwrap();
+        let mut rm_save = RiskManager::new(RiskLimits::scaffold_defaults(), controls, d1);
+        rm_save.update_day_pnl_bps(-250, &mut audit, "2026-12-13T12:00:00Z");
+        rm_save.update_day_pnl_bps(80, &mut audit, "2026-12-13T12:01:00Z");
+        for _ in 0..5 {
+            rm_save.record_error(&mut ks, &mut audit, "2026-12-13T12:02:00Z");
+        }
+        assert!(rm_save.daily_loss_halted);
+        assert!(rm_save.profit_locked);
+        assert!(rm_save.manual_or_error_halted);
+        ledger
+            .ensure_account("strategy_a", Decimal::new(1000, 0))
+            .unwrap();
+        ledger.save_risk_state("strategy_a", &rm_save).unwrap();
+    }
+    {
+        let ledger = PaperLedger::open(&db).unwrap();
+        let mut rm_load = RiskManager::new(RiskLimits::scaffold_defaults(), controls, d1);
+        ledger.load_risk_state("strategy_a", &mut rm_load).unwrap();
+        assert!(rm_load.daily_loss_halted);
+        assert!(rm_load.profit_locked);
+        assert!(rm_load.manual_or_error_halted);
+    }
 }

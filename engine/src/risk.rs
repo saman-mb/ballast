@@ -258,14 +258,23 @@ impl RiskManager {
         self.error_streak = 0;
     }
 
-    pub fn record_error(&mut self, audit: &mut crate::audit::MemoryAuditLog, now_utc: &str) {
+    pub fn record_error(
+        &mut self,
+        kill_switch: &mut crate::kill_switch::KillSwitch,
+        audit: &mut crate::audit::MemoryAuditLog,
+        now_utc: &str,
+    ) {
         self.error_streak = self.error_streak.saturating_add(1);
         if self.error_streak >= self.controls.max_error_streak && !self.manual_or_error_halted {
             self.manual_or_error_halted = true;
+            let reason = format!("error streak halt ({})", self.error_streak);
+            if let Ok(ks) = crate::kill_switch::KillSwitch::engage(reason.clone()) {
+                *kill_switch = ks;
+            }
             audit.append(crate::audit::AuditEvent::KillSwitch {
                 occurred_at_utc: now_utc.to_owned(),
                 engaged: true,
-                reason: format!("error streak halt ({})", self.error_streak),
+                reason,
             });
         }
     }

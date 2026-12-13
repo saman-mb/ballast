@@ -107,3 +107,74 @@ async fn binance_rate_limiter_delays_sixth_message_in_one_second() {
     }
     assert!(t0.elapsed() >= Duration::from_millis(150));
 }
+
+#[tokio::test]
+async fn binance_usdt_only_depth_seed_exchange_info_and_reconnect() {
+    use ballast_engine::adapter::binance::{
+        BinanceAdapter, BINANCE_MAX_SESSION_HOURS, BINANCE_PING_INTERVAL_SECS,
+    };
+    use ballast_engine::adapter::MarketDataAdapter;
+    use ballast_engine::domain::{MarketEvent, Symbol};
+    use ballast_engine::transport::PublicHttpClient;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    assert_eq!(BINANCE_PING_INTERVAL_SECS, 20);
+    assert_eq!(BINANCE_MAX_SESSION_HOURS, 24);
+
+    let adapter = BinanceAdapter::new();
+    let usd = Symbol::parse("BTC/USD").unwrap();
+    let usdt = Symbol::parse("BTC/USDT").unwrap();
+    assert!(adapter.to_native_symbol(&usd).is_err());
+    assert!(adapter.from_native_symbol("BTCUSD").is_err());
+    assert_eq!(adapter.to_native_symbol(&usdt).unwrap(), "btcusdt");
+
+    let ex_info = r#"{"symbols":[{"symbol":"BTCUSDT","filters":[{"filterType":"PRICE_FILTER","tickSize":"0.01"},{"filterType":"LOT_SIZE","minQty":"0.0001","stepSize":"0.0001"},{"filterType":"NOTIONAL","minNotional":"10.0"}]}]}"#;
+    let metas = adapter.parse_instrument_meta(ex_info).unwrap();
+    assert_eq!(metas.len(), 1);
+    assert_eq!(metas[0].tick_decimals, 2);
+    assert_eq!(metas[0].lot_decimals, 4);
+
+    // Local HTTP /depth snapshot server.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let body =
+                r#"{"lastUpdateId":100,"bids":[["50000.0","1.0"]],"asks":[["50010.0","1.0"]]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let http = PublicHttpClient::new(5).unwrap();
+    let snaps = adapter
+        .seed_depth_snapshots(
+            &format!("http://{addr}"),
+            &http,
+            std::slice::from_ref(&usdt),
+            100,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        snaps.as_slice(),
+        [MarketEvent::BookSnapshot { sequence: 100, .. }]
+    ));
+
+    // Valid depthUpdate after snapshot succeeds; gap triggers Desync.
+    let ok_delta = r#"{"stream":"btcusdt@depth","data":{"e":"depthUpdate","E":1700000000000,"s":"BTCUSDT","U":101,"u":102,"b":[["50001.0","1.0"]],"a":[]}}"#;
+    assert!(adapter.parse_ws_message(ok_delta).is_ok());
+    let gap_delta = r#"{"stream":"btcusdt@depth","data":{"e":"depthUpdate","E":1700000001000,"s":"BTCUSDT","U":105,"u":106,"b":[["50002.0","1.0"]],"a":[]}}"#;
+    assert!(adapter.parse_ws_message(gap_delta).is_err());
+
+    // serverShutdown triggers Reconnect.
+    let shutdown = r#"{"event":"serverShutdown"}"#;
+    assert!(adapter.parse_ws_message(shutdown).is_err());
+}

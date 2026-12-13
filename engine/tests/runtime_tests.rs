@@ -96,3 +96,76 @@ async fn supervisor_restarts_failed_task_and_daemon_flushes_on_shutdown() {
         Err(ConfigError::LiveModeDisabled)
     );
 }
+
+#[test]
+fn daemon_fails_closed_on_broken_agent_yaml() {
+    use ballast_engine::runtime::{run_daemon_until_shutdown, DaemonConfig};
+    use tempfile::tempdir;
+    use tokio::sync::watch;
+
+    let dir = tempdir().unwrap();
+    let bad_agent = dir.path().join("agent.yaml");
+    std::fs::write(&bad_agent, "mode: [invalid_yaml\n").unwrap();
+
+    let cfg = DaemonConfig {
+        db_path: dir.path().join("ballast.sqlite"),
+        risk_config_path: std::path::PathBuf::from("../config/risk.example.yaml"),
+        fees_config_path: std::path::PathBuf::from("../config/fees.example.yaml"),
+        agent_config_path: bad_agent,
+        health_bind: "127.0.0.1:0".parse().unwrap(),
+        ..DaemonConfig::default()
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (_tx, rx) = watch::channel(false);
+    let res = rt.block_on(run_daemon_until_shutdown(cfg, rx));
+    assert!(res.is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn real_sigterm_subprocess_flushes_and_recovers_cleanly() {
+    use ballast_engine::ledger::PaperLedger;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+    use tempfile::tempdir;
+
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("sigterm.sqlite");
+    let bin = env!("CARGO_BIN_EXE_ballast-engine");
+
+    let mut child = Command::new(bin)
+        .args([
+            "run",
+            "--db",
+            db.to_str().unwrap(),
+            "--risk-config",
+            "../config/risk.example.yaml",
+            "--fees-config",
+            "../config/fees.example.yaml",
+            "--agent-config",
+            "../config/agent.example.yaml",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn ballast-engine");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !db.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(150));
+    let pid = child.id().to_string();
+    let status = Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .expect("send SIGTERM");
+    assert!(status.success());
+
+    let exit = child.wait().expect("wait child");
+    assert!(exit.success(), "expected clean exit on SIGTERM, got {exit}");
+
+    let ledger = PaperLedger::open(&db).unwrap();
+    let rec = ledger.recover().unwrap();
+    assert_eq!(rec.accounts.len(), 2);
+}

@@ -120,3 +120,72 @@ async fn kraken_live_public_asset_pairs_smoke() {
     let metas = adapter.parse_instrument_meta(&body).unwrap();
     assert!(!metas.is_empty());
 }
+
+#[tokio::test]
+async fn kraken_ws_crc32_desync_triggers_reconnect_resync() {
+    use ballast_engine::adapter::kraken::KrakenAdapter;
+    use ballast_engine::adapter::MarketDataAdapter;
+    use ballast_engine::domain::MarketEvent;
+    use ballast_engine::transport::{run_public_ws_loop, BackoffPolicy, WsTransportConfig};
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+    use tokio::sync::{mpsc, watch};
+    use tokio_tungstenite::accept_async;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        // Conn 1: send snapshot with bad checksum -> triggers Desync reconnect.
+        let (stream1, _) = listener.accept().await.unwrap();
+        let mut ws1 = accept_async(stream1).await.unwrap();
+        let _ = ws1.next().await;
+        let bad_snap = r#"{"channel":"book","type":"snapshot","data":[{"symbol":"BTC/GBP","bids":[{"price":"50000.0","qty":"1.0"}],"asks":[{"price":"50010.0","qty":"1.0"}],"checksum":12345}]}"#;
+        let _ = ws1.send(Message::Text(bad_snap.into())).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Conn 2: send valid trade after resync reconnect.
+        let (stream2, _) = listener.accept().await.unwrap();
+        let mut ws2 = accept_async(stream2).await.unwrap();
+        let _ = ws2.next().await;
+        let trade = r#"{"channel":"trade","type":"update","data":[{"symbol":"BTC/GBP","price":"50005.0","qty":"0.1","side":"buy","timestamp":"2026-12-13T12:00:00Z"}]}"#;
+        let _ = ws2.send(Message::Text(trade.into())).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    });
+
+    let adapter: Arc<dyn MarketDataAdapter> = Arc::new(KrakenAdapter::new(
+        ballast_engine::adapter::kraken::KrakenBookDepth::D10,
+    ));
+    let (ev_tx, mut ev_rx) = mpsc::channel(16);
+    let (sd_tx, sd_rx) = watch::channel(false);
+    let cfg = WsTransportConfig {
+        url: format!("ws://{addr}"),
+        subscribe_frames: vec![r#"{"method":"subscribe"}"#.to_owned()],
+        ping_frame: None,
+        backoff: BackoffPolicy {
+            base: Duration::from_millis(10),
+            max: Duration::from_millis(50),
+            max_jitter_ms: 0,
+        },
+        ping_interval: Duration::from_secs(30),
+        stale_timeout: Duration::from_secs(5),
+        require_book_resync: false,
+        max_session_duration: None,
+    };
+    let h = tokio::spawn(run_public_ws_loop(cfg, adapter, ev_tx, sd_rx));
+
+    let mut saw_trade = false;
+    for _ in 0..10 {
+        if let Some(MarketEvent::Trade { .. }) = ev_rx.recv().await {
+            saw_trade = true;
+            break;
+        }
+    }
+    assert!(saw_trade);
+    let _ = sd_tx.send(true);
+    let _ = h.await;
+    let _ = server.await;
+}

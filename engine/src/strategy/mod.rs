@@ -83,6 +83,10 @@ pub trait Strategy: Send + Sync {
         _position_qty: Decimal,
     ) {
     }
+
+    fn on_reject(&mut self, _symbol: &Symbol, _kind: IntentKind) {}
+
+    fn on_cancel(&mut self, _symbol: &Symbol, _kind: IntentKind) {}
 }
 
 /// Filters [`MarketEvent::Candle`] to `closed == true` only (prevents look-ahead).

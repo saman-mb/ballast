@@ -65,6 +65,51 @@ impl BinanceAdapter {
         }
     }
 
+    /// Build REST `/api/v3/depth` URL for a symbol.
+    pub fn depth_snapshot_url(
+        &self,
+        rest_base: &str,
+        symbol: &Symbol,
+        limit: usize,
+    ) -> Result<String, AdapterError> {
+        let nat = self.to_native_symbol(symbol)?.to_ascii_uppercase();
+        let base = rest_base.trim_end_matches('/');
+        Ok(format!("{base}/depth?symbol={nat}&limit={limit}"))
+    }
+
+    /// Parse Binance REST `/api/v3/depth` JSON and seed per-symbol `lastUpdateId`.
+    pub fn parse_depth_snapshot_json(
+        &self,
+        symbol: &Symbol,
+        raw_json: &str,
+    ) -> Result<MarketEvent, AdapterError> {
+        let v: serde_json::Value = serde_json::from_str(raw_json)
+            .map_err(|e| AdapterError::Transient(format!("invalid binance depth json: {e}")))?;
+        let last_update_id = v["lastUpdateId"].as_u64().ok_or_else(|| {
+            AdapterError::Transient("missing lastUpdateId in binance depth".to_owned())
+        })?;
+        let bids = parse_binance_levels(v["bids"].as_array())?;
+        let asks = parse_binance_levels(v["asks"].as_array())?;
+        Ok(self.apply_depth_snapshot(symbol, last_update_id, bids, asks))
+    }
+
+    /// Fetch and apply REST `/api/v3/depth` snapshots for all configured symbols.
+    pub async fn seed_depth_snapshots(
+        &self,
+        rest_base: &str,
+        http: &crate::transport::PublicHttpClient,
+        symbols: &[Symbol],
+        limit: usize,
+    ) -> Result<Vec<MarketEvent>, AdapterError> {
+        let mut events = Vec::with_capacity(symbols.len());
+        for sym in symbols {
+            let url = self.depth_snapshot_url(rest_base, sym, limit)?;
+            let body = http.get_text(&url).await?;
+            events.push(self.parse_depth_snapshot_json(sym, &body)?);
+        }
+        Ok(events)
+    }
+
     /// Map HTTP status codes (451, 418, 429) to [`AdapterError`].
     #[must_use]
     pub fn map_http_status(status: u16, retry_after_secs: Option<u64>) -> AdapterError {
@@ -143,10 +188,10 @@ impl MarketDataAdapter for BinanceAdapter {
     }
 
     fn to_native_symbol(&self, symbol: &Symbol) -> Result<String, AdapterError> {
-        if symbol.quote() == "GBP" {
-            return Err(AdapterError::Unsupported(
-                "binance public data has no GBP pairs".to_owned(),
-            ));
+        if symbol.quote() != "USDT" {
+            return Err(AdapterError::Unsupported(format!(
+                "binance UsdtOnly policy rejects {symbol}"
+            )));
         }
         Ok(format!("{}{}", symbol.base(), symbol.quote()).to_lowercase())
     }

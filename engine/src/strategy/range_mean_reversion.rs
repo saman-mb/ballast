@@ -50,6 +50,7 @@ pub struct RangeMeanReversionStrategy {
     closes: HashMap<(Symbol, CandleInterval), Vec<Decimal>>,
     entry_price: Option<Decimal>,
     pending_entry: bool,
+    pending_exit: bool,
     bars_held: usize,
     seq: u64,
 }
@@ -68,6 +69,7 @@ impl RangeMeanReversionStrategy {
             closes: HashMap::new(),
             entry_price: None,
             pending_entry: false,
+            pending_exit: false,
             bars_held: 0,
             seq: 0,
         }
@@ -107,10 +109,27 @@ impl Strategy for RangeMeanReversionStrategy {
                 }
             }
             Side::Sell if position_qty <= Decimal::ZERO => {
+                self.pending_exit = false;
                 self.entry_price = None;
                 self.bars_held = 0;
             }
-            Side::Sell => {}
+            Side::Sell => {
+                self.pending_exit = false;
+            }
+        }
+    }
+
+    fn on_reject(&mut self, _symbol: &Symbol, kind: IntentKind) {
+        match kind {
+            IntentKind::EnterLong => self.pending_entry = false,
+            IntentKind::ExitLong | IntentKind::ReduceLong => self.pending_exit = false,
+        }
+    }
+
+    fn on_cancel(&mut self, _symbol: &Symbol, kind: IntentKind) {
+        match kind {
+            IntentKind::EnterLong => self.pending_entry = false,
+            IntentKind::ExitLong | IntentKind::ReduceLong => self.pending_exit = false,
         }
     }
 
@@ -138,14 +157,14 @@ impl Strategy for RangeMeanReversionStrategy {
             let hard_stop = self.entry_price.map_or(Decimal::ZERO, |e| {
                 e * (Decimal::ONE - self.config.hard_stop_pct)
             });
-            if candle.close >= bb.mid
-                || z >= Decimal::ZERO
-                || candle.close <= hard_stop
-                || self.bars_held >= self.config.max_hold_bars
+            if !self.pending_exit
+                && (candle.close >= bb.mid
+                    || z >= Decimal::ZERO
+                    || candle.close <= hard_stop
+                    || self.bars_held >= self.config.max_hold_bars)
             {
                 self.seq += 1;
-                self.entry_price = None;
-                self.bars_held = 0;
+                self.pending_exit = true;
                 return Some(Intent {
                     intent_id: format!("strb-exit-{}", self.seq),
                     symbol: candle.symbol.clone(),

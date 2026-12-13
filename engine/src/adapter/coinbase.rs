@@ -57,27 +57,30 @@ impl CoinbaseAdapter {
     }
 
     /// Build paginated REST candle URLs, capped at 350 candles per call.
-    #[must_use]
     pub fn paginate_candle_urls(
         &self,
         symbol: &Symbol,
         start_unix: i64,
         end_unix: i64,
         granularity_secs: i64,
-    ) -> Vec<String> {
-        let product_id = self
-            .to_native_symbol(symbol)
-            .unwrap_or_else(|_| symbol.as_str().to_owned());
-        let step = granularity_secs.max(60) * (COINBASE_MAX_CANDLES_PER_CALL as i64);
+    ) -> Result<Vec<String>, AdapterError> {
+        let product_id = self.to_native_symbol(symbol)?;
         let gran = match granularity_secs {
             60 => "ONE_MINUTE",
             300 => "FIVE_MINUTE",
             900 => "FIFTEEN_MINUTE",
+            1800 => "THIRTY_MINUTE",
             3600 => "ONE_HOUR",
+            7200 => "TWO_HOUR",
             21_600 => "SIX_HOUR",
             86_400 => "ONE_DAY",
-            _ => "FIVE_MINUTE",
+            other => {
+                return Err(AdapterError::Unsupported(format!(
+                    "unsupported coinbase candle granularity: {other}s"
+                )));
+            }
         };
+        let step = granularity_secs * (COINBASE_MAX_CANDLES_PER_CALL as i64);
         let mut urls = Vec::new();
         let mut cursor = start_unix;
         while cursor < end_unix {
@@ -87,7 +90,7 @@ impl CoinbaseAdapter {
             ));
             cursor = page_end;
         }
-        urls
+        Ok(urls)
     }
 
     /// Enforce Coinbase's 1-second REST candle cache window.

@@ -56,6 +56,7 @@ pub struct PaperFill {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RehydratedOrder {
+    pub account_id: String,
     pub broker_order_id: String,
     pub client_order_id: String,
     pub symbol: String,
@@ -89,6 +90,7 @@ struct PaperOrderState {
 
 #[derive(Debug)]
 struct SimInner {
+    account_id: String,
     venue_name: String,
     fee_schedule: VenueFeeSchedule,
     latency: Duration,
@@ -118,8 +120,19 @@ impl PaperFillBroker {
         starting_quote_cash: Decimal,
         fee_schedule: VenueFeeSchedule,
     ) -> Self {
+        Self::new_for_account("", venue_name, starting_quote_cash, fee_schedule)
+    }
+
+    #[must_use]
+    pub fn new_for_account(
+        account_id: impl Into<String>,
+        venue_name: impl Into<String>,
+        starting_quote_cash: Decimal,
+        fee_schedule: VenueFeeSchedule,
+    ) -> Self {
         Self {
             inner: Mutex::new(SimInner {
+                account_id: account_id.into(),
                 venue_name: venue_name.into(),
                 fee_schedule,
                 latency: Duration::milliseconds(50),
@@ -530,8 +543,19 @@ fn record_fill(
     let quote_asset = parts.get(1).copied().unwrap_or("USD").to_owned();
     let gbp_value = (notional * st.gbp_fx_rate).round_dp(4);
 
+    let fill_id = if st.account_id.is_empty() {
+        format!("pfill-{seq}")
+    } else {
+        format!("pfill-{}-{seq}", st.account_id)
+    };
+    let gbp_fx_source = if quote_asset == "GBP" {
+        "native_gbp".to_owned()
+    } else {
+        "paper_fx".to_owned()
+    };
+
     let fill = PaperFill {
-        fill_id: format!("pfill-{seq}"),
+        fill_id,
         broker_order_id: ord.broker_order_id.clone(),
         client_order_id: ord.req.client_order_id.clone(),
         symbol: ord.req.symbol.clone(),
@@ -551,6 +575,7 @@ fn record_fill(
             fee_asset: parts.get(1).copied().unwrap_or("USD").to_owned(),
             gbp_value: gbp_value.to_string(),
             gbp_fx_rate: st.gbp_fx_rate.to_string(),
+            gbp_fx_source: Some(gbp_fx_source),
         },
     };
     st.fills.push(fill.clone());
@@ -673,7 +698,11 @@ impl Broker for PaperFillBroker {
 
         let seq = st.next_seq;
         st.next_seq += 1;
-        let oid = format!("paper-{}-{seq}", st.venue_name);
+        let oid = if st.account_id.is_empty() {
+            format!("paper-{}-{seq}", st.venue_name)
+        } else {
+            format!("paper-{}-{}-{seq}", st.account_id, st.venue_name)
+        };
         let created_at = req.created_at_utc.unwrap_or_else(Utc::now);
         let eligible_at = created_at + st.latency;
 

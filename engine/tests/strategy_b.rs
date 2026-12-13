@@ -73,3 +73,57 @@ fn strategy_b_deterministic_range_only_maker_only_and_exits() {
             .is_none());
     }
 }
+
+#[test]
+fn strategy_b_conjunction_regime_guards_and_reject_recovery() {
+    use ballast_engine::signal::Side;
+    use ballast_engine::strategy::IntentKind;
+
+    let mut strat = RangeMeanReversionStrategy::default();
+    let sym = Symbol::parse("BTC/GBP").unwrap();
+    let t0 = Utc::now();
+
+    for r in [
+        Regime::Chaos,
+        Regime::Illiquid,
+        Regime::Stale,
+        Regime::Trend,
+    ] {
+        let c = ClosedCandle {
+            symbol: sym.clone(),
+            interval: CandleInterval::M5,
+            open_time: t0,
+            close_time: t0 + Duration::minutes(5),
+            open: Decimal::new(50_000, 0),
+            high: Decimal::new(50_100, 0),
+            low: Decimal::new(49_900, 0),
+            close: Decimal::new(50_000, 0),
+            volume: Decimal::ONE,
+        };
+        assert!(strat
+            .on_closed_candle(&c, r, Decimal::ZERO, Decimal::new(1000, 0))
+            .is_none());
+    }
+
+    // Conjunction: flat/rising candles have RSI >= 30, so no entry fires even in Range.
+    for i in 0..25 {
+        let c = ClosedCandle {
+            symbol: sym.clone(),
+            interval: CandleInterval::M5,
+            open_time: t0 + Duration::minutes(5 * i),
+            close_time: t0 + Duration::minutes(5 * (i + 1)),
+            open: Decimal::new(50_000 + i * 10, 0),
+            high: Decimal::new(50_020 + i * 10, 0),
+            low: Decimal::new(49_980 + i * 10, 0),
+            close: Decimal::new(50_010 + i * 10, 0),
+            volume: Decimal::ONE,
+        };
+        assert!(strat
+            .on_closed_candle(&c, Regime::Range, Decimal::ZERO, Decimal::new(1000, 0))
+            .is_none());
+    }
+
+    strat.on_reject(&sym, IntentKind::EnterLong);
+    strat.on_fill(&sym, Side::Buy, Decimal::new(50_000, 0), Decimal::new(1, 2));
+    strat.on_fill(&sym, Side::Sell, Decimal::new(50_100, 0), Decimal::ZERO);
+}

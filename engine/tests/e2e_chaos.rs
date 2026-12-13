@@ -144,3 +144,101 @@ fn swap_adapter_proof_and_builtin_registry_construction() {
         Err(ConfigError::LiveModeDisabled)
     );
 }
+
+#[test]
+fn chaos_duplicate_fill_and_dual_account_restart_isolation() {
+    use ballast_engine::audit::{FillEconomics, MemoryAuditLog};
+    use ballast_engine::broker::{OrderType, TimeInForce};
+    use ballast_engine::ledger::PaperLedger;
+    use ballast_engine::paper_broker::{PaperFill, PaperFillBroker};
+    use ballast_engine::signal::Side;
+    use chrono::Utc;
+    use rust_decimal::Decimal;
+    use tempfile::tempdir;
+
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("chaos_dup.sqlite");
+    let ledger = PaperLedger::open(&db).unwrap();
+    ledger
+        .ensure_account("strategy_a", Decimal::new(1000, 0))
+        .unwrap();
+    ledger
+        .ensure_account("strategy_b", Decimal::new(1000, 0))
+        .unwrap();
+
+    let mut audit = MemoryAuditLog::new();
+    let t0 = Utc::now();
+    ledger
+        .record_order_accepted_full(
+            "sig-a",
+            "paper-strategy_a-kraken-1",
+            "cid-a",
+            "strategy_a",
+            "BTC/GBP",
+            "buy",
+            OrderType::Market,
+            TimeInForce::Ioc,
+            Decimal::new(1, 2),
+            None,
+            false,
+            t0,
+            &mut audit,
+        )
+        .unwrap();
+
+    let fill = PaperFill {
+        fill_id: "pfill-strategy_a-2".to_owned(),
+        broker_order_id: "paper-strategy_a-kraken-1".to_owned(),
+        client_order_id: "cid-a".to_owned(),
+        symbol: "BTC/GBP".to_owned(),
+        side: Side::Buy,
+        quantity: Decimal::new(1, 2),
+        price: Decimal::new(50_000, 0),
+        fee_amount: Decimal::new(125, 2),
+        fee_asset: "GBP".to_owned(),
+        is_maker: false,
+        filled_at_utc: t0,
+        economics: FillEconomics {
+            filled_at_utc: t0.to_rfc3339(),
+            base_asset: "BTC".to_owned(),
+            quote_asset: "GBP".to_owned(),
+            quantity: "0.01".to_owned(),
+            fee_amount: "1.25".to_owned(),
+            fee_asset: "GBP".to_owned(),
+            gbp_value: "500.00".to_owned(),
+            gbp_fx_rate: "1".to_owned(),
+            gbp_fx_source: Some("native_gbp".to_owned()),
+        },
+    };
+    assert!(ledger
+        .record_fill_idempotent("strategy_a", &fill, &mut audit)
+        .unwrap());
+    // Duplicate event must be ignored (no double fill).
+    assert!(!ledger
+        .record_fill_idempotent("strategy_a", &fill, &mut audit)
+        .unwrap());
+
+    let rec = ledger.recover().unwrap();
+    let brk_a = PaperFillBroker::new_for_account(
+        "strategy_a",
+        "kraken",
+        Decimal::new(1000, 0),
+        Default::default(),
+    );
+    let open_a: Vec<_> = rec
+        .open_orders
+        .into_iter()
+        .filter(|o| o.account_id == "strategy_a")
+        .collect();
+    brk_a.rehydrate(
+        rec.accounts
+            .iter()
+            .find(|(a, _)| a == "strategy_a")
+            .unwrap()
+            .1,
+        Default::default(),
+        open_a,
+        rec.next_seq,
+    );
+    assert_eq!(brk_a.quote_cash(), Decimal::new(49875, 2));
+}

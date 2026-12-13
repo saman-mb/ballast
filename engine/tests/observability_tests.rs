@@ -98,3 +98,55 @@ fn daily_consistency_report_math_and_markdown_json_rendering() {
     let json = serde_json::to_string(&rep).unwrap();
     assert!(json.contains("green_days_active_pct"));
 }
+
+#[test]
+fn report_kpis_cover_win_rate_profit_factor_expectancy_rolling_and_uptime() {
+    use ballast_engine::report::{compute_report, DailyDayInput};
+    use chrono::NaiveDate;
+    use rust_decimal::Decimal;
+    use std::collections::BTreeMap;
+
+    let mut reg = BTreeMap::new();
+    reg.insert("trend".to_owned(), 43_200);
+    reg.insert("range".to_owned(), 43_200);
+
+    let today = DailyDayInput {
+        utc_date: NaiveDate::from_ymd_opt(2026, 12, 13).unwrap(),
+        realized_pnl_gbp: Decimal::new(20, 0),
+        unrealized_pnl_gbp: Decimal::ZERO,
+        gross_edge_gbp: Decimal::new(25, 0),
+        fees_gbp: Decimal::new(5, 0),
+        slippage_gbp: Decimal::ZERO,
+        trade_count: 4,
+        win_count: 3,
+        max_intraday_drawdown_bps: 40,
+        cost_gate_rejections: 2,
+        stale_feed_seconds: 120,
+        uptime_seconds: 86_000,
+        halt_events: 0,
+        profit_lock_events: 1,
+        regime_seconds: reg,
+    };
+
+    let hist = vec![
+        DailyDayInput {
+            utc_date: NaiveDate::from_ymd_opt(2026, 12, 12).unwrap(),
+            realized_pnl_gbp: Decimal::new(-10, 0),
+            gross_edge_gbp: Decimal::ZERO,
+            fees_gbp: Decimal::new(2, 0),
+            trade_count: 2,
+            win_count: 0,
+            ..today.clone()
+        },
+        today.clone(),
+    ];
+
+    let rep = compute_report(&today, &hist);
+    assert_eq!(rep.net_pnl_gbp, Decimal::new(15, 0));
+    assert_eq!(rep.stale_feed_minutes, Decimal::new(2, 0));
+    assert!(rep.trade_win_rate_pct > Decimal::ZERO);
+    assert!(rep.profit_factor > Decimal::ONE);
+    assert!(rep.net_expectancy_gbp > Decimal::ZERO);
+    assert_eq!(rep.rolling_7d_net_gbp, Decimal::new(3, 0));
+    assert!(rep.uptime_pct > Decimal::new(99, 0));
+}

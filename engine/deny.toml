@@ -27,6 +27,10 @@ confidence-threshold = 0.8
 [bans]
 multiple-versions = "allow"
 wildcards = "deny"
+deny = [
+    { crate = "openssl-sys" },
+    { crate = "native-tls" },
+]
 
 [sources]
 unknown-registry = "deny"

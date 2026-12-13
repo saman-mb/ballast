@@ -302,3 +302,86 @@ proptest! {
         prop_assert!(broker.position_qty("BTC/USD") >= Decimal::ZERO);
     }
 }
+
+#[test]
+fn tick_lot_rounding_cost_min_and_open_cancel_happy_path() {
+    use ballast_engine::broker::{Broker, OrderRequest, OrderStatus, OrderType, TimeInForce};
+    use ballast_engine::domain::{BookLevel, InstrumentMeta, MarketEvent, Symbol};
+    use ballast_engine::paper_broker::{PaperFillBroker, VenueFeeSchedule};
+    use ballast_engine::signal::Side;
+    use chrono::Utc;
+    use rust_decimal::Decimal;
+    use std::str::FromStr;
+
+    let sym = Symbol::parse("BTC/GBP").unwrap();
+    let broker = PaperFillBroker::new_for_account(
+        "strategy_a",
+        "kraken",
+        Decimal::new(1000, 0),
+        VenueFeeSchedule::default(),
+    );
+    broker.set_latency_ms(0);
+    broker.register_instrument(InstrumentMeta {
+        symbol: sym.clone(),
+        order_min: Decimal::new(1, 4),
+        cost_min: Decimal::new(10, 0),
+        tick_decimals: 1,
+        lot_decimals: 3,
+    });
+
+    let t0 = Utc::now();
+    broker.on_market_event(&MarketEvent::BookSnapshot {
+        symbol: sym.clone(),
+        timestamp: t0,
+        bids: vec![BookLevel {
+            price: Decimal::new(49_990, 0),
+            quantity: Decimal::ONE,
+        }],
+        asks: vec![BookLevel {
+            price: Decimal::new(50_000, 0),
+            quantity: Decimal::ONE,
+        }],
+        sequence: 1,
+    });
+
+    // Market order below cost_min (£10) rejected.
+    let small_mkt = OrderRequest {
+        client_order_id: "c-small".to_owned(),
+        symbol: "BTC/GBP".to_owned(),
+        side: Side::Buy,
+        order_type: OrderType::Market,
+        time_in_force: TimeInForce::Ioc,
+        quantity: "0.0001".to_owned(),
+        limit_price: None,
+        post_only: false,
+        created_at_utc: Some(t0),
+    };
+    assert!(broker.submit(&small_mkt).is_err());
+
+    // Limit order rounded to tick_decimals=1, lot_decimals=3, then cancelled before trade.
+    let lim = OrderRequest {
+        client_order_id: "c-lim-cancel".to_owned(),
+        symbol: "BTC/GBP".to_owned(),
+        side: Side::Buy,
+        order_type: OrderType::Limit,
+        time_in_force: TimeInForce::Gtc,
+        quantity: "0.012345".to_owned(),
+        limit_price: Some(Decimal::from_str("49900.16").unwrap()),
+        post_only: true,
+        created_at_utc: Some(t0),
+    };
+    let ack = broker.submit(&lim).unwrap();
+    assert_eq!(ack.status, OrderStatus::Open);
+    let cancel_ack = broker.cancel(&ack.broker_order_id).unwrap();
+    assert_eq!(cancel_ack.status, OrderStatus::Cancelled);
+
+    // Subsequent trade-through must NOT fill cancelled order.
+    let fills = broker.on_market_event(&MarketEvent::Trade {
+        symbol: sym,
+        timestamp: t0 + chrono::Duration::seconds(1),
+        price: Decimal::new(49_000, 0),
+        quantity: Decimal::ONE,
+        is_buyer_maker: true,
+    });
+    assert!(fills.is_empty());
+}

@@ -340,6 +340,7 @@ fn memory_audit_log_stores_events_including_gbp_fill_fields() {
             fee_asset: "USD".to_owned(),
             gbp_value: "75.00".to_owned(),
             gbp_fx_rate: "0.79".to_owned(),
+            gbp_fx_source: Some("paper_fx".to_owned()),
         },
     });
     log.append(AuditEvent::KillSwitch {
@@ -361,5 +362,48 @@ fn memory_audit_log_stores_events_including_gbp_fill_fields() {
             assert_eq!(economics.gbp_fx_rate, "0.79");
         }
         other => panic!("expected fill, got {other:?}"),
+    }
+}
+
+#[test]
+fn phase1_direct_dependencies_match_allowlist() {
+    let cargo_toml = include_str!("../Cargo.toml");
+    let approved = [
+        "chrono",
+        "chrono-tz",
+        "clap",
+        "crc32fast",
+        "futures-util",
+        "reqwest",
+        "rusqlite",
+        "rust_decimal",
+        "serde",
+        "serde_json",
+        "serde_yaml",
+        "thiserror",
+        "tokio",
+        "tokio-tungstenite",
+        "tracing",
+        "tracing-subscriber",
+        "uuid",
+    ];
+    let mut in_deps = false;
+    for line in cargo_toml.lines() {
+        let trimmed = line.trim();
+        if trimmed == "[dependencies]" {
+            in_deps = true;
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            in_deps = false;
+            continue;
+        }
+        if in_deps && !trimmed.is_empty() && !trimmed.starts_with('#') {
+            let crate_name = trimmed.split('=').next().unwrap_or("").trim();
+            assert!(
+                approved.contains(&crate_name),
+                "unapproved direct dependency in Cargo.toml: {crate_name}"
+            );
+        }
     }
 }

@@ -51,6 +51,7 @@ pub struct TrendBreakoutStrategy {
     entry_price: Option<Decimal>,
     peak_since_entry: Option<Decimal>,
     pending_entry: bool,
+    pending_exit: bool,
     bars_held: usize,
     seq: u64,
 }
@@ -70,6 +71,7 @@ impl TrendBreakoutStrategy {
             entry_price: None,
             peak_since_entry: None,
             pending_entry: false,
+            pending_exit: false,
             bars_held: 0,
             seq: 0,
         }
@@ -109,11 +111,28 @@ impl Strategy for TrendBreakoutStrategy {
                 }
             }
             Side::Sell if position_qty <= Decimal::ZERO => {
+                self.pending_exit = false;
                 self.entry_price = None;
                 self.peak_since_entry = None;
                 self.bars_held = 0;
             }
-            Side::Sell => {}
+            Side::Sell => {
+                self.pending_exit = false;
+            }
+        }
+    }
+
+    fn on_reject(&mut self, _symbol: &Symbol, kind: IntentKind) {
+        match kind {
+            IntentKind::EnterLong => self.pending_entry = false,
+            IntentKind::ExitLong | IntentKind::ReduceLong => self.pending_exit = false,
+        }
+    }
+
+    fn on_cancel(&mut self, _symbol: &Symbol, kind: IntentKind) {
+        match kind {
+            IntentKind::EnterLong => self.pending_entry = false,
+            IntentKind::ExitLong | IntentKind::ReduceLong => self.pending_exit = false,
         }
     }
 
@@ -160,14 +179,13 @@ impl Strategy for TrendBreakoutStrategy {
                 e * (Decimal::ONE - self.config.hard_stop_pct)
             });
 
-            if candle.close <= trailing_stop
-                || candle.close <= hard_stop
-                || self.bars_held >= self.config.max_hold_bars
+            if !self.pending_exit
+                && (candle.close <= trailing_stop
+                    || candle.close <= hard_stop
+                    || self.bars_held >= self.config.max_hold_bars)
             {
                 self.seq += 1;
-                self.entry_price = None;
-                self.peak_since_entry = None;
-                self.bars_held = 0;
+                self.pending_exit = true;
                 return Some(Intent {
                     intent_id: format!("stra-exit-{}", self.seq),
                     symbol: candle.symbol.clone(),

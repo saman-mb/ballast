@@ -101,6 +101,7 @@ fn kill_mid_order_restart_recovery_and_idempotent_fill() {
             fee_asset: "GBP".to_owned(),
             gbp_value: "500.00".to_owned(),
             gbp_fx_rate: "1".to_owned(),
+            gbp_fx_source: Some("native_gbp".to_owned()),
         },
     };
     assert!(ledger
@@ -136,4 +137,165 @@ fn kill_mid_order_restart_recovery_and_idempotent_fill() {
         .events()
         .iter()
         .any(|e| matches!(e, AuditEvent::Fill { .. })));
+}
+
+#[test]
+fn ledger_partial_fills_tables_and_dual_account_partitioning() {
+    use ballast_engine::broker::{OrderType, TimeInForce};
+    use ballast_engine::report::{compute_report, DailyDayInput};
+    use chrono::NaiveDate;
+    use std::collections::BTreeMap;
+
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("full_roundtrip.sqlite");
+    let ledger = PaperLedger::open(&db).unwrap();
+    ledger
+        .ensure_account("strategy_a", Decimal::new(1000, 0))
+        .unwrap();
+    ledger
+        .ensure_account("strategy_b", Decimal::new(1000, 0))
+        .unwrap();
+
+    let mut audit = MemoryAuditLog::new();
+    let t0 = Utc::now();
+    // Strategy A submits order with seq 1, Strategy B submits order with seq 2 (non-colliding).
+    ledger
+        .record_order_accepted_full(
+            "sig-a-1",
+            "paper-strategy_a-kraken-1",
+            "cid-a-1",
+            "strategy_a",
+            "BTC/GBP",
+            "buy",
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            Decimal::new(2, 2), // 0.02
+            Some(Decimal::new(50_000, 0)),
+            true,
+            t0,
+            &mut audit,
+        )
+        .unwrap();
+    ledger
+        .record_order_accepted_full(
+            "sig-b-1",
+            "paper-strategy_b-kraken-2",
+            "cid-b-1",
+            "strategy_b",
+            "ETH/GBP",
+            "buy",
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            Decimal::new(1, 1), // 0.1
+            Some(Decimal::new(3_000, 0)),
+            true,
+            t0,
+            &mut audit,
+        )
+        .unwrap();
+
+    // Partial fill on strategy_a (0.01 of 0.02).
+    let pf1 = PaperFill {
+        fill_id: "pfill-strategy_a-3".to_owned(),
+        broker_order_id: "paper-strategy_a-kraken-1".to_owned(),
+        client_order_id: "cid-a-1".to_owned(),
+        symbol: "BTC/GBP".to_owned(),
+        side: Side::Buy,
+        quantity: Decimal::new(1, 2),
+        price: Decimal::new(50_000, 0),
+        fee_amount: Decimal::new(125, 2),
+        fee_asset: "GBP".to_owned(),
+        is_maker: true,
+        filled_at_utc: t0,
+        economics: FillEconomics {
+            filled_at_utc: t0.to_rfc3339(),
+            base_asset: "BTC".to_owned(),
+            quote_asset: "GBP".to_owned(),
+            quantity: "0.01".to_owned(),
+            fee_amount: "1.25".to_owned(),
+            fee_asset: "GBP".to_owned(),
+            gbp_value: "500.00".to_owned(),
+            gbp_fx_rate: "1".to_owned(),
+            gbp_fx_source: Some("native_gbp".to_owned()),
+        },
+    };
+    assert!(ledger
+        .record_fill_idempotent("strategy_a", &pf1, &mut audit)
+        .unwrap());
+
+    let rec = ledger.recover().unwrap();
+    assert_eq!(rec.open_orders.len(), 2);
+    assert_eq!(
+        rec.open_orders
+            .iter()
+            .filter(|o| o.account_id == "strategy_a")
+            .count(),
+        1
+    );
+    assert_eq!(
+        rec.open_orders
+            .iter()
+            .filter(|o| o.account_id == "strategy_b")
+            .count(),
+        1
+    );
+    assert!(rec.next_seq >= 4);
+
+    // Remaining fill marks strategy_a order filled.
+    let pf2 = PaperFill {
+        fill_id: "pfill-strategy_a-4".to_owned(),
+        ..pf1
+    };
+    assert!(ledger
+        .record_fill_idempotent("strategy_a", &pf2, &mut audit)
+        .unwrap());
+    let rec2 = ledger.recover().unwrap();
+    assert_eq!(
+        rec2.open_orders
+            .iter()
+            .filter(|o| o.account_id == "strategy_a")
+            .count(),
+        0
+    );
+
+    // Exercise equity_snapshots, daily_stats, risk_rejections, setup_features.
+    ledger
+        .record_equity_snapshot("strategy_a", Decimal::new(1010, 0))
+        .unwrap();
+    ledger
+        .record_risk_rejection("sig-rej-1", "cost_gate", "below 2.5x")
+        .unwrap();
+    ledger
+        .record_setup_feature("feat-1", "sig-a-1", "strategy_a", 1, "{}", None)
+        .unwrap();
+    let day = DailyDayInput {
+        utc_date: NaiveDate::from_ymd_opt(2026, 12, 13).unwrap(),
+        realized_pnl_gbp: Decimal::new(10, 0),
+        unrealized_pnl_gbp: Decimal::ZERO,
+        gross_edge_gbp: Decimal::new(12, 0),
+        fees_gbp: Decimal::new(2, 0),
+        slippage_gbp: Decimal::ZERO,
+        trade_count: 2,
+        win_count: 1,
+        max_intraday_drawdown_bps: 20,
+        cost_gate_rejections: 1,
+        stale_feed_seconds: 0,
+        uptime_seconds: 86_400,
+        halt_events: 0,
+        profit_lock_events: 0,
+        regime_seconds: BTreeMap::new(),
+    };
+    ledger
+        .upsert_daily_stats(
+            "strategy_a",
+            &day,
+            Decimal::new(1000, 0),
+            Decimal::new(1010, 0),
+            Decimal::new(1015, 0),
+        )
+        .unwrap();
+    let hist = ledger.load_daily_stats("strategy_a", 30).unwrap();
+    assert_eq!(hist.len(), 1);
+    let rep = compute_report(&day, &hist);
+    assert_eq!(rep.net_pnl_gbp, Decimal::new(8, 0));
 }

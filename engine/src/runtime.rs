@@ -54,6 +54,7 @@ pub struct DaemonConfig {
     pub agent_config_path: PathBuf,
     pub venue: String,
     pub ws_url_override: Option<String>,
+    pub rest_base_override: Option<String>,
     pub health_bind: SocketAddr,
     pub report_dir: Option<PathBuf>,
     pub profit_lock_mode: ProfitLockMode,
@@ -70,6 +71,7 @@ impl Default for DaemonConfig {
             agent_config_path: PathBuf::from("config/agent.example.yaml"),
             venue: "kraken".to_owned(),
             ws_url_override: None,
+            rest_base_override: None,
             health_bind: "127.0.0.1:9100".parse().unwrap(),
             report_dir: None,
             profit_lock_mode: ProfitLockMode::FixedTarget { target_bps: 75 },
@@ -185,7 +187,11 @@ pub async fn run_daemon_until_shutdown(
     let allowlist = load_allowlist_yaml(&allowlist_path).map_err(|e| e.to_string())?;
     let fees_map = load_fees_yaml(&cfg.fees_config_path).map_err(|e| e.to_string())?;
     let fee_schedule = fees_map.get(&cfg.venue).cloned().unwrap_or_default();
-    let agent_cfg: AgentConfig = load_agent_config_yaml(&cfg.agent_config_path).unwrap_or_default();
+    let agent_cfg: AgentConfig = if cfg.agent_config_path.exists() {
+        load_agent_config_yaml(&cfg.agent_config_path).map_err(|e| e.to_string())?
+    } else {
+        AgentConfig::default()
+    };
 
     let obs_cfg = ObservabilityConfig {
         health_bind: cfg.health_bind,
@@ -204,18 +210,31 @@ pub async fn run_daemon_until_shutdown(
         ..DailyControlsConfig::default()
     };
 
-    let broker_a = Arc::new(PaperFillBroker::new(
+    let broker_a = Arc::new(PaperFillBroker::new_for_account(
+        "strategy_a",
         &cfg.venue,
         starting_equity,
         fee_schedule.clone(),
     ));
-    let broker_b = Arc::new(PaperFillBroker::new(
+    let broker_b = Arc::new(PaperFillBroker::new_for_account(
+        "strategy_b",
         &cfg.venue,
         starting_equity,
         fee_schedule.clone(),
     ));
     broker_a.set_latency_ms(0);
     broker_b.set_latency_ms(0);
+    for sym in &cfg.symbols {
+        let meta = crate::domain::InstrumentMeta {
+            symbol: sym.clone(),
+            order_min: Decimal::new(1, 4),
+            cost_min: Decimal::ONE,
+            tick_decimals: 2,
+            lot_decimals: 6,
+        };
+        broker_a.register_instrument(meta.clone());
+        broker_b.register_instrument(meta);
+    }
 
     let mut rm_a = RiskManager::new(limits, controls, today);
     let mut rm_b = RiskManager::new(limits, controls, today);
@@ -253,8 +272,20 @@ pub async fn run_daemon_until_shutdown(
             .map(|(_, s, q)| (s.clone(), *q))
             .collect();
 
-        broker_a.rehydrate(cash_a, pos_a, rec.open_orders.clone(), rec.next_seq);
-        broker_b.rehydrate(cash_b, pos_b, rec.open_orders, rec.next_seq);
+        let open_a: Vec<_> = rec
+            .open_orders
+            .iter()
+            .filter(|o| o.account_id == "strategy_a")
+            .cloned()
+            .collect();
+        let open_b: Vec<_> = rec
+            .open_orders
+            .into_iter()
+            .filter(|o| o.account_id == "strategy_b")
+            .collect();
+
+        broker_a.rehydrate(cash_a, pos_a, open_a, rec.next_seq);
+        broker_b.rehydrate(cash_b, pos_b, open_b, rec.next_seq);
         l.load_risk_state("strategy_a", &mut rm_a)
             .map_err(|e| e.to_string())?;
         l.load_risk_state("strategy_b", &mut rm_b)
@@ -262,11 +293,21 @@ pub async fn run_daemon_until_shutdown(
     }
 
     let registry = AdapterRegistry::with_builtin();
-    let adapter: Arc<dyn crate::adapter::MarketDataAdapter> = Arc::from(
-        registry
-            .create(&cfg.venue)
-            .ok_or_else(|| format!("unknown adapter: {}", cfg.venue))?,
-    );
+    let binance_adapter: Option<Arc<crate::adapter::binance::BinanceAdapter>> =
+        if cfg.venue == "binance" {
+            Some(Arc::new(crate::adapter::binance::BinanceAdapter::new()))
+        } else {
+            None
+        };
+    let adapter: Arc<dyn crate::adapter::MarketDataAdapter> = if let Some(ba) = &binance_adapter {
+        Arc::clone(ba) as Arc<dyn crate::adapter::MarketDataAdapter>
+    } else {
+        Arc::from(
+            registry
+                .create(&cfg.venue)
+                .ok_or_else(|| format!("unknown adapter: {}", cfg.venue))?,
+        )
+    };
     let subscribe_frames = adapter
         .subscribe_messages(&cfg.symbols, &cfg.intervals)
         .map_err(|e| e.to_string())?;
@@ -292,6 +333,14 @@ pub async fn run_daemon_until_shutdown(
     };
 
     let ws_shutdown_rx = shutdown_rx.clone();
+    let seed_symbols = cfg.symbols.clone();
+    let seed_rest_base = cfg.rest_base_override.clone().or_else(|| {
+        if cfg.ws_url_override.is_none() {
+            Some(crate::adapter::binance::BINANCE_REST_BASE.to_owned())
+        } else {
+            None
+        }
+    });
     let ws_handle = spawn_supervised(
         "market_data_adapter",
         BackoffPolicy::default(),
@@ -299,9 +348,29 @@ pub async fn run_daemon_until_shutdown(
         move || {
             let ws_cfg = ws_cfg.clone();
             let adapter = Arc::clone(&adapter);
+            let binance_adapter = binance_adapter.clone();
+            let seed_symbols = seed_symbols.clone();
+            let seed_rest_base = seed_rest_base.clone();
             let ev_tx = ev_tx.clone();
             let srx = ws_shutdown_rx.clone();
             async move {
+                if let (Some(ba), Some(rest_base)) = (&binance_adapter, &seed_rest_base) {
+                    if let Ok(http) = crate::transport::PublicHttpClient::new(5) {
+                        match ba
+                            .seed_depth_snapshots(rest_base, &http, &seed_symbols, 100)
+                            .await
+                        {
+                            Ok(snaps) => {
+                                for s in snaps {
+                                    let _ = ev_tx.send(s).await;
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(error = %err, "binance depth snapshot seed failed");
+                            }
+                        }
+                    }
+                }
                 run_public_ws_loop(ws_cfg, adapter, ev_tx, srx).await;
                 Ok(())
             }
@@ -317,9 +386,20 @@ pub async fn run_daemon_until_shutdown(
     let mut strat_a = TrendBreakoutStrategy::default();
     let mut strat_b = RangeMeanReversionStrategy::default();
     let mut router = RegimeRouter::default();
-    let mut bars: Vec<OhlcBar> = Vec::new();
+    let mut bars: HashMap<(Symbol, CandleInterval), Vec<OhlcBar>> = HashMap::new();
     let mut last_prices: HashMap<String, Decimal> = HashMap::new();
     let mut audit = MemoryAuditLog::new();
+    let start_ts = Utc::now().to_rfc3339();
+    audit.append(crate::audit::AuditEvent::StrategyConfigured {
+        occurred_at_utc: start_ts.clone(),
+        strategy_id: strat_a.id().to_owned(),
+        parameters: strat_a.parameters_summary(),
+    });
+    audit.append(crate::audit::AuditEvent::StrategyConfigured {
+        occurred_at_utc: start_ts,
+        strategy_id: strat_b.id().to_owned(),
+        parameters: strat_b.parameters_summary(),
+    });
     let rt_cost_bps = (fee_schedule.maker_bps * Decimal::TWO)
         .to_i64()
         .unwrap_or(50);
@@ -335,10 +415,28 @@ pub async fn run_daemon_until_shutdown(
                 let Some(ev) = maybe_ev else { break; };
                 let trace_id = uuid::Uuid::new_v4().to_string();
 
-                if let MarketEvent::Status { status: FeedStatus::Stale, .. } = &ev {
+                if let MarketEvent::Status { status, .. } = &ev {
                     let now_s = Utc::now().to_rfc3339();
-                    rm_a.set_feed_stale(120, &mut audit, &now_s);
-                    rm_b.set_feed_stale(120, &mut audit, &now_s);
+                    match status {
+                        FeedStatus::Stale => {
+                            rm_a.set_feed_stale(120, &mut audit, &now_s);
+                            rm_b.set_feed_stale(120, &mut audit, &now_s);
+                        }
+                        FeedStatus::Disconnected => {
+                            let was_engaged = kill_switch.is_engaged();
+                            rm_a.record_error(&mut kill_switch, &mut audit, &now_s);
+                            rm_b.record_error(&mut kill_switch, &mut audit, &now_s);
+                            if !was_engaged && kill_switch.is_engaged() {
+                                let l = ledger.lock().await;
+                                let _ = l.record_kill_switch(&kill_switch, "risk_manager", &mut audit);
+                            }
+                        }
+                        FeedStatus::Connected => {
+                            rm_a.record_success();
+                            rm_b.record_success();
+                        }
+                        FeedStatus::Reconnecting => {}
+                    }
                     let l = ledger.lock().await;
                     let _ = l.save_risk_state("strategy_a", &rm_a);
                     let _ = l.save_risk_state("strategy_b", &rm_b);
@@ -377,8 +475,11 @@ pub async fn run_daemon_until_shutdown(
                     let c_date = candle.close_time.date_naive();
                     rm_a.on_utc_date(c_date);
                     rm_b.on_utc_date(c_date);
-                    bars.push(candle.as_bar());
-                    let adx_v = crate::indicators::adx(&bars, 14).unwrap_or(Decimal::new(20, 0));
+                    let iv_bars = bars
+                        .entry((candle.symbol.clone(), candle.interval))
+                        .or_default();
+                    iv_bars.push(candle.as_bar());
+                    let adx_v = crate::indicators::adx(iv_bars, 14).unwrap_or(Decimal::new(20, 0));
                     let regime = router.update(adx_v, Decimal::new(50, 0), Decimal::new(5, 0), false);
 
                     for (acct, brk, rm, strat) in [
@@ -429,6 +530,13 @@ pub async fn run_daemon_until_shutdown(
                                     }
                                     Err(err) => {
                                         tracing::warn!(trace_id = %trace_id, error = %err, "meta_filter failed; continuing fail-safe");
+                                        let was_engaged = kill_switch.is_engaged();
+                                        let now_s = Utc::now().to_rfc3339();
+                                        rm.record_error(&mut kill_switch, &mut audit, &now_s);
+                                        if !was_engaged && kill_switch.is_engaged() {
+                                            let l = ledger.lock().await;
+                                            let _ = l.record_kill_switch(&kill_switch, "risk_manager", &mut audit);
+                                        }
                                     }
                                 }
                             }
@@ -462,6 +570,7 @@ pub async fn run_daemon_until_shutdown(
                                     dd_bps,
                                 ) {
                                     Ok(oid) => {
+                                        rm.record_success();
                                         tracing::info!(trace_id = %trace_id, account = acct, order_id = %oid, "order accepted");
                                         let l = ledger.lock().await;
                                         let _ = l.record_order_accepted_full(
@@ -472,7 +581,11 @@ pub async fn run_daemon_until_shutdown(
                                             intent.symbol.as_str(),
                                             if matches!(intent.kind, crate::strategy::IntentKind::EnterLong) { "buy" } else { "sell" },
                                             intent.order_type,
-                                            crate::broker::TimeInForce::Gtc,
+                                            if intent.order_type == crate::broker::OrderType::Market {
+                                                crate::broker::TimeInForce::Ioc
+                                            } else {
+                                                crate::broker::TimeInForce::Gtc
+                                            },
                                             intent.quantity,
                                             intent.limit_price,
                                             intent.post_only,
@@ -482,12 +595,15 @@ pub async fn run_daemon_until_shutdown(
                                         let _ = l.save_risk_state(acct, rm);
                                     }
                                     Err(reason) => {
+                                        strat.on_reject(&intent.symbol, intent.kind);
                                         tracing::info!(trace_id = %trace_id, account = acct, reason = %reason, "intent rejected");
                                         let l = ledger.lock().await;
                                         let _ = l.record_risk_rejection(&intent.intent_id, "risk_or_kill_switch", &reason);
                                         let _ = l.save_risk_state(acct, rm);
                                     }
                                 }
+                            } else {
+                                strat.on_reject(&intent.symbol, intent.kind);
                             }
                         }
                     }
