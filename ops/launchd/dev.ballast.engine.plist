@@ -12,13 +12,14 @@
   <key>ProgramArguments</key>
   <array>
     <string>__BALLAST_ENGINE_BIN__</string>
+    <string>run</string>
   </array>
   <key>WorkingDirectory</key>
   <string>__BALLAST_REPO_ROOT__</string>
   <key>RunAtLoad</key>
   <false/>
   <key>KeepAlive</key>
-  <false/>
+  <true/>
   <key>ProcessType</key>
   <string>Background</string>
   <key>StandardOutPath</key>
