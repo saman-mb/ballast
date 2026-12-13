@@ -51,6 +51,7 @@ async fn e2e_fake_ws_to_paper_fill_and_sqlite_persistence() {
         ping_interval: std::time::Duration::from_secs(5),
         stale_timeout: std::time::Duration::from_secs(5),
         require_book_resync: false,
+        max_session_duration: None,
     };
     let adapter = Arc::new(FixtureMockAdapter::new());
     let h = tokio::spawn(run_public_ws_loop(cfg, adapter, tx, srx));

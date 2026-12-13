@@ -82,6 +82,30 @@ fn kraken_book_checksum_valid_and_desync_on_mismatch() {
         .subscribe_messages(&[Symbol::parse("BTC/USD").unwrap()], &[CandleInterval::M5])
         .unwrap();
     assert!(subs_d25.iter().any(|m| m.contains(r#""depth":25"#)));
+
+    // Drive snapshot -> valid delta -> bad-checksum delta through parse_ws_message.
+    let adapter = KrakenAdapter::new(KrakenBookDepth::D10);
+    let snap = format!(
+        r#"{{"channel":"book","type":"snapshot","data":[{{"symbol":"XBT/USD","bids":[{{"price":"95000.0","qty":"2.5"}}],"asks":[{{"price":"95001.0","qty":"1.5"}}],"checksum":{valid},"timestamp":"2026-12-12T18:00:00Z"}}]}}"#
+    );
+    assert!(adapter.parse_ws_message(&snap).is_ok());
+
+    let mut hasher2 = Hasher::new();
+    hasher2.update(b"9500101595000030");
+    let valid2 = hasher2.finalize();
+    let delta_ok = format!(
+        r#"{{"channel":"book","type":"update","data":[{{"symbol":"XBT/USD","bids":[{{"price":"95000.0","qty":"3.0"}}],"asks":[],"checksum":{valid2},"timestamp":"2026-12-12T18:00:01Z"}}]}}"#
+    );
+    assert!(adapter.parse_ws_message(&delta_ok).is_ok());
+
+    let delta_bad = format!(
+        r#"{{"channel":"book","type":"update","data":[{{"symbol":"XBT/USD","bids":[{{"price":"95000.0","qty":"3.0"}}],"asks":[],"checksum":{},"timestamp":"2026-12-12T18:00:02Z"}}]}}"#,
+        valid2.wrapping_add(1)
+    );
+    assert!(matches!(
+        adapter.parse_ws_message(&delta_bad),
+        Err(AdapterError::Desync(_))
+    ));
 }
 
 #[tokio::test]

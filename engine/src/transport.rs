@@ -194,8 +194,7 @@ impl PublicHttpClient {
                 .headers()
                 .get(RETRY_AFTER)
                 .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .map(Duration::from_secs);
+                .and_then(parse_retry_after);
             if let Some(delay) = retry_after {
                 self.limiter.apply_retry_after(delay).await;
             }
@@ -223,6 +222,20 @@ impl PublicHttpClient {
     }
 }
 
+fn parse_retry_after(raw: &str) -> Option<Duration> {
+    let trimmed = raw.trim();
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(trimmed) {
+        let diff = dt.with_timezone(&chrono::Utc) - chrono::Utc::now();
+        if let Ok(std_dur) = diff.to_std() {
+            return Some(std_dur);
+        }
+    }
+    None
+}
+
 /// Configuration for [`PublicWsTransport`]. No credential or signing fields.
 #[derive(Debug, Clone)]
 pub struct WsTransportConfig {
@@ -233,6 +246,7 @@ pub struct WsTransportConfig {
     pub ping_interval: Duration,
     pub stale_timeout: Duration,
     pub require_book_resync: bool,
+    pub max_session_duration: Option<Duration>,
 }
 
 /// Drives a public WebSocket connection with automatic reconnect, resubscribe,
@@ -283,7 +297,14 @@ pub async fn run_public_ws_loop(
                     let mut stale_tick = tokio::time::interval(Duration::from_millis(50));
                     stale_tick.tick().await;
 
+                    let session_start = Instant::now();
                     loop {
+                        if let Some(max_dur) = config.max_session_duration {
+                            if session_start.elapsed() >= max_dur {
+                                let _ = write.close().await;
+                                break;
+                            }
+                        }
                         tokio::select! {
                             _ = shutdown_rx.changed() => {
                                 if *shutdown_rx.borrow() {
@@ -336,6 +357,14 @@ pub async fn run_public_ws_loop(
                                                     timestamp: chrono::Utc::now(),
                                                     status: FeedStatus::Reconnecting,
                                                     detail: format!("desync: {reason}"),
+                                                }).await;
+                                                break;
+                                            }
+                                            Err(AdapterError::Reconnect(reason)) => {
+                                                let _ = events_tx.send(MarketEvent::Status {
+                                                    timestamp: chrono::Utc::now(),
+                                                    status: FeedStatus::Reconnecting,
+                                                    detail: format!("reconnect: {reason}"),
                                                 }).await;
                                                 break;
                                             }

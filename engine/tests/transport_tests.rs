@@ -59,6 +59,7 @@ async fn transport_handles_disconnect_malformed_frames_and_book_resync() {
         ping_interval: Duration::from_secs(5),
         stale_timeout: Duration::from_secs(5),
         require_book_resync: true,
+        max_session_duration: None,
     };
 
     let adapter = Arc::new(FixtureMockAdapter::new());
@@ -121,6 +122,7 @@ async fn transport_marks_silent_feed_stale_and_reconnects() {
         ping_interval: Duration::from_secs(5),
         stale_timeout: Duration::from_millis(80),
         require_book_resync: false,
+        max_session_duration: None,
     };
 
     let adapter = Arc::new(FixtureMockAdapter::new());

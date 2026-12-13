@@ -40,14 +40,30 @@ fn binance_parses_combined_streams_and_detects_depth_gap() {
     let kline = r#"{"stream":"btcusdt@kline_5m","data":{"e":"kline","E":1765562400000,"s":"BTCUSDT","k":{"t":1765562400000,"T":1765562700000,"s":"BTCUSDT","i":"5m","o":"95000","c":"95050","h":"95100","l":"94950","v":"10.5","x":true}}}"#;
     let depth = r#"{"stream":"btcusdt@depth@100ms","data":{"e":"depthUpdate","E":1765562400000,"s":"BTCUSDT","U":100,"u":101,"b":[["95000.00","1.0"]],"a":[["95010.00","1.0"]]}}"#;
 
-    for frame in [trade, kline, depth] {
+    for frame in [trade, kline] {
         assert!(!adapter.parse_ws_message(frame).unwrap().is_empty());
     }
+
+    // depthUpdate before snapshot -> Desync.
+    assert!(matches!(
+        adapter.parse_ws_message(depth),
+        Err(AdapterError::Desync(_))
+    ));
+
+    // Seed snapshot -> valid depthUpdate -> stale depthUpdate ignored -> gap Desync.
+    adapter.apply_depth_snapshot(&Symbol::parse("BTC/USDT").unwrap(), 99, vec![], vec![]);
+    assert_eq!(adapter.parse_ws_message(depth).unwrap().len(), 1);
+    assert!(adapter.parse_ws_message(depth).unwrap().is_empty());
+    let gap = r#"{"stream":"btcusdt@depth@100ms","data":{"e":"depthUpdate","E":1765562400000,"s":"BTCUSDT","U":105,"u":106,"b":[],"a":[]}}"#;
+    assert!(matches!(
+        adapter.parse_ws_message(gap),
+        Err(AdapterError::Desync(_))
+    ));
 
     let shutdown = r#"{"event":"serverShutdown"}"#;
     assert!(matches!(
         adapter.parse_ws_message(shutdown),
-        Err(AdapterError::Transient(_))
+        Err(AdapterError::Reconnect(_))
     ));
 
     adapter.last_update_id = Some(100);

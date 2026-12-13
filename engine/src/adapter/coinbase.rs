@@ -11,7 +11,9 @@ use crate::signal::Venue;
 use chrono::{DateTime, TimeZone, Utc};
 use rust_decimal::Decimal;
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::str::FromStr;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub const COINBASE_WS_URL: &str = "wss://advanced-trade-ws.coinbase.com";
@@ -19,16 +21,38 @@ pub const COINBASE_REST_BASE: &str = "https://api.coinbase.com/api/v3/brokerage/
 pub const COINBASE_MAX_CANDLES_PER_CALL: usize = 350;
 pub const COINBASE_CACHE_WINDOW: Duration = Duration::from_secs(1);
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
+struct PendingCandle {
+    open_time: DateTime<Utc>,
+    close_time: DateTime<Utc>,
+    open: Decimal,
+    high: Decimal,
+    low: Decimal,
+    close: Decimal,
+    volume: Decimal,
+}
+
+#[derive(Debug, Default)]
 pub struct CoinbaseAdapter {
     last_candle_fetch: Option<Instant>,
+    pending_candles: Mutex<HashMap<String, PendingCandle>>,
+}
+
+impl Clone for CoinbaseAdapter {
+    fn clone(&self) -> Self {
+        Self {
+            last_candle_fetch: self.last_candle_fetch,
+            pending_candles: Mutex::new(HashMap::new()),
+        }
+    }
 }
 
 impl CoinbaseAdapter {
     #[must_use]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             last_candle_fetch: None,
+            pending_candles: Mutex::new(HashMap::new()),
         }
     }
 
@@ -45,12 +69,21 @@ impl CoinbaseAdapter {
             .to_native_symbol(symbol)
             .unwrap_or_else(|_| symbol.as_str().to_owned());
         let step = granularity_secs.max(60) * (COINBASE_MAX_CANDLES_PER_CALL as i64);
+        let gran = match granularity_secs {
+            60 => "ONE_MINUTE",
+            300 => "FIVE_MINUTE",
+            900 => "FIFTEEN_MINUTE",
+            3600 => "ONE_HOUR",
+            21_600 => "SIX_HOUR",
+            86_400 => "ONE_DAY",
+            _ => "FIVE_MINUTE",
+        };
         let mut urls = Vec::new();
         let mut cursor = start_unix;
         while cursor < end_unix {
             let page_end = (cursor + step).min(end_unix);
             urls.push(format!(
-                "{COINBASE_REST_BASE}/products/{product_id}/candles?start={cursor}&end={page_end}&granularity=FIVE_MINUTE"
+                "{COINBASE_REST_BASE}/products/{product_id}/candles?start={cursor}&end={page_end}&granularity={gran}"
             ));
             cursor = page_end;
         }
@@ -259,14 +292,16 @@ impl MarketDataAdapter for CoinbaseAdapter {
                 }
                 "candles" => {
                     if let Some(candles) = ev["candles"].as_array() {
+                        let mut pending = self
+                            .pending_candles
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
                         for c in candles {
                             let sym = self
                                 .from_native_symbol(c["product_id"].as_str().unwrap_or_default())?;
                             let open_time = parse_ts(c["start"].as_str().unwrap_or("0"))?;
                             let close_time = open_time + chrono::Duration::minutes(5);
-                            out.push(MarketEvent::Candle {
-                                symbol: sym,
-                                interval: CandleInterval::M5,
+                            let cur = PendingCandle {
                                 open_time,
                                 close_time,
                                 open: parse_dec(c["open"].as_str().unwrap_or("0"))?,
@@ -274,7 +309,35 @@ impl MarketDataAdapter for CoinbaseAdapter {
                                 low: parse_dec(c["low"].as_str().unwrap_or("0"))?,
                                 close: parse_dec(c["close"].as_str().unwrap_or("0"))?,
                                 volume: parse_dec(c["volume"].as_str().unwrap_or("0"))?,
-                                closed: true,
+                            };
+                            if let Some(prev) = pending.get(sym.as_str()) {
+                                if open_time > prev.open_time {
+                                    out.push(MarketEvent::Candle {
+                                        symbol: sym.clone(),
+                                        interval: CandleInterval::M5,
+                                        open_time: prev.open_time,
+                                        close_time: prev.close_time,
+                                        open: prev.open,
+                                        high: prev.high,
+                                        low: prev.low,
+                                        close: prev.close,
+                                        volume: prev.volume,
+                                        closed: true,
+                                    });
+                                }
+                            }
+                            pending.insert(sym.as_str().to_owned(), cur.clone());
+                            out.push(MarketEvent::Candle {
+                                symbol: sym,
+                                interval: CandleInterval::M5,
+                                open_time: cur.open_time,
+                                close_time: cur.close_time,
+                                open: cur.open,
+                                high: cur.high,
+                                low: cur.low,
+                                close: cur.close,
+                                volume: cur.volume,
+                                closed: false,
                             });
                         }
                     }

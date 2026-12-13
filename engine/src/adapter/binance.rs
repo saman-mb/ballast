@@ -9,7 +9,9 @@ use crate::signal::Venue;
 use chrono::{DateTime, TimeZone, Utc};
 use rust_decimal::Decimal;
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::str::FromStr;
+use std::sync::Mutex;
 use std::time::Duration;
 
 pub const BINANCE_WS_URL: &str = "wss://data-stream.binance.vision/stream";
@@ -18,16 +20,48 @@ pub const BINANCE_PING_INTERVAL_SECS: u64 = 20;
 pub const BINANCE_MAX_SESSION_HOURS: u64 = 24;
 pub const BINANCE_MAX_OUTBOUND_MSGS_PER_SEC: u32 = 5;
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default)]
 pub struct BinanceAdapter {
     pub last_update_id: Option<u64>,
+    symbol_update_ids: Mutex<HashMap<String, u64>>,
+}
+
+impl Clone for BinanceAdapter {
+    fn clone(&self) -> Self {
+        Self {
+            last_update_id: self.last_update_id,
+            symbol_update_ids: Mutex::new(HashMap::new()),
+        }
+    }
 }
 
 impl BinanceAdapter {
     #[must_use]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             last_update_id: None,
+            symbol_update_ids: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Seed per-symbol L2 book snapshot `lastUpdateId` from REST `/api/v3/depth`.
+    pub fn apply_depth_snapshot(
+        &self,
+        symbol: &Symbol,
+        last_update_id: u64,
+        bids: Vec<BookLevel>,
+        asks: Vec<BookLevel>,
+    ) -> MarketEvent {
+        self.symbol_update_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(symbol.as_str().to_owned(), last_update_id);
+        MarketEvent::BookSnapshot {
+            symbol: symbol.clone(),
+            timestamp: Utc::now(),
+            bids,
+            asks,
+            sequence: last_update_id,
         }
     }
 
@@ -49,8 +83,12 @@ impl BinanceAdapter {
     }
 
     /// Sync L2 book update-id sequence against REST snapshot `lastUpdateId`.
+    /// Never rewinds `last_update_id` on stale/duplicate events.
     pub fn check_depth_sequence(&mut self, first_u: u64, final_u: u64) -> Result<(), AdapterError> {
         if let Some(prev) = self.last_update_id {
+            if final_u <= prev {
+                return Ok(());
+            }
             if first_u > prev + 1 {
                 return Err(AdapterError::Desync(format!(
                     "binance depth gap: prev={prev} first_u={first_u}"
@@ -119,12 +157,8 @@ impl MarketDataAdapter for BinanceAdapter {
             return Symbol::parse(&format!("{base}/USDT"))
                 .map_err(|_| AdapterError::Unsupported(format!("invalid symbol: {native}")));
         }
-        if let Some(base) = up.strip_suffix("USD") {
-            return Symbol::parse(&format!("{base}/USD"))
-                .map_err(|_| AdapterError::Unsupported(format!("invalid symbol: {native}")));
-        }
         Err(AdapterError::Unsupported(format!(
-            "unsupported binance quote in {native}"
+            "binance UsdtOnly policy rejects {native}"
         )))
     }
 
@@ -163,7 +197,7 @@ impl MarketDataAdapter for BinanceAdapter {
             .map_err(|e| AdapterError::Transient(format!("invalid binance json: {e}")))?;
 
         if msg.event.as_deref() == Some("serverShutdown") {
-            return Err(AdapterError::Transient("binance serverShutdown".to_owned()));
+            return Err(AdapterError::Reconnect("binance serverShutdown".to_owned()));
         }
 
         let Some(data) = msg.data else {
@@ -214,13 +248,32 @@ impl MarketDataAdapter for BinanceAdapter {
                 let ts = parse_ms(data["E"].as_i64().unwrap_or(0))?;
                 let bids = parse_binance_levels(data["b"].as_array())?;
                 let asks = parse_binance_levels(data["a"].as_array())?;
-                let seq = data["u"].as_u64().unwrap_or(0);
+                let first_u = data["U"].as_u64().unwrap_or(0);
+                let final_u = data["u"].as_u64().unwrap_or(0);
+                let mut map = self
+                    .symbol_update_ids
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let Some(&prev) = map.get(sym.as_str()) else {
+                    return Err(AdapterError::Desync(
+                        "binance depthUpdate before REST snapshot".to_owned(),
+                    ));
+                };
+                if final_u <= prev {
+                    return Ok(Vec::new());
+                }
+                if first_u > prev + 1 {
+                    return Err(AdapterError::Desync(format!(
+                        "binance depth gap: prev={prev} first_u={first_u}"
+                    )));
+                }
+                map.insert(sym.as_str().to_owned(), final_u);
                 Ok(vec![MarketEvent::BookDelta {
                     symbol: sym,
                     timestamp: ts,
                     bids,
                     asks,
-                    sequence: seq,
+                    sequence: final_u,
                 }])
             }
             _ => {
@@ -242,12 +295,52 @@ impl MarketDataAdapter for BinanceAdapter {
                 let Ok(symbol) = self.from_native_symbol(sym_str) else {
                     continue;
                 };
+                let mut order_min = Decimal::new(1, 5);
+                let mut cost_min = Decimal::new(10, 0);
+                let mut tick_decimals = 2u32;
+                let mut lot_decimals = 5u32;
+                if let Some(filters) = s["filters"].as_array() {
+                    for f in filters {
+                        match f["filterType"].as_str() {
+                            Some("PRICE_FILTER") => {
+                                if let Some(ts) = f["tickSize"]
+                                    .as_str()
+                                    .and_then(|v| Decimal::from_str(v).ok())
+                                {
+                                    tick_decimals = ts.normalize().scale();
+                                }
+                            }
+                            Some("LOT_SIZE") => {
+                                if let Some(mq) =
+                                    f["minQty"].as_str().and_then(|v| Decimal::from_str(v).ok())
+                                {
+                                    order_min = mq;
+                                }
+                                if let Some(ss) = f["stepSize"]
+                                    .as_str()
+                                    .and_then(|v| Decimal::from_str(v).ok())
+                                {
+                                    lot_decimals = ss.normalize().scale();
+                                }
+                            }
+                            Some("MIN_NOTIONAL" | "NOTIONAL") => {
+                                if let Some(mn) = f["minNotional"]
+                                    .as_str()
+                                    .and_then(|v| Decimal::from_str(v).ok())
+                                {
+                                    cost_min = mn;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 out.push(InstrumentMeta {
                     symbol,
-                    order_min: Decimal::new(1, 5),
-                    cost_min: Decimal::new(10, 0),
-                    tick_decimals: 2,
-                    lot_decimals: 5,
+                    order_min,
+                    cost_min,
+                    tick_decimals,
+                    lot_decimals,
                 });
             }
         }

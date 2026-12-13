@@ -40,6 +40,7 @@ pub struct Capabilities {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdapterError {
     Transient(String),
+    Reconnect(String),
     RateLimited {
         retry_after: Option<Duration>,
         detail: String,
@@ -53,6 +54,7 @@ impl fmt::Display for AdapterError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Transient(msg) => write!(f, "transient adapter error: {msg}"),
+            Self::Reconnect(msg) => write!(f, "reconnect requested: {msg}"),
             Self::RateLimited {
                 retry_after,
                 detail,
