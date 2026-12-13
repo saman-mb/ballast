@@ -3,6 +3,7 @@
 //! Adapters are strictly public market-data only. They have no credential,
 //! API key, or order-routing parameters.
 
+pub mod coinbase;
 pub mod kraken;
 pub mod mock;
 
@@ -117,6 +118,10 @@ impl AdapterRegistry {
         reg.register(
             "kraken",
             Arc::new(|| Box::new(kraken::KrakenAdapter::default())),
+        );
+        reg.register(
+            "coinbase_advanced",
+            Arc::new(|| Box::new(coinbase::CoinbaseAdapter::new())),
         );
         reg
     }
