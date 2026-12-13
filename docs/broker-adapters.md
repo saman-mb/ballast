@@ -36,6 +36,10 @@ These are the primary live venues, both 24/7 spot crypto.
 
 The allowlist in `config/allowlist.example.yaml` is the same five pairs on both venues: BTC/USD, ETH/USD, BTC/GBP, ETH/GBP, SOL/USD. Keys are trade-only, with withdrawals disabled. The scaffold's `validate_signal` still rejects `Venue::Kraken` and `Venue::CoinbaseAdvanced`, so a signal cannot select those venues yet.
 
+## Binance (UK data & paper venue only)
+
+Binance is registered solely as a **public market-data and paper-fill venue** for UK operators, using `data-api.binance.vision` and `data-stream.binance.vision` only. It advertises `has_gbp_pairs = false` (`QuotePolicy::UsdtOnly`), emits canonical `BASE/USDT` symbols, and has no private endpoints or live order routing in Phase 1.
+
 ## Later equities
 
 Interactive Brokers and Alpaca UK are not part of the 24/7 path. A future equities adapter would need a session calendar, a separate allowlist, and the same rule: no withdraw method, paper before live, engine-owned limits. That work waits until the crypto paper soak in `docs/roadmap.md` has finished.
