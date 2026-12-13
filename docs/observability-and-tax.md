@@ -28,6 +28,12 @@ A notifier would read those rows and page the operator. It is not implemented. T
 
 Logs from a future launchd job go to `~/Library/Logs/ballast/`, outside the repository. `*.log` and `logs/` are gitignored.
 
+## Daily Consistency Report & Health Endpoint
+
+- Structured JSON logs include a `trace_id` linking market event, intent, risk decision, and paper fill.
+- Localhost-only health endpoint (`/health`, `/metrics`) refuses non-loopback bind addresses.
+- UTC-daily consistency reports are emitted in JSON and Markdown (including both UTC and `Europe/London` civil dates).
+
 ## UK CGT export
 
 This is a record layout, not tax advice. UK individuals can owe capital gains tax on cryptoasset disposals. HMRC applies the share matching rules to cryptoassets: same-day acquisitions, the 30-day rule, and the Section 104 pool. Computing those pools needs each acquisition and disposal with a time, an asset, a quantity, proceeds, and costs.

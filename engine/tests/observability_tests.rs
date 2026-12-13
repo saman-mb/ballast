@@ -1,0 +1,86 @@
+use ballast_engine::observability::{maybe_send_alert, serve_health_endpoint, ObservabilityConfig};
+use ballast_engine::report::{compute_report, render_markdown, DailyDayInput};
+use chrono::NaiveDate;
+use rust_decimal::Decimal;
+use std::collections::BTreeMap;
+use tokio::sync::watch;
+
+#[tokio::test]
+async fn localhost_health_endpoint_works_and_non_loopback_is_refused() {
+    let bad = ObservabilityConfig {
+        health_bind: "0.0.0.0:9100".parse().unwrap(),
+        alert_webhook_url: None,
+    };
+    assert!(bad.validate().is_err());
+    assert!(!maybe_send_alert(&bad, "test").await.unwrap());
+
+    let ok = ObservabilityConfig {
+        health_bind: "127.0.0.1:0".parse().unwrap(),
+        alert_webhook_url: None,
+    };
+    let (tx, rx) = watch::channel(false);
+    let addr = serve_health_endpoint(ok, rx).await.unwrap();
+    let body = reqwest::get(format!("http://{addr}/health"))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(body.contains(r#""status":"ok""#));
+    let _ = tx.send(true);
+}
+
+#[test]
+fn daily_consistency_report_math_and_markdown_json_rendering() {
+    let d1 = DailyDayInput {
+        utc_date: NaiveDate::from_ymd_opt(2026, 12, 10).unwrap(),
+        realized_pnl_gbp: Decimal::new(20, 0),
+        unrealized_pnl_gbp: Decimal::ZERO,
+        gross_edge_gbp: Decimal::new(20, 0),
+        fees_gbp: Decimal::new(4, 0),
+        slippage_gbp: Decimal::new(1, 0),
+        trade_count: 2,
+        win_count: 2,
+        max_intraday_drawdown_bps: 10,
+        cost_gate_rejections: 1,
+        stale_feed_seconds: 60,
+        uptime_seconds: 86_400,
+        halt_events: 0,
+        profit_lock_events: 1,
+        regime_seconds: BTreeMap::new(),
+    };
+    let d2 = DailyDayInput {
+        utc_date: NaiveDate::from_ymd_opt(2026, 12, 11).unwrap(),
+        realized_pnl_gbp: Decimal::new(-5, 0),
+        gross_edge_gbp: Decimal::ZERO,
+        fees_gbp: Decimal::new(1, 0),
+        slippage_gbp: Decimal::ZERO,
+        trade_count: 1,
+        win_count: 0,
+        ..d1.clone()
+    };
+    let d3 = DailyDayInput {
+        utc_date: NaiveDate::from_ymd_opt(2026, 12, 12).unwrap(),
+        realized_pnl_gbp: Decimal::ZERO,
+        fees_gbp: Decimal::ZERO,
+        slippage_gbp: Decimal::ZERO,
+        trade_count: 0,
+        win_count: 0,
+        ..d1.clone()
+    };
+
+    let rep = compute_report(&d1, &[d1.clone(), d2, d3]);
+    assert_eq!(rep.utc_date, "2026-12-10");
+    assert_eq!(rep.london_date, "2026-12-10");
+    assert_eq!(rep.net_pnl_gbp, Decimal::new(15, 0));
+    assert_eq!(rep.fee_drag_pct, Decimal::new(25, 0));
+    assert_eq!(rep.flat_days, 1);
+    assert_eq!(rep.green_days_active_pct, Decimal::new(50, 0));
+    assert_eq!(rep.longest_red_streak, 1);
+    assert_eq!(rep.worst_day_gbp, Decimal::new(-6, 0));
+
+    let md = render_markdown(&rep);
+    assert!(md.contains("2026-12-10 UTC / 2026-12-10 London"));
+    let json = serde_json::to_string(&rep).unwrap();
+    assert!(json.contains("green_days_active_pct"));
+}
