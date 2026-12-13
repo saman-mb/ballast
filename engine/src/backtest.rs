@@ -1,7 +1,8 @@
 //! Deterministic replay and walk-forward backtest harness.
 //!
 //! Drives the real `CandleAggregator` -> `RegimeRouter` -> `Strategy` ->
-//! `validate_signal` -> `RiskManager` -> `PaperFillBroker` pipeline.
+//! `validate_signal` -> `RiskManager` -> `PaperFillBroker` pipeline with
+//! mark-to-market equity, live gross exposure, and daily loss/profit-lock controls.
 //! Results are indicative only and use the paper fill model.
 
 use crate::agent_client::FeatureSnapshotV1;
@@ -10,18 +11,21 @@ use crate::domain::{MarketEvent, UtcTimestamp};
 use crate::indicators::OhlcBar;
 use crate::kill_switch::KillSwitch;
 use crate::paper_broker::{PaperFillBroker, VenueFeeSchedule};
-use crate::regime::{Regime, RegimeRouter};
+use crate::regime::RegimeRouter;
 use crate::risk::{Allowlist, DailyControlsConfig, RiskLimits, RiskManager};
 use crate::strategy::{route_intent_to_paper_broker, CandleAggregator, Strategy};
+use chrono::NaiveDate;
+use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BacktestKpis {
     pub total_events: usize,
     pub total_fills: usize,
     pub ending_cash_gbp: Decimal,
+    pub ending_equity_gbp: Decimal,
     pub net_pnl_gbp: Decimal,
     pub total_fees_gbp: Decimal,
     pub green_days: usize,
@@ -44,34 +48,65 @@ pub fn run_deterministic_replay(
     let broker = PaperFillBroker::new("paper", starting_equity_gbp, fee_schedule.clone());
     broker.set_latency_ms(0);
     let allowlist = Allowlist::example_liquid_crypto();
-    let kill_switch = KillSwitch::clear("backtest replay").unwrap();
+    let mut kill_switch = KillSwitch::clear("backtest replay").unwrap();
     let mut rm = RiskManager::new(
         RiskLimits::scaffold_defaults(),
         DailyControlsConfig::default(),
-        chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+        NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
     );
     let mut router = RegimeRouter::default();
     let mut audit = MemoryAuditLog::new();
     let mut bars: Vec<OhlcBar> = Vec::new();
+    let mut last_prices: HashMap<String, Decimal> = HashMap::new();
+    let mut day_end_equity: BTreeMap<NaiveDate, Decimal> = BTreeMap::new();
     let mut training_rows = Vec::new();
 
     for ev in events {
-        broker.on_market_event(ev);
+        let fills = broker.on_market_event(ev);
+        for f in fills {
+            let pos = broker.position_qty(&f.symbol);
+            if let Ok(sym) = crate::domain::Symbol::parse(&f.symbol) {
+                strategy.on_fill(&sym, f.side, f.price, pos);
+            }
+        }
+
+        match ev {
+            MarketEvent::Tick { symbol, last, .. } => {
+                last_prices.insert(symbol.as_str().to_owned(), *last);
+            }
+            MarketEvent::Trade { symbol, price, .. } => {
+                last_prices.insert(symbol.as_str().to_owned(), *price);
+            }
+            _ => {}
+        }
+
         if let Some(candle) = CandleAggregator::accept(ev) {
-            rm.on_utc_date(candle.close_time.date_naive());
+            last_prices.insert(candle.symbol.as_str().to_owned(), candle.close);
+            let date = candle.close_time.date_naive();
+            rm.on_utc_date(date);
+
+            let open_exposure_gbp: Decimal = last_prices
+                .iter()
+                .map(|(s, px)| broker.position_qty(s) * *px)
+                .sum();
+            let current_equity = broker.quote_cash() + open_exposure_gbp;
+            rm.update_equity(
+                current_equity,
+                starting_equity_gbp,
+                &mut kill_switch,
+                &mut audit,
+                &candle.close_time.to_rfc3339(),
+            );
+            day_end_equity.insert(date, current_equity);
+
             bars.push(candle.as_bar());
             let adx_val = crate::indicators::adx(&bars, 5).unwrap_or(Decimal::new(20, 0));
             let regime = router.update(adx_val, Decimal::new(50, 0), Decimal::new(5, 0), false);
             let pos = broker.position_qty(candle.symbol.as_str());
 
-            if let Some(intent) =
-                strategy.on_closed_candle(&candle, regime, pos, starting_equity_gbp)
-            {
+            if let Some(intent) = strategy.on_closed_candle(&candle, regime, pos, current_equity) {
                 let round_trip_cost_bps = (fee_schedule.maker_bps * Decimal::TWO)
-                    .to_string()
-                    .split('.')
-                    .next()
-                    .and_then(|s| s.parse::<i64>().ok())
+                    .to_i64()
                     .unwrap_or(50);
 
                 let snap = FeatureSnapshotV1 {
@@ -88,14 +123,16 @@ pub fn run_deterministic_replay(
                     indicators: BTreeMap::new(),
                 };
 
+                let open_gross_pence = (open_exposure_gbp * Decimal::new(100, 0))
+                    .to_i64()
+                    .unwrap_or(0)
+                    .max(0);
                 let notional_pence = (intent.quantity * candle.close * Decimal::new(100, 0))
-                    .to_string()
-                    .split('.')
-                    .next()
-                    .and_then(|s| s.parse::<i64>().ok())
+                    .to_i64()
                     .unwrap_or(10_000)
                     .max(1);
 
+                let dd_bps = rm.max_intraday_drawdown_bps;
                 let accepted = route_intent_to_paper_broker(
                     &intent,
                     &allowlist,
@@ -104,9 +141,9 @@ pub fn run_deterministic_replay(
                     &broker,
                     &mut audit,
                     round_trip_cost_bps,
-                    0,
+                    open_gross_pence,
                     notional_pence,
-                    0,
+                    dd_bps,
                 )
                 .is_ok();
 
@@ -121,18 +158,39 @@ pub fn run_deterministic_replay(
     let fills = broker.fills();
     let total_fees: Decimal = fills.iter().map(|f| f.fee_amount).sum();
     let ending_cash = broker.quote_cash();
-    let net_pnl = ending_cash - starting_equity_gbp;
+    let inventory_mtm: Decimal = last_prices
+        .iter()
+        .map(|(s, px)| broker.position_qty(s) * *px)
+        .sum();
+    let ending_equity = ending_cash + inventory_mtm;
+    let net_pnl = ending_equity - starting_equity_gbp;
 
-    let _ = Regime::Trend;
+    let mut green_days = 0usize;
+    let mut red_days = 0usize;
+    let mut flat_days = 0usize;
+    let mut prev_eq = starting_equity_gbp;
+    for eq in day_end_equity.values() {
+        let day_pnl = *eq - prev_eq;
+        if day_pnl > Decimal::ZERO {
+            green_days += 1;
+        } else if day_pnl < Decimal::ZERO {
+            red_days += 1;
+        } else {
+            flat_days += 1;
+        }
+        prev_eq = *eq;
+    }
+
     let kpis = BacktestKpis {
         total_events: events.len(),
         total_fills: fills.len(),
         ending_cash_gbp: ending_cash,
+        ending_equity_gbp: ending_equity,
         net_pnl_gbp: net_pnl,
         total_fees_gbp: total_fees,
-        green_days: usize::from(net_pnl > Decimal::ZERO),
-        red_days: usize::from(net_pnl < Decimal::ZERO),
-        flat_days: usize::from(net_pnl == Decimal::ZERO),
+        green_days,
+        red_days,
+        flat_days,
     };
     (kpis, training_rows)
 }
@@ -165,4 +223,49 @@ pub fn slice_events(
         })
         .cloned()
         .collect()
+}
+
+/// Evaluate candidate configs strictly on in-sample, freeze best config, and
+/// evaluate on a fresh strategy + broker over out-of-sample (zero leakage).
+pub fn run_walk_forward<C, F>(
+    events: &[MarketEvent],
+    split: WalkForwardSplit,
+    candidates: &[C],
+    starting_equity_gbp: Decimal,
+    fee_schedule: VenueFeeSchedule,
+    mut build_strategy: F,
+) -> Option<(C, BacktestKpis, BacktestKpis)>
+where
+    C: Clone,
+    F: FnMut(&C) -> Box<dyn Strategy>,
+{
+    let is_events = slice_events(events, split.in_sample_start, split.in_sample_end);
+    let oos_events = slice_events(events, split.out_of_sample_start, split.out_of_sample_end);
+    let mut best: Option<(C, BacktestKpis)> = None;
+
+    for cfg in candidates {
+        let mut strat = build_strategy(cfg);
+        let (kpis, _) = run_deterministic_replay(
+            &is_events,
+            strat.as_mut(),
+            starting_equity_gbp,
+            fee_schedule.clone(),
+        );
+        if best
+            .as_ref()
+            .is_none_or(|(_, b)| kpis.net_pnl_gbp > b.net_pnl_gbp)
+        {
+            best = Some((cfg.clone(), kpis));
+        }
+    }
+
+    let (frozen_cfg, is_kpis) = best?;
+    let mut oos_strat = build_strategy(&frozen_cfg);
+    let (oos_kpis, _) = run_deterministic_replay(
+        &oos_events,
+        oos_strat.as_mut(),
+        starting_equity_gbp,
+        fee_schedule,
+    );
+    Some((frozen_cfg, is_kpis, oos_kpis))
 }

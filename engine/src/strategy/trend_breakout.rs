@@ -5,11 +5,13 @@
 //! taker fallback), and trailing ATR + hard + time stops. Runs in `Regime::Trend` only.
 
 use crate::broker::OrderType;
-use crate::domain::CandleInterval;
+use crate::domain::{CandleInterval, Symbol};
 use crate::indicators::{adx, atr, donchian, OhlcBar};
 use crate::regime::Regime;
+use crate::signal::Side;
 use crate::strategy::{ClosedCandle, Intent, IntentKind, Strategy};
 use rust_decimal::Decimal;
+use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
 pub struct TrendBreakoutConfig {
@@ -45,9 +47,10 @@ impl Default for TrendBreakoutConfig {
 #[derive(Debug, Clone)]
 pub struct TrendBreakoutStrategy {
     pub config: TrendBreakoutConfig,
-    history: Vec<OhlcBar>,
+    histories: HashMap<(Symbol, CandleInterval), Vec<OhlcBar>>,
     entry_price: Option<Decimal>,
     peak_since_entry: Option<Decimal>,
+    pending_entry: bool,
     bars_held: usize,
     seq: u64,
 }
@@ -63,9 +66,10 @@ impl TrendBreakoutStrategy {
     pub fn new(config: TrendBreakoutConfig) -> Self {
         Self {
             config,
-            history: Vec::new(),
+            histories: HashMap::new(),
             entry_price: None,
             peak_since_entry: None,
+            pending_entry: false,
             bars_held: 0,
             seq: 0,
         }
@@ -88,6 +92,31 @@ impl Strategy for TrendBreakoutStrategy {
         )
     }
 
+    fn on_fill(
+        &mut self,
+        _symbol: &Symbol,
+        side: Side,
+        fill_price: Decimal,
+        position_qty: Decimal,
+    ) {
+        match side {
+            Side::Buy => {
+                self.pending_entry = false;
+                if self.entry_price.is_none() {
+                    self.entry_price = Some(fill_price);
+                    self.peak_since_entry = Some(fill_price);
+                    self.bars_held = 0;
+                }
+            }
+            Side::Sell if position_qty <= Decimal::ZERO => {
+                self.entry_price = None;
+                self.peak_since_entry = None;
+                self.bars_held = 0;
+            }
+            Side::Sell => {}
+        }
+    }
+
     fn on_closed_candle(
         &mut self,
         candle: &ClosedCandle,
@@ -98,21 +127,25 @@ impl Strategy for TrendBreakoutStrategy {
         if !matches!(candle.interval, CandleInterval::H1 | CandleInterval::H4) {
             return None;
         }
-        let prev_len = self.history.len();
+        let history = self
+            .histories
+            .entry((candle.symbol.clone(), candle.interval))
+            .or_default();
+        let prev_len = history.len();
         let prev_dc_fast = if prev_len >= self.config.fast_lookback {
-            donchian(&self.history, self.config.fast_lookback)
+            donchian(history, self.config.fast_lookback)
         } else {
             None
         };
         let prev_dc_slow = if prev_len >= self.config.slow_lookback {
-            donchian(&self.history, self.config.slow_lookback)
+            donchian(history, self.config.slow_lookback)
         } else {
             None
         };
 
-        self.history.push(candle.as_bar());
-        let cur_atr = atr(&self.history, self.config.atr_period)?;
-        let cur_adx = adx(&self.history, self.config.adx_period)?;
+        history.push(candle.as_bar());
+        let cur_atr = atr(history, self.config.atr_period)?;
+        let cur_adx = adx(history, self.config.adx_period)?;
 
         // Manage open long exits first.
         if position_qty > Decimal::ZERO {
@@ -150,8 +183,8 @@ impl Strategy for TrendBreakoutStrategy {
             return None;
         }
 
-        // Entry: Trend regime only.
-        if regime != Regime::Trend || cur_adx < self.config.adx_min {
+        // Entry: Trend regime only, and no pending unfilled entry.
+        if self.pending_entry || regime != Regime::Trend || cur_adx < self.config.adx_min {
             return None;
         }
         let breakout = prev_dc_fast.is_some_and(|d| candle.close > d.upper)
@@ -176,9 +209,7 @@ impl Strategy for TrendBreakoutStrategy {
         }
 
         self.seq += 1;
-        self.entry_price = Some(candle.close);
-        self.peak_since_entry = Some(candle.close);
-        self.bars_held = 0;
+        self.pending_entry = true;
 
         let (order_type, limit_price, post_only) = if self.config.taker_fallback_allowed {
             (OrderType::Market, None, false)

@@ -79,6 +79,7 @@ pub fn compute_report(day: &DailyDayInput, history: &[DailyDayInput]) -> DailyCo
     };
 
     let mut green = 0usize;
+    let mut green_active = 0usize;
     let mut red = 0usize;
     let mut flat = 0usize;
     let mut active = 0usize;
@@ -95,6 +96,9 @@ pub fn compute_report(day: &DailyDayInput, history: &[DailyDayInput]) -> DailyCo
         }
         if n > Decimal::ZERO {
             green += 1;
+            if h.trade_count > 0 {
+                green_active += 1;
+            }
             gross_wins += n;
             cur_streak = 0;
         } else if n < Decimal::ZERO {
@@ -116,7 +120,7 @@ pub fn compute_report(day: &DailyDayInput, history: &[DailyDayInput]) -> DailyCo
     let green_days_all_pct =
         (Decimal::from(green as u64) * hundred / Decimal::from(total_days as u64)).round_dp(2);
     let green_days_active_pct = if active > 0 {
-        (Decimal::from(green as u64) * hundred / Decimal::from(active as u64)).round_dp(2)
+        (Decimal::from(green_active as u64) * hundred / Decimal::from(active as u64)).round_dp(2)
     } else {
         Decimal::ZERO
     };

@@ -127,9 +127,37 @@ def main() -> None:
     check_risk_yaml_alignment()
     check_allowlist_pairs()
 
-    # Validate versioned agent schemas (kept separate from SCHEMA_FILES).
-    compile_schema(ROOT / "agent" / "schemas" / "feature-snapshot-v1.schema.json")
-    compile_schema(ROOT / "agent" / "schemas" / "meta-filter-v1.schema.json")
+    # Validate versioned agent schemas and concrete instances (kept separate from SCHEMA_FILES).
+    feat_schema = compile_schema(ROOT / "agent" / "schemas" / "feature-snapshot-v1.schema.json")
+    meta_schema = compile_schema(ROOT / "agent" / "schemas" / "meta-filter-v1.schema.json")
+    feat_schema.validate(
+        {
+            "feature_schema_version": 1,
+            "symbol": "BTC/GBP",
+            "regime": "trend",
+            "strategy_id": "strategy_a_trend_breakout",
+            "candle_close_utc": "2026-12-12T18:00:00Z",
+            "spread_bps": "5",
+            "expected_move_bps": 200,
+            "round_trip_cost_bps": 50,
+            "day_pnl_bps": 0,
+            "open_positions": 0,
+        }
+    )
+    meta_schema.validate(
+        {
+            "feature_schema_version": 1,
+            "action": "scale",
+            "size_multiplier": "0.5",
+            "confidence": "0.8",
+            "rationale": "moderate volatility",
+        }
+    )
+    expect_invalid(
+        meta_schema,
+        {"feature_schema_version": 2, "action": "approve", "size_multiplier": "1", "confidence": "1", "rationale": "x"},
+        "meta-filter wrong schema version",
+    )
 
     print("schema sanity: ok")
 

@@ -74,6 +74,15 @@ pub trait Strategy: Send + Sync {
         position_qty: Decimal,
         account_equity_gbp: Decimal,
     ) -> Option<Intent>;
+
+    fn on_fill(
+        &mut self,
+        _symbol: &Symbol,
+        _side: Side,
+        _fill_price: Decimal,
+        _position_qty: Decimal,
+    ) {
+    }
 }
 
 /// Filters [`MarketEvent::Candle`] to `closed == true` only (prevents look-ahead).

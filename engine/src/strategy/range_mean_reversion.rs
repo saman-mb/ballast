@@ -8,12 +8,14 @@
 //! Maker limit entry ONLY (zero taker fallback), subject to the strict cost gate.
 
 use crate::broker::OrderType;
-use crate::domain::CandleInterval;
+use crate::domain::{CandleInterval, Symbol};
 use crate::indicators::{bollinger, rsi, z_score};
 use crate::regime::Regime;
+use crate::signal::Side;
 use crate::strategy::{ClosedCandle, Intent, IntentKind, Strategy};
 use rust_decimal::Decimal;
 use rust_decimal::RoundingStrategy;
+use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
 pub struct RangeMeanReversionConfig {
@@ -45,8 +47,9 @@ impl Default for RangeMeanReversionConfig {
 #[derive(Debug, Clone)]
 pub struct RangeMeanReversionStrategy {
     pub config: RangeMeanReversionConfig,
-    closes: Vec<Decimal>,
+    closes: HashMap<(Symbol, CandleInterval), Vec<Decimal>>,
     entry_price: Option<Decimal>,
+    pending_entry: bool,
     bars_held: usize,
     seq: u64,
 }
@@ -62,8 +65,9 @@ impl RangeMeanReversionStrategy {
     pub fn new(config: RangeMeanReversionConfig) -> Self {
         Self {
             config,
-            closes: Vec::new(),
+            closes: HashMap::new(),
             entry_price: None,
+            pending_entry: false,
             bars_held: 0,
             seq: 0,
         }
@@ -87,6 +91,29 @@ impl Strategy for RangeMeanReversionStrategy {
         )
     }
 
+    fn on_fill(
+        &mut self,
+        _symbol: &Symbol,
+        side: Side,
+        fill_price: Decimal,
+        position_qty: Decimal,
+    ) {
+        match side {
+            Side::Buy => {
+                self.pending_entry = false;
+                if self.entry_price.is_none() {
+                    self.entry_price = Some(fill_price);
+                    self.bars_held = 0;
+                }
+            }
+            Side::Sell if position_qty <= Decimal::ZERO => {
+                self.entry_price = None;
+                self.bars_held = 0;
+            }
+            Side::Sell => {}
+        }
+    }
+
     fn on_closed_candle(
         &mut self,
         candle: &ClosedCandle,
@@ -97,10 +124,14 @@ impl Strategy for RangeMeanReversionStrategy {
         if !matches!(candle.interval, CandleInterval::M5 | CandleInterval::M15) {
             return None;
         }
-        self.closes.push(candle.close);
-        let bb = bollinger(&self.closes, self.config.bb_period, self.config.bb_std)?;
-        let z = z_score(&self.closes, self.config.bb_period)?;
-        let r = rsi(&self.closes, self.config.rsi_period)?;
+        let closes = self
+            .closes
+            .entry((candle.symbol.clone(), candle.interval))
+            .or_default();
+        closes.push(candle.close);
+        let bb = bollinger(closes, self.config.bb_period, self.config.bb_std)?;
+        let z = z_score(closes, self.config.bb_period)?;
+        let r = rsi(closes, self.config.rsi_period)?;
 
         if position_qty > Decimal::ZERO {
             self.bars_held += 1;
@@ -130,7 +161,7 @@ impl Strategy for RangeMeanReversionStrategy {
             return None;
         }
 
-        if regime != Regime::Range || candle.close <= Decimal::ZERO {
+        if self.pending_entry || regime != Regime::Range || candle.close <= Decimal::ZERO {
             return None;
         }
 
@@ -157,8 +188,7 @@ impl Strategy for RangeMeanReversionStrategy {
         }
 
         self.seq += 1;
-        self.entry_price = Some(candle.close);
-        self.bars_held = 0;
+        self.pending_entry = true;
 
         // Maker limit entry ONLY (zero taker fallback).
         Some(Intent {
