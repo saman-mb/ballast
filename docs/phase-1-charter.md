@@ -21,6 +21,6 @@ Phase 1 concludes with a 14–30 day unattended Kraken public-data paper soak (p
 **Passing these gates does not enable live trading.** `TradingMode::Live` remains refused by `enforce_scaffold_mode` until a separate, reviewed live-phase change.
 
 ## Toolchain & Dependency Policy
-- **Rust MSRV:** `1.85.0` (pinned in `rust-toolchain.toml`, `engine/Cargo.toml`, `.github/workflows/ci.yml`, and `README.md`).
+- **Rust MSRV:** `1.89.0` (pinned in `rust-toolchain.toml`, `engine/Cargo.toml`, `.github/workflows/ci.yml`, and `README.md`).
 - **Allowlisted Phase 1 Crates:** `tokio`, `tokio-tungstenite`, `futures-util`, `reqwest` (rustls), `rust_decimal` (fixed-point math, no `f32`/`f64` in domain), `serde`, `serde_json`, `serde_yaml`, `rusqlite` (bundled), `chrono`, `chrono-tz`, `tracing`, `tracing-subscriber`, `crc32fast`, `uuid`, `clap`, plus `proptest` and `tempfile` for tests.
 - **Supply Chain:** Enforced in CI via `cargo-deny` (`engine/deny.toml`) and `gitleaks`.
