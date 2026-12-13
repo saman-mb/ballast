@@ -3,7 +3,7 @@
 -- the log does not store binary floating point. Timestamps are UTC ISO-8601.
 
 PRAGMA foreign_keys = ON;
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;
 
 CREATE TABLE signals (
   signal_id TEXT PRIMARY KEY,
@@ -79,3 +79,81 @@ CREATE INDEX idx_risk_rejections_rejected_at ON risk_rejections (rejected_at_utc
 CREATE INDEX idx_orders_created_at ON orders (created_at_utc);
 CREATE INDEX idx_fills_filled_at ON fills (filled_at_utc);
 CREATE INDEX idx_kill_switch_occurred_at ON kill_switch_events (occurred_at_utc);
+
+CREATE TABLE paper_accounts (
+  account_id TEXT PRIMARY KEY,
+  strategy_id TEXT NOT NULL,
+  starting_equity_gbp TEXT NOT NULL,
+  cash_gbp TEXT NOT NULL,
+  updated_at_utc TEXT NOT NULL
+);
+
+CREATE TABLE paper_balances (
+  account_id TEXT NOT NULL,
+  asset TEXT NOT NULL,
+  available TEXT NOT NULL,
+  PRIMARY KEY (account_id, asset)
+);
+
+CREATE TABLE paper_positions (
+  account_id TEXT NOT NULL,
+  symbol TEXT NOT NULL,
+  quantity TEXT NOT NULL,
+  avg_entry_price TEXT NOT NULL,
+  updated_at_utc TEXT NOT NULL,
+  PRIMARY KEY (account_id, symbol)
+);
+
+CREATE TABLE paper_open_orders (
+  order_id TEXT PRIMARY KEY,
+  client_order_id TEXT NOT NULL UNIQUE,
+  account_id TEXT NOT NULL,
+  symbol TEXT NOT NULL,
+  side TEXT NOT NULL,
+  quantity TEXT NOT NULL,
+  filled_quantity TEXT NOT NULL,
+  status TEXT NOT NULL,
+  updated_at_utc TEXT NOT NULL
+);
+
+CREATE TABLE equity_snapshots (
+  snapshot_id TEXT PRIMARY KEY,
+  account_id TEXT NOT NULL,
+  recorded_at_utc TEXT NOT NULL,
+  equity_gbp TEXT NOT NULL
+);
+
+CREATE TABLE daily_stats (
+  utc_date TEXT NOT NULL,
+  account_id TEXT NOT NULL,
+  starting_equity_gbp TEXT NOT NULL,
+  ending_equity_gbp TEXT NOT NULL,
+  peak_equity_gbp TEXT NOT NULL,
+  realized_pnl_gbp TEXT NOT NULL,
+  unrealized_pnl_gbp TEXT NOT NULL,
+  gross_edge_gbp TEXT NOT NULL,
+  fees_gbp TEXT NOT NULL,
+  slippage_gbp TEXT NOT NULL,
+  net_pnl_gbp TEXT NOT NULL,
+  trade_count INTEGER NOT NULL,
+  win_count INTEGER NOT NULL,
+  max_intraday_drawdown_bps INTEGER NOT NULL,
+  cost_gate_rejections INTEGER NOT NULL,
+  stale_feed_seconds INTEGER NOT NULL,
+  uptime_seconds INTEGER NOT NULL,
+  halt_count INTEGER NOT NULL,
+  profit_lock_count INTEGER NOT NULL,
+  regime_seconds_json TEXT NOT NULL,
+  PRIMARY KEY (utc_date, account_id)
+);
+
+CREATE TABLE setup_features (
+  feature_id TEXT PRIMARY KEY,
+  signal_id TEXT NOT NULL,
+  account_id TEXT NOT NULL,
+  recorded_at_utc TEXT NOT NULL,
+  feature_schema_version INTEGER NOT NULL,
+  feature_snapshot_json TEXT NOT NULL,
+  meta_filter_json TEXT,
+  outcome_net_bps TEXT
+);
