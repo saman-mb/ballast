@@ -3,11 +3,13 @@
 //! Consumes [`MarketEvent`]s, enforces strict no-look-ahead (`event_time > created_at_utc`),
 //! walks L2 depth for market orders with configurable slippage, fills limits on
 //! trade-through with latency and partial fills, enforces `post_only`, rounds to
-//! [`InstrumentMeta`], and maintains long-only spot inventory.
+//! [`InstrumentMeta`], enforces `cost_min` and `TimeInForce`, and maintains long-only
+//! spot inventory.
 
 use crate::audit::FillEconomics;
 use crate::broker::{
     Broker, BrokerError, CancelAck, OpenOrder, OrderAck, OrderRequest, OrderStatus, OrderType,
+    TimeInForce,
 };
 use crate::domain::{BookLevel, InstrumentMeta, MarketEvent, UtcTimestamp};
 use crate::signal::Side;
@@ -53,6 +55,22 @@ pub struct PaperFill {
 }
 
 #[derive(Debug, Clone)]
+pub struct RehydratedOrder {
+    pub broker_order_id: String,
+    pub client_order_id: String,
+    pub symbol: String,
+    pub side: Side,
+    pub order_type: OrderType,
+    pub time_in_force: TimeInForce,
+    pub quantity: Decimal,
+    pub filled_quantity: Decimal,
+    pub limit_price: Option<Decimal>,
+    pub post_only: bool,
+    pub created_at_utc: UtcTimestamp,
+    pub status: OrderStatus,
+}
+
+#[derive(Debug, Clone)]
 struct OrderBookState {
     bids: Vec<BookLevel>,
     asks: Vec<BookLevel>,
@@ -80,6 +98,7 @@ struct SimInner {
     inventory: HashMap<String, Decimal>,
     instruments: HashMap<String, InstrumentMeta>,
     books: HashMap<String, OrderBookState>,
+    last_prices: HashMap<String, Decimal>,
     orders: BTreeMap<String, PaperOrderState>,
     client_id_index: HashMap<String, String>,
     fills: Vec<PaperFill>,
@@ -110,6 +129,7 @@ impl PaperFillBroker {
                 inventory: HashMap::new(),
                 instruments: HashMap::new(),
                 books: HashMap::new(),
+                last_prices: HashMap::new(),
                 orders: BTreeMap::new(),
                 client_id_index: HashMap::new(),
                 fills: Vec::new(),
@@ -118,32 +138,76 @@ impl PaperFillBroker {
         }
     }
 
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, SimInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn set_latency_ms(&self, ms: i64) {
-        self.inner.lock().unwrap().latency = Duration::milliseconds(ms.max(0));
+        self.lock_inner().latency = Duration::milliseconds(ms.max(0));
     }
 
     pub fn set_gbp_fx_rate(&self, rate: Decimal) {
-        self.inner.lock().unwrap().gbp_fx_rate = rate;
+        self.lock_inner().gbp_fx_rate = rate;
     }
 
     pub fn register_instrument(&self, meta: InstrumentMeta) {
-        self.inner
-            .lock()
-            .unwrap()
+        self.lock_inner()
             .instruments
             .insert(meta.symbol.as_str().to_owned(), meta);
     }
 
+    /// Restore persisted cash, inventory, working orders, and sequence counter after restart.
+    pub fn rehydrate(
+        &self,
+        quote_cash: Decimal,
+        positions: HashMap<String, Decimal>,
+        open_orders: Vec<RehydratedOrder>,
+        next_seq: u64,
+    ) {
+        let mut st = self.lock_inner();
+        st.quote_cash = quote_cash;
+        st.inventory = positions;
+        st.orders.clear();
+        st.client_id_index.clear();
+        let latency = st.latency;
+        for o in open_orders {
+            let req = OrderRequest {
+                client_order_id: o.client_order_id.clone(),
+                symbol: o.symbol,
+                side: o.side,
+                order_type: o.order_type,
+                time_in_force: o.time_in_force,
+                quantity: o.quantity.to_string(),
+                limit_price: o.limit_price,
+                post_only: o.post_only,
+                created_at_utc: Some(o.created_at_utc),
+            };
+            st.client_id_index
+                .insert(o.client_order_id, o.broker_order_id.clone());
+            st.orders.insert(
+                o.broker_order_id.clone(),
+                PaperOrderState {
+                    broker_order_id: o.broker_order_id,
+                    req,
+                    qty: o.quantity,
+                    filled_qty: o.filled_quantity,
+                    status: o.status,
+                    created_at: o.created_at_utc,
+                    eligible_at: o.created_at_utc + latency,
+                },
+            );
+        }
+        st.next_seq = next_seq.max(1);
+    }
+
     #[must_use]
     pub fn quote_cash(&self) -> Decimal {
-        self.inner.lock().unwrap().quote_cash
+        self.lock_inner().quote_cash
     }
 
     #[must_use]
     pub fn position_qty(&self, symbol: &str) -> Decimal {
-        self.inner
-            .lock()
-            .unwrap()
+        self.lock_inner()
             .inventory
             .get(symbol)
             .copied()
@@ -152,12 +216,12 @@ impl PaperFillBroker {
 
     #[must_use]
     pub fn fills(&self) -> Vec<PaperFill> {
-        self.inner.lock().unwrap().fills.clone()
+        self.lock_inner().fills.clone()
     }
 
     /// Feed a normalized [`MarketEvent`] into the simulator.
     pub fn on_market_event(&self, event: &MarketEvent) -> Vec<PaperFill> {
-        let mut st = self.inner.lock().unwrap();
+        let mut st = self.lock_inner();
         let mut new_fills = Vec::new();
 
         match event {
@@ -168,6 +232,9 @@ impl PaperFillBroker {
                 b.sort_by_key(|x| std::cmp::Reverse(x.price));
                 let mut a = asks.clone();
                 a.sort_by_key(|x| x.price);
+                if let Some(top) = b.first() {
+                    st.last_prices.insert(symbol.as_str().to_owned(), top.price);
+                }
                 st.books.insert(
                     symbol.as_str().to_owned(),
                     OrderBookState { bids: b, asks: a },
@@ -188,17 +255,33 @@ impl PaperFillBroker {
                 quantity,
                 ..
             } => {
+                st.last_prices.insert(symbol.as_str().to_owned(), *price);
                 let order_ids: Vec<String> = st.orders.keys().cloned().collect();
                 for oid in order_ids {
-                    if let Some(fill) = try_fill_on_trade(
-                        &mut st,
-                        &oid,
-                        symbol.as_str(),
-                        *timestamp,
-                        *price,
-                        *quantity,
-                    ) {
-                        new_fills.push(fill);
+                    let is_market = st
+                        .orders
+                        .get(&oid)
+                        .is_some_and(|o| o.req.order_type == OrderType::Market);
+                    let fill = if is_market {
+                        try_fill_market_from_book(
+                            &mut st,
+                            &oid,
+                            symbol.as_str(),
+                            *timestamp,
+                            Some((*price, *price, *quantity)),
+                        )
+                    } else {
+                        try_fill_limit_on_trade(
+                            &mut st,
+                            &oid,
+                            symbol.as_str(),
+                            *timestamp,
+                            *price,
+                            *quantity,
+                        )
+                    };
+                    if let Some(f) = fill {
+                        new_fills.push(f);
                     }
                 }
             }
@@ -207,8 +290,9 @@ impl PaperFillBroker {
                 timestamp,
                 bid,
                 ask,
-                ..
+                last,
             } => {
+                st.last_prices.insert(symbol.as_str().to_owned(), *last);
                 let order_ids: Vec<String> = st.orders.keys().cloned().collect();
                 for oid in order_ids {
                     let is_market = st
@@ -216,13 +300,25 @@ impl PaperFillBroker {
                         .get(&oid)
                         .is_some_and(|o| o.req.order_type == OrderType::Market);
                     if is_market {
-                        if let Some(fill) =
-                            try_fill_market(&mut st, &oid, symbol.as_str(), *timestamp, *bid, *ask)
-                        {
+                        if let Some(fill) = try_fill_market_from_book(
+                            &mut st,
+                            &oid,
+                            symbol.as_str(),
+                            *timestamp,
+                            Some((*bid, *ask, Decimal::MAX)),
+                        ) {
                             new_fills.push(fill);
                         }
                     }
                 }
+            }
+            MarketEvent::Candle {
+                symbol,
+                close,
+                closed: true,
+                ..
+            } => {
+                st.last_prices.insert(symbol.as_str().to_owned(), *close);
             }
             _ => {}
         }
@@ -245,13 +341,14 @@ fn apply_levels(side: &mut Vec<BookLevel>, deltas: &[BookLevel], desc: bool) {
     }
 }
 
-fn try_fill_market(
+/// Fill a market order by walking L2 depth (never falling back to full-size
+/// optimistic top-of-book when depth is insufficient).
+fn try_fill_market_from_book(
     st: &mut SimInner,
     oid: &str,
     sym: &str,
     ts: UtcTimestamp,
-    bid: Decimal,
-    ask: Decimal,
+    fallback_quote: Option<(Decimal, Decimal, Decimal)>,
 ) -> Option<PaperFill> {
     let ord = st.orders.get(oid)?.clone();
     if ord.req.symbol != sym
@@ -266,32 +363,55 @@ fn try_fill_market(
         return None;
     }
 
-    let raw_price = if let Some(book) = st.books.get(sym) {
+    let (walked_qty, raw_price) = if let Some(book) = st.books.get(sym) {
         let levels = match ord.req.side {
             Side::Buy => &book.asks,
             Side::Sell => &book.bids,
         };
-        walk_book_vwap(levels, rem).unwrap_or(match ord.req.side {
+        walk_book_partial_vwap(levels, rem)
+    } else if let Some((bid, ask, max_qty)) = fallback_quote {
+        let px = match ord.req.side {
             Side::Buy => ask,
             Side::Sell => bid,
-        })
+        };
+        (rem.min(max_qty), Some(px))
     } else {
-        match ord.req.side {
-            Side::Buy => ask,
-            Side::Sell => bid,
-        }
+        (Decimal::ZERO, None)
     };
 
+    if walked_qty < rem && ord.req.time_in_force == TimeInForce::Fok {
+        if let Some(o) = st.orders.get_mut(oid) {
+            o.status = OrderStatus::Cancelled;
+        }
+        return None;
+    }
+
+    if walked_qty <= Decimal::ZERO {
+        if ord.req.time_in_force == TimeInForce::Ioc {
+            if let Some(o) = st.orders.get_mut(oid) {
+                o.status = OrderStatus::Cancelled;
+            }
+        }
+        return None;
+    }
+
+    let base_px = raw_price?;
     let slip = st.fee_schedule.default_slippage_bps / Decimal::new(10_000, 0);
     let exec_price = match ord.req.side {
-        Side::Buy => raw_price * (Decimal::ONE + slip),
-        Side::Sell => raw_price * (Decimal::ONE - slip),
+        Side::Buy => base_px * (Decimal::ONE + slip),
+        Side::Sell => base_px * (Decimal::ONE - slip),
     };
 
-    record_fill(st, oid, rem, exec_price, false, ts)
+    let fill = record_fill(st, oid, walked_qty, exec_price, false, ts)?;
+    if walked_qty < rem && ord.req.time_in_force == TimeInForce::Ioc {
+        if let Some(o) = st.orders.get_mut(oid) {
+            o.status = OrderStatus::Cancelled;
+        }
+    }
+    Some(fill)
 }
 
-fn try_fill_on_trade(
+fn try_fill_limit_on_trade(
     st: &mut SimInner,
     oid: &str,
     sym: &str,
@@ -313,40 +433,42 @@ fn try_fill_on_trade(
         return None;
     }
 
-    let (exec_price, fill_qty, is_maker) = match ord.req.order_type {
-        OrderType::Market => (trade_price, rem, false),
-        OrderType::Limit => {
-            let limit = ord.req.limit_price?;
-            let crosses = match ord.req.side {
-                Side::Buy => trade_price <= limit,
-                Side::Sell => trade_price >= limit,
-            };
-            if !crosses {
-                return None;
-            }
-            let max_q = (trade_qty * st.max_fill_fraction_of_trade).max(Decimal::new(1, 8));
-            (limit, rem.min(max_q), true)
-        }
+    let limit = ord.req.limit_price?;
+    let crosses = match ord.req.side {
+        Side::Buy => trade_price <= limit,
+        Side::Sell => trade_price >= limit,
     };
+    if !crosses {
+        return None;
+    }
+    let max_q = (trade_qty * st.max_fill_fraction_of_trade).max(Decimal::new(1, 8));
+    let fill_qty = rem.min(max_q);
 
-    record_fill(st, oid, fill_qty, exec_price, is_maker, ts)
+    record_fill(st, oid, fill_qty, limit, true, ts)
 }
 
-fn walk_book_vwap(levels: &[BookLevel], target_qty: Decimal) -> Option<Decimal> {
+fn walk_book_partial_vwap(levels: &[BookLevel], target_qty: Decimal) -> (Decimal, Option<Decimal>) {
+    if target_qty <= Decimal::ZERO {
+        return (Decimal::ZERO, None);
+    }
     let mut rem = target_qty;
+    let mut walked = Decimal::ZERO;
     let mut cost = Decimal::ZERO;
     for lvl in levels {
         let take = rem.min(lvl.quantity);
-        cost += take * lvl.price;
-        rem -= take;
+        if take > Decimal::ZERO {
+            cost += take * lvl.price;
+            walked += take;
+            rem -= take;
+        }
         if rem <= Decimal::ZERO {
             break;
         }
     }
-    if rem > Decimal::ZERO || target_qty <= Decimal::ZERO {
-        None
+    if walked <= Decimal::ZERO {
+        (Decimal::ZERO, None)
     } else {
-        Some(cost / target_qty)
+        (walked, Some(cost / walked))
     }
 }
 
@@ -441,12 +563,29 @@ impl Broker for PaperFillBroker {
     }
 
     fn submit(&self, order: &OrderRequest) -> Result<OrderAck, BrokerError> {
-        let mut st = self.inner.lock().unwrap();
+        let mut st = self.lock_inner();
+        if order.client_order_id.trim().is_empty() {
+            return Err(BrokerError::Rejected(
+                "client_order_id must not be empty".to_owned(),
+            ));
+        }
+
         if let Some(existing_oid) = st.client_id_index.get(&order.client_order_id) {
             let existing = st
                 .orders
                 .get(existing_oid)
                 .ok_or_else(|| BrokerError::Rejected("corrupt idempotency index".to_owned()))?;
+            if existing.req.symbol != order.symbol
+                || existing.req.side != order.side
+                || existing.req.order_type != order.order_type
+                || existing.req.quantity != order.quantity
+                || existing.req.limit_price != order.limit_price
+                || existing.req.post_only != order.post_only
+            {
+                return Err(BrokerError::Rejected(
+                    "client_order_id conflict with different order parameters".to_owned(),
+                ));
+            }
             return Ok(OrderAck {
                 broker_order_id: existing.broker_order_id.clone(),
                 client_order_id: existing.req.client_order_id.clone(),
@@ -463,6 +602,22 @@ impl Broker for PaperFillBroker {
         }
 
         let mut req = order.clone();
+        if req.order_type == OrderType::Limit && req.limit_price.is_none() {
+            return Err(BrokerError::Rejected(
+                "limit order requires limit_price".to_owned(),
+            ));
+        }
+
+        let ref_price = req.limit_price.or_else(|| {
+            st.books
+                .get(&req.symbol)
+                .and_then(|b| match req.side {
+                    Side::Buy => b.asks.first().map(|l| l.price),
+                    Side::Sell => b.bids.first().map(|l| l.price),
+                })
+                .or_else(|| st.last_prices.get(&req.symbol).copied())
+        });
+
         if let Some(meta) = st.instruments.get(&order.symbol) {
             qty = qty.round_dp_with_strategy(meta.lot_decimals, RoundingStrategy::ToZero);
             if qty < meta.order_min {
@@ -472,9 +627,10 @@ impl Broker for PaperFillBroker {
                 )));
             }
             if let Some(lp) = req.limit_price {
-                let rounded = lp.round_dp(meta.tick_decimals);
-                req.limit_price = Some(rounded);
-                if qty * rounded < meta.cost_min {
+                req.limit_price = Some(lp.round_dp(meta.tick_decimals));
+            }
+            if let Some(px) = req.limit_price.or(ref_price) {
+                if qty * px < meta.cost_min {
                     return Err(BrokerError::Rejected(format!(
                         "notional below cost_min {}",
                         meta.cost_min
@@ -497,7 +653,12 @@ impl Broker for PaperFillBroker {
         }
 
         if req.post_only && req.order_type == OrderType::Limit {
-            if let (Some(limit), Some(book)) = (req.limit_price, st.books.get(&req.symbol)) {
+            let Some(book) = st.books.get(&req.symbol) else {
+                return Err(BrokerError::Rejected(
+                    "post_only limit requires an active order book".to_owned(),
+                ));
+            };
+            if let Some(limit) = req.limit_price {
                 let crosses = match req.side {
                     Side::Buy => book.asks.first().is_some_and(|a| limit >= a.price),
                     Side::Sell => book.bids.first().is_some_and(|b| limit <= b.price),
@@ -537,11 +698,19 @@ impl Broker for PaperFillBroker {
     }
 
     fn cancel(&self, broker_order_id: &str) -> Result<CancelAck, BrokerError> {
-        let mut st = self.inner.lock().unwrap();
+        let mut st = self.lock_inner();
         let ord = st
             .orders
             .get_mut(broker_order_id)
             .ok_or_else(|| BrokerError::NotFound(broker_order_id.to_owned()))?;
+        if matches!(
+            ord.status,
+            OrderStatus::Filled | OrderStatus::Cancelled | OrderStatus::Rejected
+        ) {
+            return Err(BrokerError::Rejected(format!(
+                "cannot cancel terminal order {broker_order_id}"
+            )));
+        }
         ord.status = OrderStatus::Cancelled;
         Ok(CancelAck {
             broker_order_id: broker_order_id.to_owned(),
@@ -550,7 +719,7 @@ impl Broker for PaperFillBroker {
     }
 
     fn open_orders(&self) -> Result<Vec<OpenOrder>, BrokerError> {
-        let st = self.inner.lock().unwrap();
+        let st = self.lock_inner();
         Ok(st
             .orders
             .values()

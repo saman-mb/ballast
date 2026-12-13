@@ -69,7 +69,7 @@ pub fn run_scaffold() -> ScaffoldReport {
         mode,
         kill_switch_engaged: kill_switch.is_engaged(),
         broker_name: broker.name(),
-        submission_implemented: false,
+        submission_implemented: true,
     }
 }
 

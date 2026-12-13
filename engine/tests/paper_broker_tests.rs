@@ -54,18 +54,76 @@ fn paper_broker_no_look_ahead_and_l2_market_walk_with_slippage() {
     });
     assert!(fills_same.is_empty());
 
-    // Next tick -> walks 1 @ 10000 + 1 @ 10100 = 10050 VWAP + 5 bps slippage.
-    let fills_next = broker.on_market_event(&MarketEvent::Tick {
+    // Even when a tiny Trade arrives first, market order MUST walk L2 depth + slippage (not fill at raw trade price).
+    let fills_next = broker.on_market_event(&MarketEvent::Trade {
         symbol: sym,
         timestamp: t0 + Duration::seconds(1),
-        bid: Decimal::new(9990, 0),
-        ask: Decimal::new(10_000, 0),
-        last: Decimal::new(10_000, 0),
+        price: Decimal::new(9995, 0),
+        quantity: Decimal::new(1, 3),
+        is_buyer_maker: false,
     });
     assert_eq!(fills_next.len(), 1);
     assert!(fills_next[0].price > Decimal::new(10_050, 0));
     assert!(fills_next[0].fee_amount > Decimal::ZERO);
     assert_eq!(broker.position_qty("BTC/USD"), Decimal::new(2, 0));
+
+    // Terminal order cannot be cancelled.
+    assert!(matches!(
+        broker.cancel(&ack.broker_order_id),
+        Err(BrokerError::Rejected(_))
+    ));
+}
+
+#[test]
+fn paper_broker_tif_fok_and_ioc_respect_available_depth() {
+    let broker = PaperFillBroker::new(
+        "kraken",
+        Decimal::new(100_000, 0),
+        VenueFeeSchedule::default(),
+    );
+    broker.set_latency_ms(0);
+    let sym = Symbol::parse("BTC/USD").unwrap();
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 12, 18, 0, 0).unwrap();
+
+    broker.on_market_event(&MarketEvent::BookSnapshot {
+        symbol: sym.clone(),
+        timestamp: t0,
+        bids: vec![],
+        asks: vec![BookLevel {
+            price: Decimal::new(10_000, 0),
+            quantity: Decimal::new(1, 0),
+        }],
+        sequence: 1,
+    });
+
+    let mut fok = OrderRequest::market("cid-fok", "BTC/USD", Side::Buy, "2");
+    fok.time_in_force = TimeInForce::Fok;
+    fok.created_at_utc = Some(t0);
+    broker.submit(&fok).unwrap();
+    let fills_fok = broker.on_market_event(&MarketEvent::Tick {
+        symbol: sym.clone(),
+        timestamp: t0 + Duration::seconds(1),
+        bid: Decimal::new(9990, 0),
+        ask: Decimal::new(10_000, 0),
+        last: Decimal::new(10_000, 0),
+    });
+    assert!(fills_fok.is_empty());
+    assert!(broker.open_orders().unwrap().is_empty());
+
+    let mut ioc = OrderRequest::market("cid-ioc", "BTC/USD", Side::Buy, "2");
+    ioc.time_in_force = TimeInForce::Ioc;
+    ioc.created_at_utc = Some(t0);
+    broker.submit(&ioc).unwrap();
+    let fills_ioc = broker.on_market_event(&MarketEvent::Tick {
+        symbol: sym,
+        timestamp: t0 + Duration::seconds(2),
+        bid: Decimal::new(9990, 0),
+        ask: Decimal::new(10_000, 0),
+        last: Decimal::new(10_000, 0),
+    });
+    assert_eq!(fills_ioc.len(), 1);
+    assert_eq!(fills_ioc[0].quantity, Decimal::new(1, 0));
+    assert!(broker.open_orders().unwrap().is_empty());
 }
 
 #[test]
@@ -78,6 +136,23 @@ fn paper_broker_limit_trade_through_latency_partial_post_only_and_idempotency() 
     broker.set_latency_ms(100);
     let sym = Symbol::parse("BTC/USD").unwrap();
     let t0 = Utc.with_ymd_and_hms(2026, 12, 12, 18, 0, 0).unwrap();
+
+    // Post-only with no book snapshot is rejected.
+    let no_book = OrderRequest {
+        client_order_id: "cid-nobook".to_owned(),
+        symbol: "BTC/USD".to_owned(),
+        side: Side::Buy,
+        order_type: OrderType::Limit,
+        time_in_force: TimeInForce::Gtc,
+        quantity: "1".to_owned(),
+        limit_price: Some(Decimal::new(9995, 0)),
+        post_only: true,
+        created_at_utc: Some(t0),
+    };
+    assert!(matches!(
+        broker.submit(&no_book),
+        Err(BrokerError::Rejected(_))
+    ));
 
     broker.on_market_event(&MarketEvent::BookSnapshot {
         symbol: sym.clone(),
@@ -126,6 +201,14 @@ fn paper_broker_limit_trade_through_latency_partial_post_only_and_idempotency() 
     let ack2 = broker.submit(&maker).unwrap();
     assert_eq!(ack1.broker_order_id, ack2.broker_order_id);
 
+    // Mismatched params with same client_order_id -> rejected.
+    let mut conflict = maker.clone();
+    conflict.quantity = "2".to_owned();
+    assert!(matches!(
+        broker.submit(&conflict),
+        Err(BrokerError::Rejected(_))
+    ));
+
     // Before latency (50ms < 100ms) -> no fill.
     let early = broker.on_market_event(&MarketEvent::Trade {
         symbol: sym.clone(),
@@ -157,17 +240,32 @@ fn paper_broker_enforces_instrument_minimums_and_long_only_inventory() {
         Decimal::new(10_000, 0),
         VenueFeeSchedule::default(),
     );
+    let sym = Symbol::parse("BTC/USD").unwrap();
     broker.register_instrument(InstrumentMeta {
-        symbol: Symbol::parse("BTC/USD").unwrap(),
+        symbol: sym.clone(),
         order_min: Decimal::from_str("0.001").unwrap(),
-        cost_min: Decimal::new(10, 0),
+        cost_min: Decimal::new(100, 0),
         tick_decimals: 1,
         lot_decimals: 4,
+    });
+    broker.on_market_event(&MarketEvent::Tick {
+        symbol: sym,
+        timestamp: Utc::now(),
+        bid: Decimal::new(10_000, 0),
+        ask: Decimal::new(10_010, 0),
+        last: Decimal::new(10_005, 0),
     });
 
     let too_small = OrderRequest::market("cid-small", "BTC/USD", Side::Buy, "0.0005");
     assert!(matches!(
         broker.submit(&too_small),
+        Err(BrokerError::Rejected(_))
+    ));
+
+    // Market order below cost_min (0.005 * 10010 = 50.05 < 100) rejected.
+    let below_cost = OrderRequest::market("cid-cost", "BTC/USD", Side::Buy, "0.005");
+    assert!(matches!(
+        broker.submit(&below_cost),
         Err(BrokerError::Rejected(_))
     ));
 

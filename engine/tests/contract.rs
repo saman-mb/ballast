@@ -31,7 +31,7 @@ fn scaffold_defaults_to_paper_with_the_kill_switch_engaged() {
     assert_eq!(report.mode, TradingMode::Paper);
     assert!(report.kill_switch_engaged);
     assert_eq!(report.broker_name, "paper");
-    assert!(!report.submission_implemented);
+    assert!(report.submission_implemented);
     assert_eq!(TradingMode::scaffold_default(), TradingMode::Paper);
     assert!(TradingMode::Paper.is_paper());
     assert!(!TradingMode::Live.is_paper());
