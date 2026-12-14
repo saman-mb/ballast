@@ -27,6 +27,10 @@ The engine is the authority for limits. Prompts, signal rationale, and `suggeste
 
 `config/allowlist.example.yaml` lists those pairs for Kraken and for Coinbase Advanced. `DOGE/USD` and `btc/usd` are rejected. Symbols with whitespace are `InvalidSymbol` before the allowlist check. Non-paper venues are `VenueNotPaper` in this scaffold, so naming Kraken on a signal does not reach an adapter.
 
+## GBP conversion
+
+Exposure and signal sizing are GBP-denominated. Non-GBP-quoted symbols convert through a GBP-per-quote-unit rate loaded from `config/fx.example.yaml` via `load_gbp_fx_yaml` in `engine/src/config.rs` (`GbpFxRates` in `engine/src/fx.rs`). GBP-quoted pairs, symbols missing from the map, and zero or negative configured rates all convert 1:1, never to zero. The rates are reviewed paper-phase placeholders, not market data; the paper broker's own cash accounting is converted in a later phase.
+
 ## Kill switch
 
 - A daily drawdown at or beyond `max_daily_drawdown_bps` (200 bps = -2%) engages the daily loss halt, blocks new entries, appends an audit event, and auto-resets at the next UTC date boundary.

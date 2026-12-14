@@ -229,3 +229,143 @@ fn strategy_a_regime_guards_and_reject_recovery() {
     assert_eq!(exit_intent2.kind, IntentKind::ExitLong);
     strat.on_fill(&sym, Side::Sell, Decimal::new(47_000, 0), Decimal::ZERO);
 }
+
+fn make_h1_candle_on(symbol: &Symbol, idx: i64, close: i64) -> ClosedCandle {
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap() + Duration::hours(idx);
+    ClosedCandle {
+        symbol: symbol.clone(),
+        interval: CandleInterval::H1,
+        open_time: t0,
+        close_time: t0 + Duration::hours(1),
+        open: Decimal::from(close - 5),
+        high: Decimal::from(close + 10),
+        low: Decimal::from(close - 10),
+        close: Decimal::from(close),
+        volume: Decimal::new(10, 0),
+    }
+}
+
+#[test]
+fn strategy_a_per_symbol_state_isolation() {
+    use ballast_engine::signal::Side;
+
+    let cfg = TrendBreakoutConfig {
+        fast_lookback: 5,
+        slow_lookback: 10,
+        adx_period: 5,
+        adx_min: Decimal::new(10, 0),
+        atr_period: 5,
+        max_hold_bars: 3,
+        ..TrendBreakoutConfig::default()
+    };
+    let btc = Symbol::parse("BTC/GBP").unwrap();
+    let eth = Symbol::parse("ETH/GBP").unwrap();
+    let mut s = TrendBreakoutStrategy::new(cfg);
+
+    // BTC breakout sets BTC-only pending-entry state.
+    let mut btc_entry = None;
+    for i in 0..12 {
+        let c = make_h1_candle_on(&btc, i, 50_000 + i * 100);
+        btc_entry = s
+            .on_closed_candle(&c, Regime::Trend, Decimal::ZERO, Decimal::new(1000, 0))
+            .or(btc_entry);
+    }
+    assert_eq!(
+        btc_entry.expect("BTC entry intent").kind,
+        IntentKind::EnterLong
+    );
+    assert!(s.symbol_state(&btc).expect("BTC state").pending_entry);
+
+    // ETH's own breakout must still fire: BTC's pending/entry state must not
+    // block a different symbol.
+    let mut eth_entry = None;
+    for i in 0..12 {
+        let c = make_h1_candle_on(&eth, i, 3_000 + i * 20);
+        eth_entry = s
+            .on_closed_candle(&c, Regime::Trend, Decimal::ZERO, Decimal::new(1000, 0))
+            .or(eth_entry);
+    }
+    assert_eq!(
+        eth_entry
+            .expect("ETH entry intent must be independent of BTC state")
+            .kind,
+        IntentKind::EnterLong
+    );
+    let eth_state = s.symbol_state(&eth).expect("ETH state");
+    assert!(eth_state.pending_entry);
+    assert_eq!(eth_state.entry_price, None);
+    assert!(s.symbol_state(&btc).unwrap().pending_entry);
+
+    // Fills on one symbol must not mutate the other symbol's state.
+    s.on_fill(&eth, Side::Buy, Decimal::new(3_100, 0), Decimal::ONE);
+    assert_eq!(
+        s.symbol_state(&eth).unwrap().entry_price,
+        Some(Decimal::new(3_100, 0))
+    );
+    assert_eq!(s.symbol_state(&btc).unwrap().entry_price, None);
+
+    s.on_fill(&btc, Side::Buy, Decimal::new(50_100, 0), Decimal::ONE);
+    assert_eq!(
+        s.symbol_state(&btc).unwrap().entry_price,
+        Some(Decimal::new(50_100, 0))
+    );
+
+    // A flat ETH sell must not clear BTC's entry state.
+    s.on_fill(&eth, Side::Sell, Decimal::new(3_000, 0), Decimal::ZERO);
+    assert_eq!(
+        s.symbol_state(&btc).unwrap().entry_price,
+        Some(Decimal::new(50_100, 0))
+    );
+}
+
+#[test]
+fn strategy_a_sizes_non_gbp_notional_in_gbp() {
+    let sol = Symbol::parse("SOL/USD").unwrap();
+    let cfg = TrendBreakoutConfig {
+        fast_lookback: 5,
+        slow_lookback: 10,
+        adx_period: 5,
+        adx_min: Decimal::new(10, 0),
+        atr_period: 5,
+        max_hold_bars: 3,
+        ..TrendBreakoutConfig::default()
+    };
+    let fx_rate = Decimal::new(5, 1); // 0.5 GBP per USD
+    let mut fx = ballast_engine::fx::GbpFxRates::new();
+    fx.set(sol.clone(), fx_rate);
+
+    let mut s = TrendBreakoutStrategy::new_with_fx(cfg, fx);
+    let mut entry = None;
+    let mut close = Decimal::ZERO;
+    for i in 0..12 {
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap() + Duration::hours(i);
+        let c = ClosedCandle {
+            symbol: sol.clone(),
+            interval: CandleInterval::H1,
+            open_time: t0,
+            close_time: t0 + Duration::hours(1),
+            open: Decimal::from(100 + i * 2 - 1),
+            high: Decimal::from(100 + i * 2 + 1),
+            low: Decimal::from(100 + i * 2 - 1),
+            close: Decimal::from(100 + i * 2),
+            volume: Decimal::ONE,
+        };
+        close = c.close;
+        if let Some(intent) =
+            s.on_closed_candle(&c, Regime::Trend, Decimal::ZERO, Decimal::new(1000, 0))
+        {
+            entry = Some(intent);
+            break;
+        }
+    }
+    let intent = entry.expect("SOL entry intent");
+    assert_eq!(intent.kind, IntentKind::EnterLong);
+
+    let gbp_notional = intent.quantity * close * fx_rate;
+    assert!(gbp_notional > Decimal::ZERO);
+    // GBP cap respected after conversion.
+    assert!(gbp_notional <= Decimal::new(500, 0));
+    // The USD notional exceeds the GBP cap, so the conversion is load-bearing:
+    // a 1:1 treatment would size the position at half.
+    assert!(intent.quantity * close > Decimal::new(500, 0));
+}

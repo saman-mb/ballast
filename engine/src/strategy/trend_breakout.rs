@@ -6,10 +6,11 @@
 
 use crate::broker::OrderType;
 use crate::domain::{CandleInterval, Symbol};
+use crate::fx::GbpFxRates;
 use crate::indicators::{adx, atr, donchian, OhlcBar};
 use crate::regime::Regime;
 use crate::signal::Side;
-use crate::strategy::{ClosedCandle, Intent, IntentKind, Strategy};
+use crate::strategy::{ClosedCandle, Intent, IntentKind, Strategy, SymbolTradeState};
 use rust_decimal::Decimal;
 use std::collections::HashMap;
 
@@ -47,12 +48,12 @@ impl Default for TrendBreakoutConfig {
 #[derive(Debug, Clone)]
 pub struct TrendBreakoutStrategy {
     pub config: TrendBreakoutConfig,
+    /// GBP-per-quote-unit rates for sizing non-GBP symbols (identity default).
+    pub fx: GbpFxRates,
     histories: HashMap<(Symbol, CandleInterval), Vec<OhlcBar>>,
-    entry_price: Option<Decimal>,
-    peak_since_entry: Option<Decimal>,
-    pending_entry: bool,
-    pending_exit: bool,
-    bars_held: usize,
+    /// Trade state keyed per symbol so BTC's entry/exit bookkeeping never
+    /// leaks into ETH or SOL decisions.
+    states: HashMap<Symbol, SymbolTradeState>,
     seq: u64,
 }
 
@@ -65,16 +66,26 @@ impl Default for TrendBreakoutStrategy {
 impl TrendBreakoutStrategy {
     #[must_use]
     pub fn new(config: TrendBreakoutConfig) -> Self {
+        Self::new_with_fx(config, GbpFxRates::new())
+    }
+
+    /// Build with explicit GBP FX rates so non-GBP symbols size and cap in
+    /// GBP terms.
+    #[must_use]
+    pub fn new_with_fx(config: TrendBreakoutConfig, fx: GbpFxRates) -> Self {
         Self {
             config,
+            fx,
             histories: HashMap::new(),
-            entry_price: None,
-            peak_since_entry: None,
-            pending_entry: false,
-            pending_exit: false,
-            bars_held: 0,
+            states: HashMap::new(),
             seq: 0,
         }
+    }
+
+    /// Per-symbol trade state exposed for persistence and diagnostics.
+    #[must_use]
+    pub fn symbol_state(&self, symbol: &Symbol) -> Option<&SymbolTradeState> {
+        self.states.get(symbol)
     }
 }
 
@@ -94,45 +105,42 @@ impl Strategy for TrendBreakoutStrategy {
         )
     }
 
-    fn on_fill(
-        &mut self,
-        _symbol: &Symbol,
-        side: Side,
-        fill_price: Decimal,
-        position_qty: Decimal,
-    ) {
+    fn on_fill(&mut self, symbol: &Symbol, side: Side, fill_price: Decimal, position_qty: Decimal) {
+        let state = self.states.entry(symbol.clone()).or_default();
         match side {
             Side::Buy => {
-                self.pending_entry = false;
-                if self.entry_price.is_none() {
-                    self.entry_price = Some(fill_price);
-                    self.peak_since_entry = Some(fill_price);
-                    self.bars_held = 0;
+                state.pending_entry = false;
+                if state.entry_price.is_none() {
+                    state.entry_price = Some(fill_price);
+                    state.peak_since_entry = Some(fill_price);
+                    state.bars_held = 0;
                 }
             }
             Side::Sell if position_qty <= Decimal::ZERO => {
-                self.pending_exit = false;
-                self.entry_price = None;
-                self.peak_since_entry = None;
-                self.bars_held = 0;
+                state.pending_exit = false;
+                state.entry_price = None;
+                state.peak_since_entry = None;
+                state.bars_held = 0;
             }
             Side::Sell => {
-                self.pending_exit = false;
+                state.pending_exit = false;
             }
         }
     }
 
-    fn on_reject(&mut self, _symbol: &Symbol, kind: IntentKind) {
+    fn on_reject(&mut self, symbol: &Symbol, kind: IntentKind) {
+        let state = self.states.entry(symbol.clone()).or_default();
         match kind {
-            IntentKind::EnterLong => self.pending_entry = false,
-            IntentKind::ExitLong | IntentKind::ReduceLong => self.pending_exit = false,
+            IntentKind::EnterLong => state.pending_entry = false,
+            IntentKind::ExitLong | IntentKind::ReduceLong => state.pending_exit = false,
         }
     }
 
-    fn on_cancel(&mut self, _symbol: &Symbol, kind: IntentKind) {
+    fn on_cancel(&mut self, symbol: &Symbol, kind: IntentKind) {
+        let state = self.states.entry(symbol.clone()).or_default();
         match kind {
-            IntentKind::EnterLong => self.pending_entry = false,
-            IntentKind::ExitLong | IntentKind::ReduceLong => self.pending_exit = false,
+            IntentKind::EnterLong => state.pending_entry = false,
+            IntentKind::ExitLong | IntentKind::ReduceLong => state.pending_exit = false,
         }
     }
 
@@ -165,27 +173,28 @@ impl Strategy for TrendBreakoutStrategy {
         history.push(candle.as_bar());
         let cur_atr = atr(history, self.config.atr_period)?;
         let cur_adx = adx(history, self.config.adx_period)?;
+        let state = self.states.entry(candle.symbol.clone()).or_default();
 
         // Manage open long exits first.
         if position_qty > Decimal::ZERO {
-            self.bars_held += 1;
-            let peak = self
+            state.bars_held += 1;
+            let peak = state
                 .peak_since_entry
                 .map_or(candle.high, |p| p.max(candle.high));
-            self.peak_since_entry = Some(peak);
+            state.peak_since_entry = Some(peak);
 
             let trailing_stop = peak - (self.config.atr_trail_mult * cur_atr);
-            let hard_stop = self.entry_price.map_or(Decimal::ZERO, |e| {
+            let hard_stop = state.entry_price.map_or(Decimal::ZERO, |e| {
                 e * (Decimal::ONE - self.config.hard_stop_pct)
             });
 
-            if !self.pending_exit
+            if !state.pending_exit
                 && (candle.close <= trailing_stop
                     || candle.close <= hard_stop
-                    || self.bars_held >= self.config.max_hold_bars)
+                    || state.bars_held >= self.config.max_hold_bars)
             {
                 self.seq += 1;
-                self.pending_exit = true;
+                state.pending_exit = true;
                 return Some(Intent {
                     intent_id: format!("stra-exit-{}", self.seq),
                     symbol: candle.symbol.clone(),
@@ -201,8 +210,8 @@ impl Strategy for TrendBreakoutStrategy {
             return None;
         }
 
-        // Entry: Trend regime only, and no pending unfilled entry.
-        if self.pending_entry || regime != Regime::Trend || cur_adx < self.config.adx_min {
+        // Entry: Trend regime only, and no pending unfilled entry for this symbol.
+        if state.pending_entry || regime != Regime::Trend || cur_adx < self.config.adx_min {
             return None;
         }
         let breakout = prev_dc_fast.is_some_and(|d| candle.close > d.upper)
@@ -212,13 +221,15 @@ impl Strategy for TrendBreakoutStrategy {
         }
 
         // Volatility-targeted sizing capped by RiskLimits (£500 / 50,000p).
+        // Non-GBP quotes convert to GBP so risk budget and cap are GBP terms.
+        let fx_rate = self.fx.gbp_per_quote_unit(&candle.symbol);
         let risk_budget = account_equity_gbp * Decimal::new(1, 2); // 1% equity risk
         let raw_qty = if cur_atr > Decimal::ZERO {
-            risk_budget / cur_atr
+            risk_budget / (cur_atr * fx_rate)
         } else {
             Decimal::ZERO
         };
-        let max_qty = self.config.max_position_gbp / candle.close;
+        let max_qty = self.config.max_position_gbp / (candle.close * fx_rate);
         let qty = raw_qty
             .min(max_qty)
             .round_dp_with_strategy(6, rust_decimal::RoundingStrategy::ToZero);
@@ -227,7 +238,7 @@ impl Strategy for TrendBreakoutStrategy {
         }
 
         self.seq += 1;
-        self.pending_entry = true;
+        state.pending_entry = true;
 
         let (order_type, limit_price, post_only) = if self.config.taker_fallback_allowed {
             (OrderType::Market, None, false)

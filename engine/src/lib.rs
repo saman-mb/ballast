@@ -12,6 +12,7 @@ pub mod backtest;
 pub mod broker;
 pub mod config;
 pub mod domain;
+pub mod fx;
 pub mod indicators;
 pub mod kill_switch;
 pub mod ledger;
@@ -33,6 +34,7 @@ pub use broker::{
 };
 pub use config::{load_from_env_file, ConfigError, EngineConfig, TradingMode};
 pub use domain::{BookLevel, CandleInterval, FeedStatus, InstrumentMeta, MarketEvent, Symbol};
+pub use fx::GbpFxRates;
 pub use kill_switch::{KillSwitch, KillSwitchError};
 pub use ledger::{LedgerError, PaperLedger, RecoveredState};
 pub use paper_broker::{PaperFill, PaperFillBroker, VenueFeeSchedule};

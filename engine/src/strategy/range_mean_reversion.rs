@@ -9,10 +9,11 @@
 
 use crate::broker::OrderType;
 use crate::domain::{CandleInterval, Symbol};
+use crate::fx::GbpFxRates;
 use crate::indicators::{bollinger, rsi, z_score};
 use crate::regime::Regime;
 use crate::signal::Side;
-use crate::strategy::{ClosedCandle, Intent, IntentKind, Strategy};
+use crate::strategy::{ClosedCandle, Intent, IntentKind, Strategy, SymbolTradeState};
 use rust_decimal::Decimal;
 use rust_decimal::RoundingStrategy;
 use std::collections::HashMap;
@@ -47,11 +48,12 @@ impl Default for RangeMeanReversionConfig {
 #[derive(Debug, Clone)]
 pub struct RangeMeanReversionStrategy {
     pub config: RangeMeanReversionConfig,
+    /// GBP-per-quote-unit rates for sizing non-GBP symbols (identity default).
+    pub fx: GbpFxRates,
     closes: HashMap<(Symbol, CandleInterval), Vec<Decimal>>,
-    entry_price: Option<Decimal>,
-    pending_entry: bool,
-    pending_exit: bool,
-    bars_held: usize,
+    /// Trade state keyed per symbol so BTC's entry/exit bookkeeping never
+    /// leaks into ETH or SOL decisions.
+    states: HashMap<Symbol, SymbolTradeState>,
     seq: u64,
 }
 
@@ -64,15 +66,26 @@ impl Default for RangeMeanReversionStrategy {
 impl RangeMeanReversionStrategy {
     #[must_use]
     pub fn new(config: RangeMeanReversionConfig) -> Self {
+        Self::new_with_fx(config, GbpFxRates::new())
+    }
+
+    /// Build with explicit GBP FX rates so non-GBP symbols size and cap in
+    /// GBP terms.
+    #[must_use]
+    pub fn new_with_fx(config: RangeMeanReversionConfig, fx: GbpFxRates) -> Self {
         Self {
             config,
+            fx,
             closes: HashMap::new(),
-            entry_price: None,
-            pending_entry: false,
-            pending_exit: false,
-            bars_held: 0,
+            states: HashMap::new(),
             seq: 0,
         }
+    }
+
+    /// Per-symbol trade state exposed for persistence and diagnostics.
+    #[must_use]
+    pub fn symbol_state(&self, symbol: &Symbol) -> Option<&SymbolTradeState> {
+        self.states.get(symbol)
     }
 }
 
@@ -93,43 +106,40 @@ impl Strategy for RangeMeanReversionStrategy {
         )
     }
 
-    fn on_fill(
-        &mut self,
-        _symbol: &Symbol,
-        side: Side,
-        fill_price: Decimal,
-        position_qty: Decimal,
-    ) {
+    fn on_fill(&mut self, symbol: &Symbol, side: Side, fill_price: Decimal, position_qty: Decimal) {
+        let state = self.states.entry(symbol.clone()).or_default();
         match side {
             Side::Buy => {
-                self.pending_entry = false;
-                if self.entry_price.is_none() {
-                    self.entry_price = Some(fill_price);
-                    self.bars_held = 0;
+                state.pending_entry = false;
+                if state.entry_price.is_none() {
+                    state.entry_price = Some(fill_price);
+                    state.bars_held = 0;
                 }
             }
             Side::Sell if position_qty <= Decimal::ZERO => {
-                self.pending_exit = false;
-                self.entry_price = None;
-                self.bars_held = 0;
+                state.pending_exit = false;
+                state.entry_price = None;
+                state.bars_held = 0;
             }
             Side::Sell => {
-                self.pending_exit = false;
+                state.pending_exit = false;
             }
         }
     }
 
-    fn on_reject(&mut self, _symbol: &Symbol, kind: IntentKind) {
+    fn on_reject(&mut self, symbol: &Symbol, kind: IntentKind) {
+        let state = self.states.entry(symbol.clone()).or_default();
         match kind {
-            IntentKind::EnterLong => self.pending_entry = false,
-            IntentKind::ExitLong | IntentKind::ReduceLong => self.pending_exit = false,
+            IntentKind::EnterLong => state.pending_entry = false,
+            IntentKind::ExitLong | IntentKind::ReduceLong => state.pending_exit = false,
         }
     }
 
-    fn on_cancel(&mut self, _symbol: &Symbol, kind: IntentKind) {
+    fn on_cancel(&mut self, symbol: &Symbol, kind: IntentKind) {
+        let state = self.states.entry(symbol.clone()).or_default();
         match kind {
-            IntentKind::EnterLong => self.pending_entry = false,
-            IntentKind::ExitLong | IntentKind::ReduceLong => self.pending_exit = false,
+            IntentKind::EnterLong => state.pending_entry = false,
+            IntentKind::ExitLong | IntentKind::ReduceLong => state.pending_exit = false,
         }
     }
 
@@ -152,19 +162,20 @@ impl Strategy for RangeMeanReversionStrategy {
         let z = z_score(closes, self.config.bb_period)?;
         let r = rsi(closes, self.config.rsi_period)?;
 
+        let state = self.states.entry(candle.symbol.clone()).or_default();
         if position_qty > Decimal::ZERO {
-            self.bars_held += 1;
-            let hard_stop = self.entry_price.map_or(Decimal::ZERO, |e| {
+            state.bars_held += 1;
+            let hard_stop = state.entry_price.map_or(Decimal::ZERO, |e| {
                 e * (Decimal::ONE - self.config.hard_stop_pct)
             });
-            if !self.pending_exit
+            if !state.pending_exit
                 && (candle.close >= bb.mid
                     || z >= Decimal::ZERO
                     || candle.close <= hard_stop
-                    || self.bars_held >= self.config.max_hold_bars)
+                    || state.bars_held >= self.config.max_hold_bars)
             {
                 self.seq += 1;
-                self.pending_exit = true;
+                state.pending_exit = true;
                 return Some(Intent {
                     intent_id: format!("strb-exit-{}", self.seq),
                     symbol: candle.symbol.clone(),
@@ -180,7 +191,7 @@ impl Strategy for RangeMeanReversionStrategy {
             return None;
         }
 
-        if self.pending_entry || regime != Regime::Range || candle.close <= Decimal::ZERO {
+        if state.pending_entry || regime != Regime::Range || candle.close <= Decimal::ZERO {
             return None;
         }
 
@@ -198,16 +209,18 @@ impl Strategy for RangeMeanReversionStrategy {
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(0);
 
+        // Non-GBP quotes convert to GBP so the notional target is GBP terms.
+        let fx_rate = self.fx.gbp_per_quote_unit(&candle.symbol);
         let target_notional =
             (account_equity_gbp * Decimal::new(25, 2)).min(self.config.max_position_gbp);
-        let qty =
-            (target_notional / candle.close).round_dp_with_strategy(6, RoundingStrategy::ToZero);
+        let qty = (target_notional / (candle.close * fx_rate))
+            .round_dp_with_strategy(6, RoundingStrategy::ToZero);
         if qty <= Decimal::ZERO {
             return None;
         }
 
         self.seq += 1;
-        self.pending_entry = true;
+        state.pending_entry = true;
 
         // Maker limit entry ONLY (zero taker fallback).
         Some(Intent {

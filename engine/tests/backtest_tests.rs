@@ -57,6 +57,7 @@ fn replay_is_deterministic_and_walks_forward_without_leakage() {
         &mut s1,
         Decimal::new(1000, 0),
         VenueFeeSchedule::default(),
+        &ballast_engine::fx::GbpFxRates::new(),
     );
 
     let mut s2 = TrendBreakoutStrategy::new(cfg.clone());
@@ -65,6 +66,7 @@ fn replay_is_deterministic_and_walks_forward_without_leakage() {
         &mut s2,
         Decimal::new(1000, 0),
         VenueFeeSchedule::default(),
+        &ballast_engine::fx::GbpFxRates::new(),
     );
 
     assert_eq!(k1, k2);
@@ -88,12 +90,14 @@ fn replay_is_deterministic_and_walks_forward_without_leakage() {
         &mut s_wf,
         Decimal::new(1000, 0),
         VenueFeeSchedule::default(),
+        &ballast_engine::fx::GbpFxRates::new(),
     );
     let (k_oos, _) = run_deterministic_replay(
         &oos_events,
         &mut s_wf,
         Decimal::new(1000, 0),
         VenueFeeSchedule::default(),
+        &ballast_engine::fx::GbpFxRates::new(),
     );
     assert_eq!(k_is.total_events, is_events.len());
     assert_eq!(k_oos.total_events, oos_events.len());
@@ -118,6 +122,7 @@ fn replay_is_deterministic_and_walks_forward_without_leakage() {
         &mut s_gold,
         Decimal::new(1000, 0),
         VenueFeeSchedule::default(),
+        &ballast_engine::fx::GbpFxRates::new(),
     );
     let expected_gold: BacktestKpis =
         serde_json::from_str(include_str!("../../backtest/fixtures/golden_kpis.json")).unwrap();
@@ -148,7 +153,292 @@ fn replay_is_deterministic_and_walks_forward_without_leakage() {
         &candidates,
         Decimal::new(1000, 0),
         VenueFeeSchedule::default(),
+        &ballast_engine::fx::GbpFxRates::new(),
         |c| Box::new(TrendBreakoutStrategy::new(c.clone())),
     );
     assert!(wf.is_some());
+}
+
+/// H1 candle helper with explicit OHLC for hand-crafted regime scenarios.
+fn h1_candle(
+    symbol: &Symbol,
+    idx: i64,
+    open: Decimal,
+    high: Decimal,
+    low: Decimal,
+    close: Decimal,
+) -> MarketEvent {
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+    let open_time = t0 + Duration::hours(idx);
+    MarketEvent::Candle {
+        symbol: symbol.clone(),
+        interval: CandleInterval::H1,
+        open_time,
+        close_time: open_time + Duration::hours(1),
+        open,
+        high,
+        low,
+        close,
+        volume: Decimal::new(10, 0),
+        closed: true,
+    }
+}
+
+fn tight_tick(symbol: &Symbol, idx: i64, price: Decimal) -> MarketEvent {
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+    MarketEvent::Tick {
+        symbol: symbol.clone(),
+        timestamp: t0 + Duration::hours(idx) + Duration::seconds(30),
+        bid: price * Decimal::new(999, 3),  // 0.999
+        ask: price * Decimal::new(1001, 3), // 1.001
+        last: price,
+    }
+}
+
+/// Order book centered on `price` with a tight 20 bps spread, so post-only
+/// maker entries below the ask are accepted by the paper broker.
+fn tight_book(symbol: &Symbol, idx: i64, price: Decimal) -> MarketEvent {
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+    MarketEvent::BookSnapshot {
+        symbol: symbol.clone(),
+        timestamp: t0 + Duration::hours(idx) + Duration::seconds(45),
+        bids: vec![ballast_engine::BookLevel {
+            price: price * Decimal::new(999, 3), // 0.999
+            quantity: Decimal::from(10),
+        }],
+        asks: vec![ballast_engine::BookLevel {
+            price: price * Decimal::new(1001, 3), // 1.001
+            quantity: Decimal::from(10),
+        }],
+        sequence: 1,
+    }
+}
+
+fn status_event(idx: i64, status: ballast_engine::FeedStatus) -> MarketEvent {
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+    MarketEvent::Status {
+        timestamp: t0 + Duration::hours(idx) + Duration::seconds(15),
+        status,
+        detail: "test harness".to_owned(),
+    }
+}
+
+fn trend_cfg() -> TrendBreakoutConfig {
+    TrendBreakoutConfig {
+        fast_lookback: 4,
+        slow_lookback: 8,
+        adx_period: 4,
+        adx_min: Decimal::new(10, 0),
+        atr_period: 4,
+        max_hold_bars: 3,
+        ..TrendBreakoutConfig::default()
+    }
+}
+
+#[test]
+fn replay_routes_regime_per_symbol_not_globally() {
+    // BTC/GBP trends calmly; SOL/USD trends with wild 20% intrabar ranges
+    // (ATR >> 500 bps). Regime must be judged per symbol: BTC entries are
+    // allowed while SOL never leaves Chaos, regardless of BTC's regime.
+    let btc = Symbol::parse("BTC/GBP").unwrap();
+    let sol = Symbol::parse("SOL/USD").unwrap();
+    let mut events = Vec::new();
+    for i in 0..16 {
+        let btc_close = Decimal::from(50_000 + i * 150);
+        events.push(h1_candle(
+            &btc,
+            i,
+            btc_close - Decimal::new(20, 0),
+            btc_close + Decimal::new(30, 0),
+            btc_close - Decimal::new(30, 0),
+            btc_close,
+        ));
+        events.push(tight_tick(&btc, i, btc_close));
+
+        let sol_close = Decimal::from(100 + i * 10);
+        events.push(h1_candle(
+            &sol,
+            i,
+            sol_close - Decimal::ONE,
+            sol_close + Decimal::new(2, 0),
+            sol_close * Decimal::new(8, 1), // 0.8 * close
+            sol_close,
+        ));
+        events.push(tight_tick(&sol, i, sol_close));
+        if i == 4 {
+            // Books let post-only maker entries through the paper broker.
+            // BTC's book sits above the first breakout limit; SOL's never
+            // matters because SOL never leaves Chaos.
+            events.push(tight_book(&btc, i, Decimal::from(51_000)));
+            events.push(tight_book(&sol, i, Decimal::from(250)));
+        }
+    }
+
+    let fx = ballast_engine::fx::GbpFxRates::new();
+    let mut s = TrendBreakoutStrategy::new(trend_cfg());
+    let (kpis, rows) = run_deterministic_replay(
+        &events,
+        &mut s,
+        Decimal::new(1000, 0),
+        VenueFeeSchedule::default(),
+        &fx,
+    );
+
+    // BTC trend entries still fire with live ATR/spread inputs.
+    let btc_rows: Vec<_> = rows
+        .iter()
+        .filter(|r| r.snapshot.symbol == "BTC/GBP")
+        .collect();
+    assert!(
+        btc_rows.iter().any(|r| r.accepted),
+        "BTC trend entries must survive real regime inputs"
+    );
+    // SOL must be blocked by its own chaotic ATR, not enabled by BTC's trend.
+    assert!(
+        rows.iter().all(|r| r.snapshot.symbol != "SOL/USD"),
+        "SOL/USD must never emit an intent while its own ATR is chaos-level"
+    );
+    assert_eq!(kpis.total_events, events.len());
+}
+
+#[test]
+fn replay_feed_stale_blocks_new_entries_until_reconnected() {
+    use ballast_engine::strategy::range_mean_reversion::{
+        RangeMeanReversionConfig, RangeMeanReversionStrategy,
+    };
+    let btc = Symbol::parse("BTC/GBP").unwrap();
+    // Tight-range candles (0.2 absolute range) so a close-only dip moves the
+    // price series without tripping the router's Chaos ATR (>= 500 bps) or a
+    // Trend ADX spike.
+    let m5 = |idx: i64, close: i64| {
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+        let open_time = t0 + Duration::minutes(idx * 5);
+        let close_dec = Decimal::from(close);
+        MarketEvent::Candle {
+            symbol: btc.clone(),
+            interval: CandleInterval::M5,
+            open_time,
+            close_time: open_time + Duration::minutes(5),
+            open: close_dec,
+            high: close_dec + Decimal::new(1, 1), // +0.1
+            low: close_dec - Decimal::new(1, 1),  // -0.1
+            close: close_dec,
+            volume: Decimal::ONE,
+            closed: true,
+        }
+    };
+
+    // Warmup flats, a dip that lands while the feed is STALE (must be
+    // ignored), reconnect + dwell, then a second dip that must fire.
+    let mut events = Vec::new();
+    for i in 0..6i64 {
+        events.push(m5(i, 100));
+    }
+    events.push(status_event(0, ballast_engine::FeedStatus::Stale));
+    // Post-only maker entries need an active book; centered on 100 it sits
+    // above both dip limit prices (50 and 90) without crossing.
+    events.push(tight_book(&btc, 6, Decimal::from(100)));
+    events.push(m5(6, 50)); // dip during stale feed: must NOT emit
+                            // Ten flat bars of dwell so the dip1 spike decays out of ADX and the
+                            // dip2 bar itself keeps ADX below the trend-enter threshold.
+    events.push(status_event(7, ballast_engine::FeedStatus::Connected));
+    for i in 7..17i64 {
+        events.push(m5(i, 100));
+    }
+    events.push(m5(17, 90)); // dip after reconnect: must emit
+
+    let cfg = RangeMeanReversionConfig {
+        bb_period: 5,
+        rsi_period: 5,
+        max_hold_bars: 3,
+        ..RangeMeanReversionConfig::default()
+    };
+    let fx = ballast_engine::fx::GbpFxRates::new();
+    let mut s = RangeMeanReversionStrategy::new(cfg);
+    let (_, rows) = run_deterministic_replay(
+        &events,
+        &mut s,
+        Decimal::new(1000, 0),
+        VenueFeeSchedule::default(),
+        &fx,
+    );
+
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+    let stale_dip_close = (t0 + Duration::minutes(7 * 5)).to_rfc3339();
+    assert!(
+        rows.iter()
+            .all(|r| r.snapshot.candle_close_utc != stale_dip_close),
+        "no entry may fire while the feed is stale"
+    );
+    assert_eq!(rows.len(), 1, "exactly one entry, after reconnect");
+    assert_eq!(rows[0].snapshot.symbol, "BTC/GBP");
+    assert!(rows[0].accepted);
+}
+
+#[test]
+fn replay_converts_non_gbp_notional_for_risk_and_sizing() {
+    let sol = Symbol::parse("SOL/USD").unwrap();
+    let mut events = Vec::new();
+    for i in 0..8i64 {
+        let close = Decimal::from(100 + i * 2);
+        events.push(h1_candle(
+            &sol,
+            i,
+            close - Decimal::ONE,
+            close + Decimal::ONE,
+            close - Decimal::ONE,
+            close,
+        ));
+        events.push(tight_tick(&sol, i, close));
+        if i == 4 {
+            // Book centered above the first breakout limit (110) so the
+            // post-only entry at candle 5 is accepted, then a trade below
+            // the limit price fills it.
+            events.push(tight_book(&sol, 4, Decimal::from(111)));
+        }
+    }
+    events.push(MarketEvent::Trade {
+        symbol: sol.clone(),
+        timestamp: Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap()
+            + Duration::hours(6)
+            + Duration::seconds(30),
+        price: Decimal::from(100),
+        quantity: Decimal::from(1000),
+        is_buyer_maker: true,
+    });
+
+    // 0.4 GBP per USD: the same £500 position cap buys 2.5x more SOL.
+    let mut fx = ballast_engine::fx::GbpFxRates::new();
+    fx.set(sol.clone(), Decimal::new(4, 1));
+    let mut s_fx = TrendBreakoutStrategy::new_with_fx(trend_cfg(), fx.clone());
+    let (kpis_fx, rows_fx) = run_deterministic_replay(
+        &events,
+        &mut s_fx,
+        Decimal::new(10_000, 0),
+        VenueFeeSchedule::default(),
+        &fx,
+    );
+
+    let identity = ballast_engine::fx::GbpFxRates::new();
+    let mut s_ident = TrendBreakoutStrategy::new(trend_cfg());
+    let (kpis_ident, rows_ident) = run_deterministic_replay(
+        &events,
+        &mut s_ident,
+        Decimal::new(10_000, 0),
+        VenueFeeSchedule::default(),
+        &identity,
+    );
+
+    assert_eq!(rows_fx.len(), 1);
+    assert_eq!(rows_fx[0].snapshot.symbol, "SOL/USD");
+    // Accepted only because the order notional was converted to GBP:
+    // the raw USD notional (125,000 pence) exceeds the £500 position cap.
+    assert!(rows_fx[0].accepted);
+    assert_eq!(rows_ident.len(), 1);
+    assert!(rows_ident[0].accepted);
+
+    assert_eq!(kpis_fx.total_fills, 1);
+    assert_eq!(kpis_ident.total_fills, 1);
+    // The FX-converted run buys more units for the same GBP cap.
+    assert!(kpis_fx.ending_cash_gbp < kpis_ident.ending_cash_gbp);
 }

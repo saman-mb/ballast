@@ -219,3 +219,26 @@ pub fn rsi(closes: &[Decimal], period: usize) -> Option<Decimal> {
     let rs = avg_gain / avg_loss;
     Some(hundred - (hundred / (Decimal::ONE + rs)))
 }
+
+/// ATR of `bars` expressed in basis points of the latest close, so the
+/// regime router can classify volatility without hardcoded inputs.
+#[must_use]
+pub fn atr_bps(bars: &[OhlcBar], period: usize) -> Option<Decimal> {
+    let last_close = bars.last()?.close;
+    if last_close <= Decimal::ZERO {
+        return None;
+    }
+    let a = atr(bars, period)?;
+    Some(a / last_close * Decimal::new(10_000, 0))
+}
+
+/// Best-bid/best-ask spread in basis points of the mid price.
+/// Returns `None` when the mid is not positive (no usable quote).
+#[must_use]
+pub fn spread_bps(bid: Decimal, ask: Decimal) -> Option<Decimal> {
+    let mid = (bid + ask) / Decimal::TWO;
+    if mid <= Decimal::ZERO {
+        return None;
+    }
+    Some((ask - bid).abs() / mid * Decimal::new(10_000, 0))
+}

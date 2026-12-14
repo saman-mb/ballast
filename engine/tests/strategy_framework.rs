@@ -239,3 +239,96 @@ async fn agent_meta_filter_client_and_spool_reader() {
     assert_eq!(sigs.len(), 1);
     assert_eq!(sigs[0].symbol, "BTC/USD");
 }
+
+#[test]
+fn atr_bps_and_spread_bps_derive_from_live_bars_and_quotes() {
+    use ballast_engine::indicators::{atr_bps, spread_bps};
+
+    // One full bar of range 2 on a 100 close is 200 bps of ATR.
+    let bars = vec![
+        OhlcBar {
+            high: Decimal::new(101, 0),
+            low: Decimal::new(99, 0),
+            close: Decimal::new(100, 0),
+        },
+        OhlcBar {
+            high: Decimal::new(101, 0),
+            low: Decimal::new(99, 0),
+            close: Decimal::new(100, 0),
+        },
+    ];
+    assert_eq!(atr_bps(&bars, 1), Some(Decimal::new(200, 0)));
+
+    // Degenerate/invalid inputs return None instead of inventing a value.
+    let zero_close = vec![
+        OhlcBar {
+            high: Decimal::new(101, 0),
+            low: Decimal::new(99, 0),
+            close: Decimal::ZERO,
+        },
+        OhlcBar {
+            high: Decimal::new(101, 0),
+            low: Decimal::new(99, 0),
+            close: Decimal::ZERO,
+        },
+    ];
+    assert_eq!(atr_bps(&zero_close, 1), None);
+    assert_eq!(atr_bps(&bars, 99), None);
+
+    // Bid/ask spread in bps off the mid.
+    assert_eq!(
+        spread_bps(Decimal::new(99, 0), Decimal::new(101, 0)),
+        Some(Decimal::new(200, 0))
+    );
+    assert_eq!(
+        spread_bps(Decimal::new(50_000, 0), Decimal::new(50_000, 0)),
+        Some(Decimal::ZERO)
+    );
+    assert_eq!(spread_bps(Decimal::ZERO, Decimal::ZERO), None);
+}
+
+#[test]
+fn gbp_fx_rates_default_identity_and_convert_non_gbp() {
+    use ballast_engine::fx::GbpFxRates;
+
+    let gbp = Symbol::parse("BTC/GBP").unwrap();
+    let sol = Symbol::parse("SOL/USD").unwrap();
+
+    // Identity by default: GBP-quoted pairs and unknown symbols convert 1:1.
+    let identity = GbpFxRates::new();
+    assert_eq!(identity.gbp_per_quote_unit(&gbp), Decimal::ONE);
+    assert_eq!(identity.gbp_per_quote_unit(&sol), Decimal::ONE);
+    assert_eq!(
+        identity.to_gbp(&sol, Decimal::new(150, 0)),
+        Decimal::new(150, 0)
+    );
+
+    let mut fx = GbpFxRates::new();
+    fx.set(sol.clone(), Decimal::new(4, 1)); // 0.4 GBP per USD
+    assert_eq!(fx.gbp_per_quote_unit(&gbp), Decimal::ONE);
+    assert_eq!(fx.gbp_per_quote_unit(&sol), Decimal::new(4, 1));
+
+    // A $150 SOL position counts as £60, not £150.
+    assert_eq!(fx.to_gbp(&sol, Decimal::new(150, 0)), Decimal::new(60, 0));
+    assert_eq!(
+        fx.gbp_pence(&sol, Decimal::ONE, Decimal::new(150, 0)),
+        Some(6_000)
+    );
+
+    // Exposure pence for GBP pairs pass through unchanged.
+    assert_eq!(
+        fx.gbp_pence(&gbp, Decimal::new(2, 0), Decimal::new(250, 0)),
+        Some(50_000)
+    );
+
+    // Overflow must be None (callers treat it as a refusal), never a wrap.
+    assert_eq!(
+        fx.gbp_pence(&sol, Decimal::new(i64::MAX, 0), Decimal::new(i64::MAX, 0)),
+        None
+    );
+
+    // A zero or negative configured rate falls back to identity, never to zero.
+    let mut bad = GbpFxRates::new();
+    bad.set(sol.clone(), Decimal::ZERO);
+    assert_eq!(bad.gbp_per_quote_unit(&sol), Decimal::ONE);
+}

@@ -5,10 +5,11 @@ use crate::agent_client::{FeatureSnapshotV1, MetaFilterAction, OpenAiMetaFilterC
 use crate::audit::MemoryAuditLog;
 use crate::config::{
     enforce_scaffold_mode, load_agent_config_yaml, load_allowlist_yaml, load_fees_yaml,
-    load_risk_limits_yaml, AgentConfig, AgentMode, ConfigError, TradingMode,
+    load_gbp_fx_yaml, load_risk_limits_yaml, AgentConfig, AgentMode, ConfigError, TradingMode,
 };
 use crate::domain::{CandleInterval, FeedStatus, MarketEvent, Symbol};
-use crate::indicators::OhlcBar;
+use crate::fx::GbpFxRates;
+use crate::indicators::{atr_bps, spread_bps, OhlcBar};
 use crate::kill_switch::KillSwitch;
 use crate::ledger::PaperLedger;
 use crate::observability::{init_json_tracing, serve_health_endpoint, ObservabilityConfig};
@@ -52,6 +53,7 @@ pub struct DaemonConfig {
     pub risk_config_path: PathBuf,
     pub fees_config_path: PathBuf,
     pub agent_config_path: PathBuf,
+    pub fx_config_path: PathBuf,
     pub venue: String,
     pub ws_url_override: Option<String>,
     pub rest_base_override: Option<String>,
@@ -69,6 +71,7 @@ impl Default for DaemonConfig {
             risk_config_path: PathBuf::from("config/risk.example.yaml"),
             fees_config_path: PathBuf::from("config/fees.example.yaml"),
             agent_config_path: PathBuf::from("config/agent.example.yaml"),
+            fx_config_path: PathBuf::from("config/fx.example.yaml"),
             venue: "kraken".to_owned(),
             ws_url_override: None,
             rest_base_override: None,
@@ -191,6 +194,13 @@ pub async fn run_daemon_until_shutdown(
         load_agent_config_yaml(&cfg.agent_config_path).map_err(|e| e.to_string())?
     } else {
         AgentConfig::default()
+    };
+
+    // GBP FX rates for non-GBP symbols; a missing file is identity (1:1).
+    let fx = if cfg.fx_config_path.exists() {
+        load_gbp_fx_yaml(&cfg.fx_config_path).map_err(|e| e.to_string())?
+    } else {
+        GbpFxRates::new()
     };
 
     let obs_cfg = ObservabilityConfig {
@@ -383,9 +393,18 @@ pub async fn run_daemon_until_shutdown(
         None
     };
 
-    let mut strat_a = TrendBreakoutStrategy::default();
-    let mut strat_b = RangeMeanReversionStrategy::default();
-    let mut router = RegimeRouter::default();
+    let mut strat_a = TrendBreakoutStrategy::new_with_fx(
+        crate::strategy::trend_breakout::TrendBreakoutConfig::default(),
+        fx.clone(),
+    );
+    let mut strat_b = RangeMeanReversionStrategy::new_with_fx(
+        crate::strategy::range_mean_reversion::RangeMeanReversionConfig::default(),
+        fx.clone(),
+    );
+    // Regime is judged per symbol: one router and one spread sample each.
+    let mut routers: HashMap<Symbol, RegimeRouter> = HashMap::new();
+    let mut spreads: HashMap<Symbol, Decimal> = HashMap::new();
+    let mut feed_stale = false;
     let mut bars: HashMap<(Symbol, CandleInterval), Vec<OhlcBar>> = HashMap::new();
     let mut last_prices: HashMap<String, Decimal> = HashMap::new();
     let mut audit = MemoryAuditLog::new();
@@ -437,6 +456,8 @@ pub async fn run_daemon_until_shutdown(
                         }
                         FeedStatus::Reconnecting => {}
                     }
+                    // Feed health gates the regime: stale feeds yield Regime::Stale.
+                    feed_stale = !matches!(status, FeedStatus::Connected);
                     let l = ledger.lock().await;
                     let _ = l.save_risk_state("strategy_a", &rm_a);
                     let _ = l.save_risk_state("strategy_b", &rm_b);
@@ -461,11 +482,32 @@ pub async fn run_daemon_until_shutdown(
                 }
 
                 match &ev {
-                    MarketEvent::Tick { symbol, last, .. } => {
+                    MarketEvent::Tick {
+                        symbol,
+                        bid,
+                        ask,
+                        last,
+                        ..
+                    } => {
                         last_prices.insert(symbol.as_str().to_owned(), *last);
+                        if let Some(sp) = spread_bps(*bid, *ask) {
+                            spreads.insert(symbol.clone(), sp);
+                        }
                     }
                     MarketEvent::Trade { symbol, price, .. } => {
                         last_prices.insert(symbol.as_str().to_owned(), *price);
+                    }
+                    MarketEvent::BookSnapshot {
+                        symbol, bids, asks, ..
+                    }
+                    | MarketEvent::BookDelta {
+                        symbol, bids, asks, ..
+                    } => {
+                        if let (Some(best_bid), Some(best_ask)) = (bids.first(), asks.first()) {
+                            if let Some(sp) = spread_bps(best_bid.price, best_ask.price) {
+                                spreads.insert(symbol.clone(), sp);
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -480,13 +522,28 @@ pub async fn run_daemon_until_shutdown(
                         .or_default();
                     iv_bars.push(candle.as_bar());
                     let adx_v = crate::indicators::adx(iv_bars, 14).unwrap_or(Decimal::new(20, 0));
-                    let regime = router.update(adx_v, Decimal::new(50, 0), Decimal::new(5, 0), false);
+                    let atr_v = atr_bps(iv_bars, 14)
+                        .unwrap_or(Decimal::ZERO); // unknown ATR is warmup, not chaos
+                    let spread_v = spreads
+                        .get(&candle.symbol)
+                        .copied()
+                        .unwrap_or(Decimal::ZERO); // unknown spread is warmup, not illiquid
+                    let router = routers.entry(candle.symbol.clone()).or_default();
+                    let regime = router.update(adx_v, atr_v, spread_v, feed_stale);
 
                     for (acct, brk, rm, strat) in [
                         ("strategy_a", &broker_a, &mut rm_a, &mut strat_a as &mut dyn Strategy),
                         ("strategy_b", &broker_b, &mut rm_b, &mut strat_b as &mut dyn Strategy),
                     ] {
-                        let open_exp: Decimal = last_prices.iter().map(|(s, p)| brk.position_qty(s) * *p).sum();
+                        let open_exp: Decimal = last_prices
+                            .iter()
+                            .map(|(s, p)| {
+                                let fxr = Symbol::parse(s)
+                                    .map(|sym| fx.gbp_per_quote_unit(&sym))
+                                    .unwrap_or(Decimal::ONE);
+                                brk.position_qty(s) * *p * fxr
+                            })
+                            .sum();
                         let equity = brk.quote_cash() + open_exp;
                         let was_engaged = kill_switch.is_engaged();
                         rm.update_equity(equity, starting_equity, &mut kill_switch, &mut audit, &candle.close_time.to_rfc3339());
@@ -503,7 +560,7 @@ pub async fn run_daemon_until_shutdown(
                                 regime,
                                 strategy_id: strat.id().to_owned(),
                                 candle_close_utc: candle.close_time.to_rfc3339(),
-                                spread_bps: "5".to_owned(),
+                                spread_bps: spread_v.to_string(),
                                 expected_move_bps: intent.expected_move_bps,
                                 round_trip_cost_bps: rt_cost_bps,
                                 day_pnl_bps: 0,
@@ -555,7 +612,10 @@ pub async fn run_daemon_until_shutdown(
 
                             if !vetoed && intent.quantity > Decimal::ZERO {
                                 let open_pence = (open_exp * Decimal::new(100, 0)).to_i64().unwrap_or(0).max(0);
-                                let not_pence = (intent.quantity * candle.close * Decimal::new(100, 0)).to_i64().unwrap_or(10_000).max(1);
+                                let not_pence = fx
+                                    .gbp_pence(&candle.symbol, intent.quantity, candle.close)
+                                    .unwrap_or(i64::MAX)
+                                    .max(1);
                                 let dd_bps = rm.max_intraday_drawdown_bps;
                                 match route_intent_to_paper_broker(
                                     &intent,
@@ -621,7 +681,12 @@ pub async fn run_daemon_until_shutdown(
         ] {
             let open_exp: Decimal = last_prices
                 .iter()
-                .map(|(s, p)| brk.position_qty(s) * *p)
+                .map(|(s, p)| {
+                    let fxr = Symbol::parse(s)
+                        .map(|sym| fx.gbp_per_quote_unit(&sym))
+                        .unwrap_or(Decimal::ONE);
+                    brk.position_qty(s) * *p * fxr
+                })
                 .sum();
             let eq = brk.quote_cash() + open_exp;
             let _ = l.record_equity_snapshot(acct, eq);

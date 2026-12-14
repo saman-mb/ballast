@@ -7,8 +7,9 @@
 
 use crate::agent_client::FeatureSnapshotV1;
 use crate::audit::MemoryAuditLog;
-use crate::domain::{MarketEvent, UtcTimestamp};
-use crate::indicators::OhlcBar;
+use crate::domain::{FeedStatus, MarketEvent, Symbol, UtcTimestamp};
+use crate::fx::GbpFxRates;
+use crate::indicators::{atr_bps, spread_bps, OhlcBar};
 use crate::kill_switch::KillSwitch;
 use crate::paper_broker::{PaperFillBroker, VenueFeeSchedule};
 use crate::regime::RegimeRouter;
@@ -44,6 +45,7 @@ pub fn run_deterministic_replay(
     strategy: &mut dyn Strategy,
     starting_equity_gbp: Decimal,
     fee_schedule: VenueFeeSchedule,
+    fx: &GbpFxRates,
 ) -> (BacktestKpis, Vec<FeatureTrainingRow>) {
     let broker = PaperFillBroker::new("paper", starting_equity_gbp, fee_schedule.clone());
     broker.set_latency_ms(0);
@@ -54,7 +56,10 @@ pub fn run_deterministic_replay(
         DailyControlsConfig::default(),
         NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
     );
-    let mut router = RegimeRouter::default();
+    // Regime is judged per symbol: one router and one spread sample each.
+    let mut routers: HashMap<Symbol, RegimeRouter> = HashMap::new();
+    let mut spreads: HashMap<Symbol, Decimal> = HashMap::new();
+    let mut feed_stale = false;
     let mut audit = MemoryAuditLog::new();
     let mut bars: HashMap<(crate::domain::Symbol, crate::domain::CandleInterval), Vec<OhlcBar>> =
         HashMap::new();
@@ -77,11 +82,37 @@ pub fn run_deterministic_replay(
         }
 
         match ev {
-            MarketEvent::Tick { symbol, last, .. } => {
+            MarketEvent::Tick {
+                symbol,
+                bid,
+                ask,
+                last,
+                ..
+            } => {
                 last_prices.insert(symbol.as_str().to_owned(), *last);
+                if let Some(sp) = spread_bps(*bid, *ask) {
+                    spreads.insert(symbol.clone(), sp);
+                }
             }
             MarketEvent::Trade { symbol, price, .. } => {
                 last_prices.insert(symbol.as_str().to_owned(), *price);
+            }
+            MarketEvent::BookSnapshot {
+                symbol, bids, asks, ..
+            }
+            | MarketEvent::BookDelta {
+                symbol, bids, asks, ..
+            } => {
+                if let (Some(best_bid), Some(best_ask)) = (bids.first(), asks.first()) {
+                    if let Some(sp) = spread_bps(best_bid.price, best_ask.price) {
+                        spreads.insert(symbol.clone(), sp);
+                    }
+                }
+            }
+            MarketEvent::Status { status, .. } => {
+                // Feed health gates the regime: stale feeds yield Regime::Stale.
+                feed_stale = !matches!(status, FeedStatus::Connected);
+                continue;
             }
             _ => {}
         }
@@ -93,7 +124,12 @@ pub fn run_deterministic_replay(
 
             let open_exposure_gbp: Decimal = last_prices
                 .iter()
-                .map(|(s, px)| broker.position_qty(s) * *px)
+                .map(|(s, px)| {
+                    let fxr = Symbol::parse(s)
+                        .map(|sym| fx.gbp_per_quote_unit(&sym))
+                        .unwrap_or(Decimal::ONE);
+                    broker.position_qty(s) * *px * fxr
+                })
                 .sum();
             let current_equity = broker.quote_cash() + open_exposure_gbp;
             rm.update_equity(
@@ -110,7 +146,13 @@ pub fn run_deterministic_replay(
                 .or_default();
             iv_bars.push(candle.as_bar());
             let adx_val = crate::indicators::adx(iv_bars, 5).unwrap_or(Decimal::new(20, 0));
-            let regime = router.update(adx_val, Decimal::new(50, 0), Decimal::new(5, 0), false);
+            let atr_val = atr_bps(iv_bars, 5).unwrap_or(Decimal::ZERO); // unknown ATR is warmup, not chaos
+            let spread_val = spreads
+                .get(&candle.symbol)
+                .copied()
+                .unwrap_or(Decimal::ZERO); // unknown spread is warmup, not illiquid
+            let router = routers.entry(candle.symbol.clone()).or_default();
+            let regime = router.update(adx_val, atr_val, spread_val, feed_stale);
             let pos = broker.position_qty(candle.symbol.as_str());
 
             if let Some(intent) = strategy.on_closed_candle(&candle, regime, pos, current_equity) {
@@ -124,7 +166,7 @@ pub fn run_deterministic_replay(
                     regime,
                     strategy_id: strategy.id().to_owned(),
                     candle_close_utc: candle.close_time.to_rfc3339(),
-                    spread_bps: "5".to_owned(),
+                    spread_bps: spread_val.to_string(),
                     expected_move_bps: intent.expected_move_bps,
                     round_trip_cost_bps,
                     day_pnl_bps: 0,
@@ -136,9 +178,9 @@ pub fn run_deterministic_replay(
                     .to_i64()
                     .unwrap_or(0)
                     .max(0);
-                let notional_pence = (intent.quantity * candle.close * Decimal::new(100, 0))
-                    .to_i64()
-                    .unwrap_or(10_000)
+                let notional_pence = fx
+                    .gbp_pence(&candle.symbol, intent.quantity, candle.close)
+                    .unwrap_or(i64::MAX)
                     .max(1);
 
                 let dd_bps = rm.max_intraday_drawdown_bps;
@@ -172,7 +214,12 @@ pub fn run_deterministic_replay(
     let ending_cash = broker.quote_cash();
     let inventory_mtm: Decimal = last_prices
         .iter()
-        .map(|(s, px)| broker.position_qty(s) * *px)
+        .map(|(s, px)| {
+            let fxr = Symbol::parse(s)
+                .map(|sym| fx.gbp_per_quote_unit(&sym))
+                .unwrap_or(Decimal::ONE);
+            broker.position_qty(s) * *px * fxr
+        })
         .sum();
     let ending_equity = ending_cash + inventory_mtm;
     let net_pnl = ending_equity - starting_equity_gbp;
@@ -245,6 +292,7 @@ pub fn run_walk_forward<C, F>(
     candidates: &[C],
     starting_equity_gbp: Decimal,
     fee_schedule: VenueFeeSchedule,
+    fx: &GbpFxRates,
     mut build_strategy: F,
 ) -> Option<(C, BacktestKpis, BacktestKpis)>
 where
@@ -262,6 +310,7 @@ where
             strat.as_mut(),
             starting_equity_gbp,
             fee_schedule.clone(),
+            fx,
         );
         if best
             .as_ref()
@@ -278,6 +327,7 @@ where
         oos_strat.as_mut(),
         starting_equity_gbp,
         fee_schedule,
+        fx,
     );
     Some((frozen_cfg, is_kpis, oos_kpis))
 }

@@ -62,6 +62,25 @@ pub struct Intent {
     pub candle_close_utc: UtcTimestamp,
 }
 
+/// Per-symbol trade state for one strategy/account instance.
+///
+/// Public shape: state is keyed by (Symbol, account) and later phases persist
+/// and act on this state directly. Fields are the strategy's own bookkeeping,
+/// not broker positions (the broker remains the source of truth for qty).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SymbolTradeState {
+    /// Fill price of the open entry for this symbol, if any.
+    pub entry_price: Option<Decimal>,
+    /// Highest traded price since entry (trailing-stop bookkeeping).
+    pub peak_since_entry: Option<Decimal>,
+    /// An entry intent is outstanding and unfilled for this symbol.
+    pub pending_entry: bool,
+    /// An exit intent is outstanding and unfilled for this symbol.
+    pub pending_exit: bool,
+    /// Closed candles held in the current position for this symbol.
+    pub bars_held: usize,
+}
+
 pub trait Strategy: Send + Sync {
     fn id(&self) -> &'static str;
 

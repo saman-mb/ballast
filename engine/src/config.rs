@@ -2,6 +2,8 @@
 //!
 //! Live mode is strictly refused (`ConfigError::LiveModeDisabled`).
 
+use crate::domain::Symbol;
+use crate::fx::GbpFxRates;
 use crate::paper_broker::VenueFeeSchedule;
 use crate::risk::{Allowlist, RiskLimits};
 use rust_decimal::prelude::ToPrimitive;
@@ -160,6 +162,11 @@ struct FeesYaml {
     venues: BTreeMap<String, VenueFeeSchedule>,
 }
 
+#[derive(Debug, Deserialize)]
+struct GbpFxYaml {
+    gbp_fx: BTreeMap<String, String>,
+}
+
 /// Fail-closed loader for `config/risk.example.yaml`.
 pub fn load_risk_limits_yaml(path: &Path) -> Result<(RiskLimits, String), ConfigError> {
     let raw = std::fs::read_to_string(path)
@@ -246,6 +253,27 @@ pub fn load_fees_yaml(path: &Path) -> Result<BTreeMap<String, VenueFeeSchedule>,
     let parsed: FeesYaml = serde_yaml::from_str(&raw)
         .map_err(|e| ConfigError::InvalidFile(format!("{}: {e}", path.display())))?;
     Ok(parsed.venues)
+}
+
+/// Load per-symbol GBP-per-quote-unit rates from `config/fx.example.yaml`.
+///
+/// GBP-quoted pairs and symbols missing from the map convert 1:1; a zero or
+/// negative rate is refused via the identity fallback inside [`GbpFxRates`].
+pub fn load_gbp_fx_yaml(path: &Path) -> Result<GbpFxRates, ConfigError> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| ConfigError::InvalidFile(format!("{}: {e}", path.display())))?;
+    let parsed: GbpFxYaml = serde_yaml::from_str(&raw)
+        .map_err(|e| ConfigError::InvalidFile(format!("{}: {e}", path.display())))?;
+    let mut rates = GbpFxRates::new();
+    for (symbol, rate_str) in parsed.gbp_fx {
+        let sym = Symbol::parse(&symbol).map_err(|_| {
+            ConfigError::InvalidFile(format!("invalid symbol in gbp_fx map: {symbol}"))
+        })?;
+        let rate = Decimal::from_str(&rate_str)
+            .map_err(|e| ConfigError::InvalidFile(format!("gbp_fx[{symbol}]: {e}")))?;
+        rates.set(sym, rate);
+    }
+    Ok(rates)
 }
 
 /// Load `config/agent.example.yaml`.

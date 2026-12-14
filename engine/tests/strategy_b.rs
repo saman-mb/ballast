@@ -127,3 +127,120 @@ fn strategy_b_conjunction_regime_guards_and_reject_recovery() {
     strat.on_fill(&sym, Side::Buy, Decimal::new(50_000, 0), Decimal::new(1, 2));
     strat.on_fill(&sym, Side::Sell, Decimal::new(50_100, 0), Decimal::ZERO);
 }
+
+fn make_m5_candle_on(symbol: &Symbol, idx: i64, close: i64) -> ClosedCandle {
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap() + Duration::minutes(idx * 5);
+    ClosedCandle {
+        symbol: symbol.clone(),
+        interval: CandleInterval::M5,
+        open_time: t0,
+        close_time: t0 + Duration::minutes(5),
+        open: Decimal::from(close),
+        high: Decimal::from(close + 5),
+        low: Decimal::from(close - 5),
+        close: Decimal::from(close),
+        volume: Decimal::new(5, 0),
+    }
+}
+
+#[test]
+fn strategy_b_per_symbol_state_isolation() {
+    use ballast_engine::signal::Side;
+
+    let cfg = RangeMeanReversionConfig {
+        bb_period: 5,
+        rsi_period: 5,
+        max_hold_bars: 3,
+        ..RangeMeanReversionConfig::default()
+    };
+    let btc = Symbol::parse("BTC/GBP").unwrap();
+    let eth = Symbol::parse("ETH/GBP").unwrap();
+    let mut s = RangeMeanReversionStrategy::new(cfg);
+
+    // BTC dip emits a BTC entry; pending-entry is set for BTC only.
+    let mut btc_entry = None;
+    for (i, &p) in [50_000, 50_000, 50_000, 50_000, 50_000, 50_000, 48_000]
+        .iter()
+        .enumerate()
+    {
+        let c = make_m5_candle_on(&btc, i as i64, p);
+        btc_entry = s
+            .on_closed_candle(&c, Regime::Range, Decimal::ZERO, Decimal::new(1000, 0))
+            .or(btc_entry);
+    }
+    assert_eq!(
+        btc_entry.expect("BTC entry intent").kind,
+        IntentKind::EnterLong
+    );
+    assert!(s.symbol_state(&btc).expect("BTC state").pending_entry);
+
+    // ETH's own dip must still fire while BTC's entry is pending.
+    let mut eth_entry = None;
+    for (i, &p) in [3_000, 3_000, 3_000, 3_000, 3_000, 3_000, 2_800]
+        .iter()
+        .enumerate()
+    {
+        let c = make_m5_candle_on(&eth, i as i64, p);
+        eth_entry = s
+            .on_closed_candle(&c, Regime::Range, Decimal::ZERO, Decimal::new(1000, 0))
+            .or(eth_entry);
+    }
+    assert_eq!(
+        eth_entry
+            .expect("ETH entry intent must be independent of BTC state")
+            .kind,
+        IntentKind::EnterLong
+    );
+    assert!(s.symbol_state(&eth).expect("ETH state").pending_entry);
+    assert_eq!(s.symbol_state(&eth).unwrap().entry_price, None);
+
+    // Fills on one symbol must not mutate the other symbol's state.
+    s.on_fill(&eth, Side::Buy, Decimal::new(2_800, 0), Decimal::ONE);
+    assert_eq!(
+        s.symbol_state(&eth).unwrap().entry_price,
+        Some(Decimal::new(2_800, 0))
+    );
+    assert_eq!(s.symbol_state(&btc).unwrap().entry_price, None);
+    assert!(s.symbol_state(&btc).unwrap().pending_entry);
+
+    // A flat ETH sell must not clear BTC's pending-entry state.
+    s.on_fill(&eth, Side::Sell, Decimal::new(2_800, 0), Decimal::ZERO);
+    assert!(s.symbol_state(&btc).unwrap().pending_entry);
+}
+
+#[test]
+fn strategy_b_sizes_non_gbp_notional_in_gbp() {
+    let sol = Symbol::parse("SOL/USD").unwrap();
+    let fx_rate = Decimal::new(4, 1); // 0.4 GBP per USD
+    let mut fx = ballast_engine::fx::GbpFxRates::new();
+    fx.set(sol.clone(), fx_rate);
+
+    let cfg = RangeMeanReversionConfig {
+        bb_period: 5,
+        rsi_period: 5,
+        max_hold_bars: 3,
+        ..RangeMeanReversionConfig::default()
+    };
+    let mut s = RangeMeanReversionStrategy::new_with_fx(cfg, fx);
+
+    let mut entry = None;
+    let mut close = Decimal::ZERO;
+    for (i, &p) in [100, 100, 100, 100, 100, 100, 80].iter().enumerate() {
+        let c = make_m5_candle_on(&sol, i as i64, p);
+        close = c.close;
+        if let Some(intent) =
+            s.on_closed_candle(&c, Regime::Range, Decimal::ZERO, Decimal::new(1000, 0))
+        {
+            entry = Some(intent);
+            break;
+        }
+    }
+    let intent = entry.expect("SOL entry intent");
+    assert_eq!(intent.kind, IntentKind::EnterLong);
+
+    // Target notional is 25% of equity (£250) in GBP, not in USD.
+    let gbp_notional = intent.quantity * close * fx_rate;
+    assert_eq!(gbp_notional, Decimal::new(250, 0));
+    // The USD notional is larger than the GBP target, proving conversion.
+    assert!(intent.quantity * close > Decimal::new(250, 0));
+}
