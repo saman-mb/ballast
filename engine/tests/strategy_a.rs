@@ -369,3 +369,67 @@ fn strategy_a_sizes_non_gbp_notional_in_gbp() {
     // a 1:1 treatment would size the position at half.
     assert!(intent.quantity * close > Decimal::new(500, 0));
 }
+
+#[test]
+fn strategy_a_intra_bar_hard_and_trailing_stops_fire_on_ticks() {
+    use ballast_engine::signal::Side;
+
+    let sym = Symbol::parse("BTC/GBP").unwrap();
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+    let mut s = TrendBreakoutStrategy::new(TrendBreakoutConfig {
+        atr_period: 4,
+        adx_period: 4,
+        ..TrendBreakoutConfig::default()
+    });
+
+    // Position opened at 50,000: the 3% hard stop sits at 48,500.
+    s.on_fill(&sym, Side::Buy, Decimal::new(50_000, 0), Decimal::new(1, 2));
+
+    // Warm the trailing ATR stop on tight closed candles (range 20, so
+    // trailing = peak 50,010 - 2*ATR 20 = 50,010 - 40 = 49,970).
+    for i in 0..5 {
+        let c = make_h1_candle(i, 50_000);
+        assert!(s
+            .on_closed_candle(&c, Regime::Trend, Decimal::new(1, 2), Decimal::new(1000, 0))
+            .is_none());
+    }
+
+    // A tick through the trailing stop (but far above the hard stop) exits
+    // intra-bar with a marketable order, without waiting for the close.
+    let intent = s
+        .on_tick(
+            &sym,
+            Decimal::new(49_950, 0),
+            Decimal::new(1, 2),
+            t0 + Duration::minutes(125),
+        )
+        .expect("intra-bar trailing-stop breach must exit");
+    assert_eq!(intent.kind, IntentKind::ExitLong);
+    assert_eq!(intent.order_type, OrderType::Market);
+    assert!(!intent.post_only);
+
+    // Hard stop alone also fires intra-bar on a fresh position.
+    let mut s2 = TrendBreakoutStrategy::new(TrendBreakoutConfig::default());
+    s2.on_fill(&sym, Side::Buy, Decimal::new(50_000, 0), Decimal::new(1, 2));
+    let hard = s2
+        .on_tick(
+            &sym,
+            Decimal::new(48_000, 0),
+            Decimal::new(1, 2),
+            t0 + Duration::minutes(130),
+        )
+        .expect("intra-bar hard-stop breach must exit");
+    assert_eq!(hard.order_type, OrderType::Market);
+
+    // Above both stops: nothing fires.
+    let mut s3 = TrendBreakoutStrategy::new(TrendBreakoutConfig::default());
+    s3.on_fill(&sym, Side::Buy, Decimal::new(50_000, 0), Decimal::new(1, 2));
+    assert!(s3
+        .on_tick(
+            &sym,
+            Decimal::new(49_900, 0),
+            Decimal::new(1, 2),
+            t0 + Duration::minutes(135)
+        )
+        .is_none());
+}

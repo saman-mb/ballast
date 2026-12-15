@@ -106,6 +106,29 @@ pub trait Strategy: Send + Sync {
     fn on_reject(&mut self, _symbol: &Symbol, _kind: IntentKind) {}
 
     fn on_cancel(&mut self, _symbol: &Symbol, _kind: IntentKind) {}
+
+    /// Intra-bar protective stop check on the last traded price. Returns a
+    /// marketable exit intent when a hard or trailing stop is breached inside
+    /// an open bar, so a crash between candle closes still exits. Default: no
+    /// intra-bar stops.
+    fn on_tick(
+        &mut self,
+        _symbol: &Symbol,
+        _last_price: Decimal,
+        _position_qty: Decimal,
+        _timestamp: UtcTimestamp,
+    ) -> Option<Intent> {
+        None
+    }
+
+    /// True when an exit intent for this symbol is already outstanding.
+    /// Used by the supervisor's force-flatten to avoid double-submitting.
+    fn has_pending_exit(&self, _symbol: &Symbol) -> bool {
+        false
+    }
+
+    /// Mark an exit as working after a supervisor force-flatten submit.
+    fn on_force_exit(&mut self, _symbol: &Symbol) {}
 }
 
 /// Filters [`MarketEvent::Candle`] to `closed == true` only (prevents look-ahead).
@@ -174,7 +197,14 @@ pub fn route_intent_to_paper_broker(
         received_at_utc: now_str.clone(),
     });
 
-    validate_signal(&sig, allowlist, kill_switch).map_err(|e| {
+    // New entries are blocked by an engaged kill switch; risk-reducing exits
+    // pass it (paper venue and allowlist still apply).
+    let validation = if intent.kind == IntentKind::EnterLong {
+        validate_signal(&sig, allowlist, kill_switch)
+    } else {
+        crate::signal::validate_exit_signal(&sig, allowlist)
+    };
+    validation.map_err(|e| {
         audit.append(AuditEvent::RiskRejection {
             signal_id: sig.signal_id.clone(),
             rejected_at_utc: now_str.clone(),

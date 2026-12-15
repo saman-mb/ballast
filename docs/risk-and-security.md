@@ -33,7 +33,8 @@ Exposure and signal sizing are GBP-denominated. Non-GBP-quoted symbols convert t
 
 ## Kill switch
 
-- A daily drawdown at or beyond `max_daily_drawdown_bps` (200 bps = -2%) engages the daily loss halt, blocks new entries, appends an audit event, and auto-resets at the next UTC date boundary.
+- A daily drawdown at or beyond `max_daily_drawdown_bps` (200 bps = -2%) engages the daily loss halt, blocks new entries, appends an audit event, and auto-resets at the next UTC date boundary. Day P&L is measured from the day's opening equity (the mark at the UTC rollover, or the first equity mark of a fresh account), never from the original funded stake; the day's peak equity starts at that open.
+- An engaged switch blocks new entries only. Risk-reducing exits (`ExitLong`, `ReduceLong`) still pass `validate_signal` routing with the paper-venue and allowlist checks intact, and the daemon force-flattens open longs (idempotently, without stacking a second exit) when the switch engages.
 - Manual halts and error-streak halts persist across restarts and UTC rollovers.
 - Daily profit lock supports Mode 1 (+0.75% / 75 bps day PnL) and Mode 2 (40% giveback from day peak).
 - Cost gate rejects new entries unless `expected_move_bps >= 2.5 * round_trip_cost_bps`.

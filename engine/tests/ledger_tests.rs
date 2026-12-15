@@ -8,11 +8,11 @@ use rust_decimal::Decimal;
 use tempfile::tempdir;
 
 #[test]
-fn fresh_db_starts_with_engaged_kill_switch_and_v2_schema() {
+fn fresh_db_starts_with_engaged_kill_switch_and_current_schema() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("ballast.sqlite");
     let ledger = PaperLedger::open(&db_path).unwrap();
-    assert_eq!(ledger.schema_version().unwrap(), 2);
+    assert_eq!(ledger.schema_version().unwrap(), 3);
 
     let recovered = ledger.recover().unwrap();
     assert!(recovered.kill_switch.is_engaged());
@@ -34,7 +34,7 @@ fn v1_database_migrates_to_v2_and_future_version_fails_closed() {
         .unwrap();
     }
     let migrated = PaperLedger::open(&v1_path).unwrap();
-    assert_eq!(migrated.schema_version().unwrap(), 2);
+    assert_eq!(migrated.schema_version().unwrap(), 3);
 
     let future_path = dir.path().join("future.sqlite");
     {
@@ -42,6 +42,74 @@ fn v1_database_migrates_to_v2_and_future_version_fails_closed() {
         conn.execute_batch("PRAGMA user_version = 99;").unwrap();
     }
     assert!(PaperLedger::open(&future_path).is_err());
+}
+
+#[test]
+fn v2_database_migrates_to_v3_and_day_open_equity_roundtrips() {
+    use ballast_engine::risk::{DailyControlsConfig, RiskManager};
+    use ballast_engine::RiskLimits;
+    use chrono::NaiveDate;
+
+    let dir = tempdir().unwrap();
+    let v2_path = dir.path().join("v2.sqlite");
+    {
+        // A pre-v3 risk_state table without the day-open column.
+        let conn = Connection::open(&v2_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA user_version = 2;
+             CREATE TABLE kill_switch_events (
+               event_id TEXT PRIMARY KEY,
+               occurred_at_utc TEXT NOT NULL,
+               engaged INTEGER NOT NULL,
+               reason TEXT NOT NULL,
+               actor TEXT NOT NULL
+             );
+             CREATE TABLE paper_accounts (
+               account_id TEXT PRIMARY KEY,
+               strategy_id TEXT NOT NULL,
+               starting_equity_gbp TEXT NOT NULL,
+               cash_gbp TEXT NOT NULL,
+               updated_at_utc TEXT NOT NULL
+             );
+             CREATE TABLE risk_state (
+               account_id TEXT PRIMARY KEY,
+               utc_date TEXT NOT NULL,
+               daily_loss_halted INTEGER NOT NULL,
+               profit_locked INTEGER NOT NULL,
+               manual_or_error_halted INTEGER NOT NULL,
+               stale_feed_halted INTEGER NOT NULL,
+               day_peak_pnl_bps INTEGER NOT NULL,
+               day_peak_equity_gbp TEXT NOT NULL,
+               max_intraday_drawdown_bps INTEGER NOT NULL,
+               error_streak INTEGER NOT NULL,
+               orders_today INTEGER NOT NULL,
+               updated_at_utc TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+    }
+    let ledger = PaperLedger::open(&v2_path).unwrap();
+    assert_eq!(ledger.schema_version().unwrap(), 3);
+    ledger
+        .ensure_account("strategy_a", Decimal::new(1000, 0))
+        .unwrap();
+
+    let d1 = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
+    let mut rm = RiskManager::new(
+        RiskLimits::scaffold_defaults(),
+        DailyControlsConfig::default(),
+        d1,
+    );
+    rm.day_open_equity_gbp = Decimal::new(1075, 0);
+    ledger.save_risk_state("strategy_a", &rm).unwrap();
+
+    let mut rm_load = RiskManager::new(
+        RiskLimits::scaffold_defaults(),
+        DailyControlsConfig::default(),
+        d1,
+    );
+    ledger.load_risk_state("strategy_a", &mut rm_load).unwrap();
+    assert_eq!(rm_load.day_open_equity_gbp, Decimal::new(1075, 0));
 }
 
 #[test]

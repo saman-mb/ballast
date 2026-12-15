@@ -42,11 +42,17 @@ fn strategy_b_deterministic_range_only_maker_only_and_exits() {
             let c = make_m5_candle(i as i64, p);
             if let Some(intent) = s.on_closed_candle(&c, Regime::Range, pos, Decimal::new(1000, 0))
             {
-                assert_eq!(intent.order_type, OrderType::Limit);
-                assert!(intent.post_only);
                 if intent.kind == IntentKind::EnterLong {
+                    // Entries stay maker-only.
+                    assert_eq!(intent.order_type, OrderType::Limit);
+                    assert!(intent.post_only);
                     pos = intent.quantity;
                 } else {
+                    // Protective exits are marketable, never a post-only limit
+                    // priced at the candle close.
+                    assert_eq!(intent.order_type, OrderType::Market);
+                    assert!(!intent.post_only);
+                    assert_eq!(intent.limit_price, None);
                     pos = Decimal::ZERO;
                 }
                 intents.push(intent);
@@ -243,4 +249,52 @@ fn strategy_b_sizes_non_gbp_notional_in_gbp() {
     assert_eq!(gbp_notional, Decimal::new(250, 0));
     // The USD notional is larger than the GBP target, proving conversion.
     assert!(intent.quantity * close > Decimal::new(250, 0));
+}
+
+#[test]
+fn strategy_b_intra_bar_hard_stop_exits_without_waiting_for_the_close() {
+    use ballast_engine::signal::Side;
+
+    let sym = Symbol::parse("BTC/GBP").unwrap();
+    let mut s = RangeMeanReversionStrategy::default();
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+
+    // Position opened at 50,000: the 2% hard stop sits at 49,000.
+    s.on_fill(&sym, Side::Buy, Decimal::new(50_000, 0), Decimal::new(1, 2));
+
+    // A tick above the stop inside an open bar does nothing.
+    assert!(s
+        .on_tick(
+            &sym,
+            Decimal::new(49_500, 0),
+            Decimal::new(1, 2),
+            t0 + Duration::minutes(3)
+        )
+        .is_none());
+
+    // A tick through the hard stop emits a marketable exit before any close.
+    let intent = s
+        .on_tick(
+            &sym,
+            Decimal::new(48_900, 0),
+            Decimal::new(1, 2),
+            t0 + Duration::minutes(4),
+        )
+        .expect("intra-bar hard-stop breach must exit");
+    assert_eq!(intent.kind, IntentKind::ExitLong);
+    assert_eq!(intent.order_type, OrderType::Market);
+    assert!(!intent.post_only);
+    assert_eq!(intent.limit_price, None);
+    assert_eq!(intent.quantity, Decimal::new(1, 2));
+
+    // The exit is now pending: no second intent is stacked.
+    assert!(s
+        .on_tick(
+            &sym,
+            Decimal::new(48_000, 0),
+            Decimal::new(1, 2),
+            t0 + Duration::minutes(5)
+        )
+        .is_none());
+    assert!(s.has_pending_exit(&sym));
 }

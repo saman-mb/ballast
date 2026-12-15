@@ -39,7 +39,7 @@ pub use kill_switch::{KillSwitch, KillSwitchError};
 pub use ledger::{LedgerError, PaperLedger, RecoveredState};
 pub use paper_broker::{PaperFill, PaperFillBroker, VenueFeeSchedule};
 pub use risk::{assess, Allowlist, ExposureSnapshot, RiskLimits, RiskReject};
-pub use signal::{validate_signal, Side, Signal, SignalReject, Venue};
+pub use signal::{validate_exit_signal, validate_signal, Side, Signal, SignalReject, Venue};
 
 /// Safe process snapshot for the scaffold binary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

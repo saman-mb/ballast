@@ -6,9 +6,11 @@
 //! Entry: `Regime::Range` only, on 5m/15m closed candles, when
 //! `(close <= lower_bollinger(20, 2) || z_score < -2) && rsi(14) < 30`.
 //! Maker limit entry ONLY (zero taker fallback), subject to the strict cost gate.
+//! Protective exits are marketable and additionally run on intra-bar ticks
+//! (hard stop) so a crash between candle closes still exits.
 
 use crate::broker::OrderType;
-use crate::domain::{CandleInterval, Symbol};
+use crate::domain::{CandleInterval, Symbol, UtcTimestamp};
 use crate::fx::GbpFxRates;
 use crate::indicators::{bollinger, rsi, z_score};
 use crate::regime::Regime;
@@ -143,6 +145,54 @@ impl Strategy for RangeMeanReversionStrategy {
         }
     }
 
+    fn has_pending_exit(&self, symbol: &Symbol) -> bool {
+        self.states
+            .get(symbol)
+            .is_some_and(|state| state.pending_exit)
+    }
+
+    fn on_force_exit(&mut self, symbol: &Symbol) {
+        self.states.entry(symbol.clone()).or_default().pending_exit = true;
+    }
+
+    /// Intra-bar hard-stop protection: a tick through the hard stop inside an
+    /// open bar emits a marketable exit instead of waiting for the close.
+    fn on_tick(
+        &mut self,
+        symbol: &Symbol,
+        last_price: Decimal,
+        position_qty: Decimal,
+        timestamp: UtcTimestamp,
+    ) -> Option<Intent> {
+        if position_qty <= Decimal::ZERO {
+            return None;
+        }
+        let entry_price = self
+            .states
+            .get(symbol)
+            .and_then(|state| state.entry_price)?;
+        if self.has_pending_exit(symbol) {
+            return None;
+        }
+        let hard_stop = entry_price * (Decimal::ONE - self.config.hard_stop_pct);
+        if last_price > hard_stop {
+            return None;
+        }
+        self.seq += 1;
+        self.states.entry(symbol.clone()).or_default().pending_exit = true;
+        Some(Intent {
+            intent_id: format!("strb-tick-exit-{}", self.seq),
+            symbol: symbol.clone(),
+            kind: IntentKind::ExitLong,
+            order_type: OrderType::Market,
+            limit_price: None,
+            post_only: false,
+            quantity: position_qty,
+            expected_move_bps: 0,
+            candle_close_utc: timestamp,
+        })
+    }
+
     fn on_closed_candle(
         &mut self,
         candle: &ClosedCandle,
@@ -176,13 +226,15 @@ impl Strategy for RangeMeanReversionStrategy {
             {
                 self.seq += 1;
                 state.pending_exit = true;
+                // Protective exits are marketable: a post-only limit priced at
+                // the candle close can strand the position on adverse ticks.
                 return Some(Intent {
                     intent_id: format!("strb-exit-{}", self.seq),
                     symbol: candle.symbol.clone(),
                     kind: IntentKind::ExitLong,
-                    order_type: OrderType::Limit,
-                    limit_price: Some(candle.close),
-                    post_only: true,
+                    order_type: OrderType::Market,
+                    limit_price: None,
+                    post_only: false,
                     quantity: position_qty,
                     expected_move_bps: 0,
                     candle_close_utc: candle.close_time,

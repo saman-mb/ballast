@@ -169,3 +169,234 @@ fn real_sigterm_subprocess_flushes_and_recovers_cleanly() {
     let rec = ledger.recover().unwrap();
     assert_eq!(rec.accounts.len(), 2);
 }
+
+#[tokio::test]
+async fn daemon_trips_intraday_halt_on_intra_bar_tick_flattens_and_records_the_trip() {
+    use ballast_engine::ledger::PaperLedger;
+    use chrono::{Duration as ChronoDur, Utc};
+    use futures_util::SinkExt;
+    use rust_decimal::Decimal;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("halt.sqlite");
+    // A fresh ledger starts with the kill switch engaged; clear it for the soak.
+    cli_clear(&db, "paper soak").unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = listener.local_addr().unwrap();
+
+    // Scripted feed: a calm H1 uptrend breaks out, the entry fills, then the
+    // price crashes through the stop inside an open bar.
+    let feed = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let ws = accept_async(stream).await.unwrap();
+        let (mut sink, mut read) = ws.split();
+        let reader = tokio::spawn(async move { while let Some(Ok(_)) = read.next().await {} });
+
+        let base = Utc::now()
+            .date_naive()
+            .and_hms_opt(0, 30, 0)
+            .unwrap()
+            .and_utc();
+        let mut frames: Vec<String> = Vec::new();
+        for i in 0..21i64 {
+            let close = 50_000 + i * 150;
+            let t_open = base + ChronoDur::hours(i);
+            let t_close = t_open + ChronoDur::hours(1);
+            frames.push(
+                serde_json::json!({
+                    "event_type": "candle",
+                    "symbol": "BTC/GBP",
+                    "interval": "h1",
+                    "open_time": t_open.to_rfc3339(),
+                    "close_time": t_close.to_rfc3339(),
+                    "open": (close - 50).to_string(),
+                    "high": (close + 40).to_string(),
+                    "low": (close - 40).to_string(),
+                    "close": close.to_string(),
+                    "volume": "5",
+                    "closed": true
+                })
+                .to_string(),
+            );
+            frames.push(
+                serde_json::json!({
+                    "event_type": "tick",
+                    "symbol": "BTC/GBP",
+                    "timestamp": (t_close + ChronoDur::seconds(10)).to_rfc3339(),
+                    "bid": (close - 5).to_string(),
+                    "ask": (close + 5).to_string(),
+                    "last": close.to_string()
+                })
+                .to_string(),
+            );
+            if i == 19 {
+                // A live book (ask above the upcoming breakout close) so the
+                // post-only maker entry is accepted by the paper broker.
+                frames.push(
+                    serde_json::json!({
+                        "event_type": "book_snapshot",
+                        "symbol": "BTC/GBP",
+                        "timestamp": (t_close + ChronoDur::seconds(20)).to_rfc3339(),
+                        "bids": [{"price": (close - 50).to_string(), "quantity": "5"}],
+                        "asks": [{"price": (close + 205).to_string(), "quantity": "5"}],
+                        "sequence": 1
+                    })
+                    .to_string(),
+                );
+            }
+            if i == 20 {
+                // The breakout entry is a post-only limit at the close; a trade
+                // at that price fills it.
+                frames.push(
+                    serde_json::json!({
+                        "event_type": "trade",
+                        "symbol": "BTC/GBP",
+                        "timestamp": (t_close + ChronoDur::seconds(30)).to_rfc3339(),
+                        "price": close.to_string(),
+                        "quantity": "10",
+                        "is_buyer_maker": false
+                    })
+                    .to_string(),
+                );
+            }
+        }
+        // Crash through the hard stop between candle closes. Each crash tick
+        // is preceded by a book collapse so the protective market exit prints
+        // at the crash price, not at a stale pre-crash level.
+        for k in 0..3i64 {
+            let ts = base + ChronoDur::hours(21) + ChronoDur::seconds(60 + k * 5);
+            frames.push(
+                serde_json::json!({
+                    "event_type": "book_snapshot",
+                    "symbol": "BTC/GBP",
+                    "timestamp": ts.to_rfc3339(),
+                    "bids": [{"price": "30000", "quantity": "5"}],
+                    "asks": [{"price": "30010", "quantity": "5"}],
+                    "sequence": u64::try_from(k + 2).unwrap()
+                })
+                .to_string(),
+            );
+            frames.push(
+                serde_json::json!({
+                    "event_type": "tick",
+                    "symbol": "BTC/GBP",
+                    "timestamp": (ts + ChronoDur::seconds(1)).to_rfc3339(),
+                    "bid": "30000",
+                    "ask": "30010",
+                    "last": "30000"
+                })
+                .to_string(),
+            );
+        }
+
+        for f in frames {
+            let _ = sink.send(Message::Text(f.into())).await;
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        // Hold the socket open until the daemon shuts down.
+        let _ = reader.await;
+    });
+
+    let (tx, rx) = watch::channel(false);
+    let cfg = DaemonConfig {
+        db_path: db.clone(),
+        risk_config_path: PathBuf::from("../config/risk.example.yaml"),
+        fees_config_path: PathBuf::from("../config/fees.example.yaml"),
+        agent_config_path: PathBuf::from("../config/agent.example.yaml"),
+        venue: "mock".to_owned(),
+        ws_url_override: Some(format!("ws://{ws_addr}")),
+        health_bind: "127.0.0.1:0".parse().unwrap(),
+        symbols: vec![ballast_engine::Symbol::parse("BTC/GBP").unwrap()],
+        intervals: vec![ballast_engine::CandleInterval::H1],
+        ..DaemonConfig::default()
+    };
+    let daemon = tokio::spawn(async move { run_daemon_until_shutdown(cfg, rx).await });
+
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let _ = tx.send(true);
+    daemon.await.unwrap().unwrap();
+    let _ = feed.await;
+
+    // The kill switch tripped intra-bar and the trip is persisted.
+    let ledger = PaperLedger::open(&db).unwrap();
+    let rec = ledger.recover().unwrap();
+    assert!(rec.kill_switch.is_engaged());
+    assert!(rec.open_order_ids.is_empty(), "no order may remain open");
+    let pos_a = rec
+        .positions
+        .iter()
+        .find(|(a, s, _)| a == "strategy_a" && s == "BTC/GBP")
+        .map(|(_, _, q)| *q)
+        .unwrap_or(Decimal::ZERO);
+    assert_eq!(pos_a, Decimal::ZERO, "the long must be flattened");
+    let cash_b = rec
+        .accounts
+        .iter()
+        .find(|(a, _)| a == "strategy_b")
+        .unwrap()
+        .1;
+    assert_eq!(cash_b, Decimal::new(1000, 0));
+
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let (engaged, reason): (i32, String) = conn
+        .query_row(
+            "SELECT engaged, reason FROM kill_switch_events ORDER BY rowid DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(engaged, 1);
+    assert!(
+        reason.contains("intraday drawdown halt"),
+        "unexpected trip reason: {reason}"
+    );
+
+    // Exactly one protective sell, printed at the crash, never a stacked exit.
+    let sell_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM fills f JOIN orders o ON o.order_id = f.order_id
+             WHERE o.side = 'sell'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(sell_count, 1);
+    let sell_price: String = conn
+        .query_row(
+            "SELECT f.price FROM fills f JOIN orders o ON o.order_id = f.order_id
+             WHERE o.side = 'sell'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let sell_price = sell_price.parse::<Decimal>().unwrap();
+    assert!(sell_price <= Decimal::new(30_010, 0) && sell_price > Decimal::new(29_000, 0));
+
+    // Shutdown daily stats are written against the day's opening equity, so
+    // this crash day is recorded as a loss from the £1,000 open.
+    let (start_eq, realized): (String, String) = conn
+        .query_row(
+            "SELECT starting_equity_gbp, realized_pnl_gbp FROM daily_stats
+             WHERE account_id = 'strategy_a'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(start_eq.parse::<Decimal>().unwrap(), Decimal::new(1000, 0));
+    assert!(realized.parse::<Decimal>().unwrap() < Decimal::ZERO);
+
+    // The day baseline is the day's opening equity (funded £1,000), and the
+    // halt is visible in risk_state.
+    let (halted, day_open): (i32, String) = conn
+        .query_row(
+            "SELECT daily_loss_halted, day_open_equity_gbp FROM risk_state
+             WHERE account_id = 'strategy_a'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(halted, 1);
+    assert_eq!(day_open.parse::<Decimal>().unwrap(), Decimal::new(1000, 0));
+}

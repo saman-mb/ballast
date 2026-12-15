@@ -167,6 +167,8 @@ pub struct RiskManager {
     pub manual_or_error_halted: bool,
     pub stale_feed_halted: bool,
     pub day_peak_pnl_bps: i64,
+    /// Equity at the UTC day open; day P&L and the profit lock measure from this mark.
+    pub day_open_equity_gbp: rust_decimal::Decimal,
     pub day_peak_equity_gbp: rust_decimal::Decimal,
     pub max_intraday_drawdown_bps: i64,
     pub error_streak: u32,
@@ -191,6 +193,9 @@ impl RiskManager {
             manual_or_error_halted: false,
             stale_feed_halted: false,
             day_peak_pnl_bps: 0,
+            // Zero until the first equity mark: a fresh account's first day
+            // opens at its funded equity, captured on the first `update_equity`.
+            day_open_equity_gbp: rust_decimal::Decimal::ZERO,
             day_peak_equity_gbp: rust_decimal::Decimal::ZERO,
             max_intraday_drawdown_bps: 0,
             error_streak: 0,
@@ -200,15 +205,23 @@ impl RiskManager {
         }
     }
 
-    /// Roll over to a new UTC date: resets daily loss halt, profit lock, and daily counters,
-    /// while preserving persistent manual/error-streak halts.
-    pub fn on_utc_date(&mut self, new_date: chrono::NaiveDate) {
+    /// Roll over to a new UTC date. `day_open_equity_gbp` is the equity mark at
+    /// the rollover and becomes the new day's opening equity: daily loss halt,
+    /// profit lock, and day P&L all measure from it, and the day's peak equity
+    /// starts at that open, not at zero. Daily loss halt, profit lock, and daily
+    /// counters reset; persistent manual/error-streak halts are preserved.
+    pub fn on_utc_date(
+        &mut self,
+        new_date: chrono::NaiveDate,
+        day_open_equity_gbp: rust_decimal::Decimal,
+    ) {
         if new_date > self.current_utc_date {
             self.current_utc_date = new_date;
             self.daily_loss_halted = false;
             self.profit_locked = false;
             self.day_peak_pnl_bps = 0;
-            self.day_peak_equity_gbp = rust_decimal::Decimal::ZERO;
+            self.day_open_equity_gbp = day_open_equity_gbp;
+            self.day_peak_equity_gbp = day_open_equity_gbp;
             self.max_intraday_drawdown_bps = 0;
             self.orders_today = 0;
             self.orders_this_minute = 0;
@@ -354,11 +367,12 @@ impl RiskManager {
     }
 
     /// Update mark-to-market equity, track peak equity & intraday drawdown, and
-    /// engage daily loss halt / profit lock / KillSwitch on breach.
+    /// engage daily loss halt / profit lock / KillSwitch on breach. Day P&L is
+    /// measured from the day's opening equity (`on_utc_date` mark, or the first
+    /// equity mark of a fresh account), never from the original funded stake.
     pub fn update_equity(
         &mut self,
         current_equity_gbp: rust_decimal::Decimal,
-        starting_equity_gbp: rust_decimal::Decimal,
         kill_switch: &mut crate::kill_switch::KillSwitch,
         audit: &mut crate::audit::MemoryAuditLog,
         now_utc: &str,
@@ -366,6 +380,10 @@ impl RiskManager {
         use rust_decimal::prelude::ToPrimitive;
         use rust_decimal::Decimal;
 
+        // First mark of the day: the day opens here (funded equity for a fresh account).
+        if self.day_open_equity_gbp == Decimal::ZERO {
+            self.day_open_equity_gbp = current_equity_gbp;
+        }
         if current_equity_gbp > self.day_peak_equity_gbp {
             self.day_peak_equity_gbp = current_equity_gbp;
         }
@@ -392,10 +410,10 @@ impl RiskManager {
                 });
             }
         }
-        if starting_equity_gbp > Decimal::ZERO {
-            let day_pnl_bps = ((current_equity_gbp - starting_equity_gbp)
-                * Decimal::new(10_000, 0)
-                / starting_equity_gbp)
+        let day_open = self.day_open_equity_gbp;
+        if day_open > Decimal::ZERO {
+            let day_pnl_bps = ((current_equity_gbp - day_open) * Decimal::new(10_000, 0)
+                / day_open)
                 .to_i64()
                 .unwrap_or(0);
             self.update_day_pnl_bps(day_pnl_bps, audit, now_utc);

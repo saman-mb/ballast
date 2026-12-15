@@ -16,10 +16,10 @@ use crate::observability::{init_json_tracing, serve_health_endpoint, Observabili
 use crate::paper_broker::PaperFillBroker;
 use crate::regime::RegimeRouter;
 use crate::report::{compute_report, render_markdown, DailyDayInput};
-use crate::risk::{DailyControlsConfig, ProfitLockMode, RiskManager};
+use crate::risk::{Allowlist, DailyControlsConfig, ProfitLockMode, RiskManager};
 use crate::strategy::range_mean_reversion::RangeMeanReversionStrategy;
 use crate::strategy::trend_breakout::TrendBreakoutStrategy;
-use crate::strategy::{route_intent_to_paper_broker, CandleAggregator, Strategy};
+use crate::strategy::{route_intent_to_paper_broker, CandleAggregator, Intent, Strategy};
 use crate::transport::{run_public_ws_loop, BackoffPolicy, WsTransportConfig};
 use chrono::Utc;
 use rust_decimal::prelude::ToPrimitive;
@@ -164,6 +164,157 @@ pub fn cli_clear(db_path: &Path, reason: &str) -> Result<(), String> {
     ledger
         .record_kill_switch(&ks, "operator_cli", &mut audit)
         .map_err(|e| e.to_string())
+}
+
+/// Day P&L in bps measured from the day's opening equity.
+fn day_pnl_bps_from_open(equity: Decimal, day_open: Decimal) -> i64 {
+    if day_open > Decimal::ZERO {
+        ((equity - day_open) * Decimal::new(10_000, 0) / day_open)
+            .to_i64()
+            .unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+/// Route one strategy intent to the paper broker and record the outcome in
+/// the ledger. Returns `true` when the broker accepted the order.
+#[allow(clippy::too_many_arguments)]
+fn submit_intent_to_paper(
+    intent: &Intent,
+    acct: &str,
+    strat: &mut dyn Strategy,
+    allowlist: &Allowlist,
+    kill_switch: &KillSwitch,
+    rm: &mut RiskManager,
+    broker: &PaperFillBroker,
+    ledger: &PaperLedger,
+    audit: &mut MemoryAuditLog,
+    fx: &GbpFxRates,
+    rt_cost_bps: i64,
+    open_exposure_gbp: Decimal,
+    reference_price: Decimal,
+    trace_id: &str,
+) -> bool {
+    let open_pence = (open_exposure_gbp * Decimal::new(100, 0))
+        .to_i64()
+        .unwrap_or(0)
+        .max(0);
+    let not_pence = fx
+        .gbp_pence(&intent.symbol, intent.quantity, reference_price)
+        .unwrap_or(i64::MAX)
+        .max(1);
+    let dd_bps = rm.max_intraday_drawdown_bps;
+    match route_intent_to_paper_broker(
+        intent,
+        allowlist,
+        kill_switch,
+        rm,
+        broker,
+        audit,
+        rt_cost_bps,
+        open_pence,
+        not_pence,
+        dd_bps,
+    ) {
+        Ok(oid) => {
+            rm.record_success();
+            tracing::info!(trace_id = trace_id, account = acct, order_id = %oid, "order accepted");
+            let _ = ledger.record_order_accepted_full(
+                &intent.intent_id,
+                &oid,
+                &intent.intent_id,
+                acct,
+                intent.symbol.as_str(),
+                if matches!(intent.kind, crate::strategy::IntentKind::EnterLong) {
+                    "buy"
+                } else {
+                    "sell"
+                },
+                intent.order_type,
+                if intent.order_type == crate::broker::OrderType::Market {
+                    crate::broker::TimeInForce::Ioc
+                } else {
+                    crate::broker::TimeInForce::Gtc
+                },
+                intent.quantity,
+                intent.limit_price,
+                intent.post_only,
+                intent.candle_close_utc,
+                audit,
+            );
+            let _ = ledger.save_risk_state(acct, rm);
+            true
+        }
+        Err(reason) => {
+            strat.on_reject(&intent.symbol, intent.kind);
+            tracing::info!(trace_id = trace_id, account = acct, reason = %reason, "intent rejected");
+            let _ = ledger.record_risk_rejection(&intent.intent_id, "risk_or_kill_switch", &reason);
+            let _ = ledger.save_risk_state(acct, rm);
+            false
+        }
+    }
+}
+
+/// Force-flatten open longs for one account after the kill switch engages.
+/// Risk-reducing exits pass an engaged switch, so a halt cannot leave a
+/// position stuck behind a switch that used to block sells. Idempotent:
+/// symbols that already have an exit working are not double-submitted.
+/// Returns the number of flatten exits submitted.
+#[allow(clippy::too_many_arguments)]
+pub fn force_flatten_account(
+    acct: &str,
+    symbols: &[Symbol],
+    allowlist: &Allowlist,
+    kill_switch: &KillSwitch,
+    rm: &mut RiskManager,
+    broker: &PaperFillBroker,
+    strat: &mut dyn Strategy,
+    ledger: &PaperLedger,
+    audit: &mut MemoryAuditLog,
+    now_utc: chrono::DateTime<Utc>,
+    fx: &GbpFxRates,
+    rt_cost_bps: i64,
+) -> usize {
+    let mut submitted = 0;
+    for sym in symbols {
+        let pos = broker.position_qty(sym.as_str());
+        if pos <= Decimal::ZERO || strat.has_pending_exit(sym) {
+            continue;
+        }
+        let intent = Intent {
+            intent_id: format!("flatten-{acct}-{}", sym.as_str()),
+            symbol: sym.clone(),
+            kind: crate::strategy::IntentKind::ExitLong,
+            order_type: crate::broker::OrderType::Market,
+            limit_price: None,
+            post_only: false,
+            quantity: pos,
+            expected_move_bps: 0,
+            candle_close_utc: now_utc,
+        };
+        let ok = submit_intent_to_paper(
+            &intent,
+            acct,
+            strat,
+            allowlist,
+            kill_switch,
+            rm,
+            broker,
+            ledger,
+            audit,
+            fx,
+            rt_cost_bps,
+            Decimal::ZERO,
+            Decimal::ONE,
+            &format!("flatten-{acct}"),
+        );
+        if ok {
+            strat.on_force_exit(sym);
+            submitted += 1;
+        }
+    }
+    submitted
 }
 
 /// Run the 24/7 supervised paper daemon until `shutdown_rx` becomes `true`.
@@ -433,6 +584,9 @@ pub async fn run_daemon_until_shutdown(
             maybe_ev = ev_rx.recv() => {
                 let Some(ev) = maybe_ev else { break; };
                 let trace_id = uuid::Uuid::new_v4().to_string();
+                // A kill-switch engage during this event is recorded once and
+                // force-flattens open longs at the end of the event.
+                let was_engaged_before_event = kill_switch.is_engaged();
 
                 if let MarketEvent::Status { status, .. } = &ev {
                     let now_s = Utc::now().to_rfc3339();
@@ -512,11 +666,84 @@ pub async fn run_daemon_until_shutdown(
                     _ => {}
                 }
 
+                // Intra-bar marks: equity, daily halts, and protective stops
+                // run on ticks and trades, not only on closed candles, so a
+                // crash through a stop inside an open bar is still caught.
+                let tick_mark = match &ev {
+                    MarketEvent::Tick {
+                        symbol,
+                        timestamp,
+                        last,
+                        ..
+                    } => Some((symbol.clone(), *timestamp, *last)),
+                    MarketEvent::Trade {
+                        symbol,
+                        timestamp,
+                        price,
+                        ..
+                    } => Some((symbol.clone(), *timestamp, *price)),
+                    _ => None,
+                };
+                if let Some((tick_sym, tick_ts, tick_px)) = tick_mark {
+                    for (acct, brk, rm, strat) in [
+                        (
+                            "strategy_a",
+                            &broker_a,
+                            &mut rm_a,
+                            &mut strat_a as &mut dyn Strategy,
+                        ),
+                        (
+                            "strategy_b",
+                            &broker_b,
+                            &mut rm_b,
+                            &mut strat_b as &mut dyn Strategy,
+                        ),
+                    ] {
+                        let open_exp: Decimal = last_prices
+                            .iter()
+                            .map(|(s, p)| {
+                                let fxr = Symbol::parse(s)
+                                    .map(|sym| fx.gbp_per_quote_unit(&sym))
+                                    .unwrap_or(Decimal::ONE);
+                                brk.position_qty(s) * *p * fxr
+                            })
+                            .sum();
+                        let equity = brk.quote_cash() + open_exp;
+                        rm.on_utc_date(tick_ts.date_naive(), equity);
+                        rm.update_equity(
+                            equity,
+                            &mut kill_switch,
+                            &mut audit,
+                            &tick_ts.to_rfc3339(),
+                        );
+                        let pos = brk.position_qty(tick_sym.as_str());
+                        if let Some(intent) = strat.on_tick(&tick_sym, tick_px, pos, tick_ts) {
+                            // Protective exits are risk-reducing and bypass the
+                            // meta filter; the kill switch never blocks them.
+                            let l = ledger.lock().await;
+                            submit_intent_to_paper(
+                                &intent,
+                                acct,
+                                strat,
+                                &allowlist,
+                                &kill_switch,
+                                rm,
+                                brk.as_ref(),
+                                &l,
+                                &mut audit,
+                                &fx,
+                                rt_cost_bps,
+                                open_exp,
+                                tick_px,
+                                &trace_id,
+                            );
+                        }
+                    }
+                }
+
                 if let Some(candle) = CandleAggregator::accept(&ev) {
                     last_prices.insert(candle.symbol.as_str().to_owned(), candle.close);
                     let c_date = candle.close_time.date_naive();
-                    rm_a.on_utc_date(c_date);
-                    rm_b.on_utc_date(c_date);
                     let iv_bars = bars
                         .entry((candle.symbol.clone(), candle.interval))
                         .or_default();
@@ -545,13 +772,15 @@ pub async fn run_daemon_until_shutdown(
                             })
                             .sum();
                         let equity = brk.quote_cash() + open_exp;
-                        let was_engaged = kill_switch.is_engaged();
-                        rm.update_equity(equity, starting_equity, &mut kill_switch, &mut audit, &candle.close_time.to_rfc3339());
-                        if !was_engaged && kill_switch.is_engaged() {
-                            let l = ledger.lock().await;
-                            let _ = l.record_kill_switch(&kill_switch, "risk_manager", &mut audit);
-                        }
+                        rm.on_utc_date(c_date, equity);
+                        rm.update_equity(
+                            equity,
+                            &mut kill_switch,
+                            &mut audit,
+                            &candle.close_time.to_rfc3339(),
+                        );
                         let pos = brk.position_qty(candle.symbol.as_str());
+                        let day_pnl_bps = day_pnl_bps_from_open(equity, rm.day_open_equity_gbp);
 
                         if let Some(mut intent) = strat.on_closed_candle(&candle, regime, pos, equity) {
                             let snap = FeatureSnapshotV1 {
@@ -563,7 +792,7 @@ pub async fn run_daemon_until_shutdown(
                                 spread_bps: spread_v.to_string(),
                                 expected_move_bps: intent.expected_move_bps,
                                 round_trip_cost_bps: rt_cost_bps,
-                                day_pnl_bps: 0,
+                                day_pnl_bps,
                                 open_positions: usize::from(pos > Decimal::ZERO),
                                 indicators: BTreeMap::new(),
                             };
@@ -587,13 +816,8 @@ pub async fn run_daemon_until_shutdown(
                                     }
                                     Err(err) => {
                                         tracing::warn!(trace_id = %trace_id, error = %err, "meta_filter failed; continuing fail-safe");
-                                        let was_engaged = kill_switch.is_engaged();
                                         let now_s = Utc::now().to_rfc3339();
                                         rm.record_error(&mut kill_switch, &mut audit, &now_s);
-                                        if !was_engaged && kill_switch.is_engaged() {
-                                            let l = ledger.lock().await;
-                                            let _ = l.record_kill_switch(&kill_switch, "risk_manager", &mut audit);
-                                        }
                                     }
                                 }
                             }
@@ -611,60 +835,73 @@ pub async fn run_daemon_until_shutdown(
                             }
 
                             if !vetoed && intent.quantity > Decimal::ZERO {
-                                let open_pence = (open_exp * Decimal::new(100, 0)).to_i64().unwrap_or(0).max(0);
-                                let not_pence = fx
-                                    .gbp_pence(&candle.symbol, intent.quantity, candle.close)
-                                    .unwrap_or(i64::MAX)
-                                    .max(1);
-                                let dd_bps = rm.max_intraday_drawdown_bps;
-                                match route_intent_to_paper_broker(
+                                let l = ledger.lock().await;
+                                submit_intent_to_paper(
                                     &intent,
+                                    acct,
+                                    strat,
                                     &allowlist,
                                     &kill_switch,
                                     rm,
                                     brk.as_ref(),
+                                    &l,
                                     &mut audit,
+                                    &fx,
                                     rt_cost_bps,
-                                    open_pence,
-                                    not_pence,
-                                    dd_bps,
-                                ) {
-                                    Ok(oid) => {
-                                        rm.record_success();
-                                        tracing::info!(trace_id = %trace_id, account = acct, order_id = %oid, "order accepted");
-                                        let l = ledger.lock().await;
-                                        let _ = l.record_order_accepted_full(
-                                            &intent.intent_id,
-                                            &oid,
-                                            &intent.intent_id,
-                                            acct,
-                                            intent.symbol.as_str(),
-                                            if matches!(intent.kind, crate::strategy::IntentKind::EnterLong) { "buy" } else { "sell" },
-                                            intent.order_type,
-                                            if intent.order_type == crate::broker::OrderType::Market {
-                                                crate::broker::TimeInForce::Ioc
-                                            } else {
-                                                crate::broker::TimeInForce::Gtc
-                                            },
-                                            intent.quantity,
-                                            intent.limit_price,
-                                            intent.post_only,
-                                            intent.candle_close_utc,
-                                            &mut audit,
-                                        );
-                                        let _ = l.save_risk_state(acct, rm);
-                                    }
-                                    Err(reason) => {
-                                        strat.on_reject(&intent.symbol, intent.kind);
-                                        tracing::info!(trace_id = %trace_id, account = acct, reason = %reason, "intent rejected");
-                                        let l = ledger.lock().await;
-                                        let _ = l.record_risk_rejection(&intent.intent_id, "risk_or_kill_switch", &reason);
-                                        let _ = l.save_risk_state(acct, rm);
-                                    }
-                                }
+                                    open_exp,
+                                    candle.close,
+                                    &trace_id,
+                                );
                             } else {
                                 strat.on_reject(&intent.symbol, intent.kind);
                             }
+                        }
+                    }
+                }
+
+                // A kill-switch engage during this event (daily loss, intraday
+                // drawdown, or error streak) trips the persistent switch in the
+                // ledger and force-flattens open longs. Exits pass the engaged
+                // switch; an already-working exit is never double-submitted.
+                if !was_engaged_before_event && kill_switch.is_engaged() {
+                    let now_utc = Utc::now();
+                    let l = ledger.lock().await;
+                    let _ = l.record_kill_switch(&kill_switch, "risk_manager", &mut audit);
+                    for (acct, brk, rm, strat) in [
+                        (
+                            "strategy_a",
+                            &broker_a,
+                            &mut rm_a,
+                            &mut strat_a as &mut dyn Strategy,
+                        ),
+                        (
+                            "strategy_b",
+                            &broker_b,
+                            &mut rm_b,
+                            &mut strat_b as &mut dyn Strategy,
+                        ),
+                    ] {
+                        let n = force_flatten_account(
+                            acct,
+                            &cfg.symbols,
+                            &allowlist,
+                            &kill_switch,
+                            rm,
+                            brk.as_ref(),
+                            strat,
+                            &l,
+                            &mut audit,
+                            now_utc,
+                            &fx,
+                            rt_cost_bps,
+                        );
+                        if n > 0 {
+                            tracing::warn!(
+                                trace_id = %trace_id,
+                                account = acct,
+                                exits = n,
+                                "kill switch engaged; force-flattened open longs"
+                            );
                         }
                     }
                 }
@@ -691,11 +928,18 @@ pub async fn run_daemon_until_shutdown(
             let eq = brk.quote_cash() + open_exp;
             let _ = l.record_equity_snapshot(acct, eq);
             let _ = l.save_risk_state(acct, rm);
+            // Daily stats measure from the day's opening equity, not the
+            // original funded stake; a day that opened above the stake can be red.
+            let day_open = if rm.day_open_equity_gbp > Decimal::ZERO {
+                rm.day_open_equity_gbp
+            } else {
+                starting_equity
+            };
             let day_in = DailyDayInput {
                 utc_date: Utc::now().date_naive(),
-                realized_pnl_gbp: eq - starting_equity,
+                realized_pnl_gbp: eq - day_open,
                 unrealized_pnl_gbp: Decimal::ZERO,
-                gross_edge_gbp: (eq - starting_equity).max(Decimal::ZERO),
+                gross_edge_gbp: (eq - day_open).max(Decimal::ZERO),
                 fees_gbp: brk.fills().iter().map(|f| f.fee_amount).sum(),
                 slippage_gbp: Decimal::ZERO,
                 trade_count: brk.fills().len(),
@@ -708,8 +952,7 @@ pub async fn run_daemon_until_shutdown(
                 profit_lock_events: usize::from(rm.profit_locked),
                 regime_seconds: BTreeMap::new(),
             };
-            let _ =
-                l.upsert_daily_stats(acct, &day_in, starting_equity, eq, rm.day_peak_equity_gbp);
+            let _ = l.upsert_daily_stats(acct, &day_in, day_open, eq, rm.day_peak_equity_gbp);
             if let Some(dir) = &cfg.report_dir {
                 let _ = std::fs::create_dir_all(dir);
                 let hist = l.load_daily_stats(acct, 30).unwrap_or_default();

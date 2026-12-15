@@ -7,8 +7,9 @@ use ballast_engine::indicators::{adx, atr, bollinger, donchian, rsi, z_score, Oh
 use ballast_engine::paper_broker::{PaperFillBroker, VenueFeeSchedule};
 use ballast_engine::regime::{Regime, RegimeRouter};
 use ballast_engine::risk::{DailyControlsConfig, RiskManager};
+use ballast_engine::signal::Side;
 use ballast_engine::strategy::{
-    route_intent_to_paper_broker, CandleAggregator, Intent, IntentKind,
+    route_intent_to_paper_broker, CandleAggregator, Intent, IntentKind, Strategy,
 };
 use ballast_engine::{
     Allowlist, CandleInterval, KillSwitch, MarketEvent, MemoryAuditLog, OrderType, RiskLimits,
@@ -331,4 +332,264 @@ fn gbp_fx_rates_default_identity_and_convert_non_gbp() {
     let mut bad = GbpFxRates::new();
     bad.set(sol.clone(), Decimal::ZERO);
     assert_eq!(bad.gbp_per_quote_unit(&sol), Decimal::ONE);
+}
+
+#[test]
+fn kill_switch_engaged_blocks_entries_but_allows_exits_and_reductions() {
+    use ballast_engine::strategy::range_mean_reversion::RangeMeanReversionStrategy;
+
+    let sym = Symbol::parse("BTC/GBP").unwrap();
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 12, 18, 0, 0).unwrap();
+    let allowlist = Allowlist::example_liquid_crypto();
+    let broker = PaperFillBroker::new("kraken", Decimal::new(1000, 0), VenueFeeSchedule::default());
+    let mut rm = RiskManager::new(
+        RiskLimits::scaffold_defaults(),
+        DailyControlsConfig::default(),
+        NaiveDate::from_ymd_opt(2026, 12, 12).unwrap(),
+    );
+    let mut audit = MemoryAuditLog::new();
+    let mut strat = RangeMeanReversionStrategy::default();
+
+    let enter = Intent {
+        intent_id: "ks-enter-1".to_owned(),
+        symbol: sym.clone(),
+        kind: IntentKind::EnterLong,
+        order_type: OrderType::Market,
+        limit_price: None,
+        post_only: false,
+        quantity: Decimal::new(1, 2),
+        expected_move_bps: 250,
+        candle_close_utc: t0,
+    };
+
+    // Open a long while the switch is clear.
+    let ks_clear = KillSwitch::clear("test").unwrap();
+    route_intent_to_paper_broker(
+        &enter, &allowlist, &ks_clear, &mut rm, &broker, &mut audit, 50, 0, 10_000, 0,
+    )
+    .unwrap();
+    let trade_open = MarketEvent::Trade {
+        symbol: sym.clone(),
+        timestamp: t0 + chrono::Duration::seconds(10),
+        price: Decimal::new(50_000, 0),
+        quantity: Decimal::ONE,
+        is_buyer_maker: false,
+    };
+    let fill = broker.on_market_event(&trade_open).remove(0);
+    strat.on_fill(&sym, Side::Buy, fill.price, broker.position_qty("BTC/GBP"));
+    let pos = broker.position_qty("BTC/GBP");
+    assert!(pos > Decimal::ZERO);
+
+    // The switch trips mid-position.
+    let ks_engaged = KillSwitch::engage("daily loss halt").unwrap();
+    assert!(route_intent_to_paper_broker(
+        &enter,
+        &allowlist,
+        &ks_engaged,
+        &mut rm,
+        &broker,
+        &mut audit,
+        50,
+        0,
+        10_000,
+        0,
+    )
+    .is_err());
+
+    // A full exit still routes through the engaged switch.
+    let exit = Intent {
+        intent_id: "ks-exit-1".to_owned(),
+        symbol: sym.clone(),
+        kind: IntentKind::ExitLong,
+        order_type: OrderType::Market,
+        limit_price: None,
+        post_only: false,
+        quantity: pos,
+        expected_move_bps: 0,
+        candle_close_utc: t0 + chrono::Duration::seconds(20),
+    };
+    route_intent_to_paper_broker(
+        &exit,
+        &allowlist,
+        &ks_engaged,
+        &mut rm,
+        &broker,
+        &mut audit,
+        50,
+        0,
+        0,
+        0,
+    )
+    .unwrap();
+
+    // And an open long can be reduced after the switch trips.
+    let reduce = Intent {
+        intent_id: "ks-reduce-1".to_owned(),
+        symbol: sym.clone(),
+        kind: IntentKind::ReduceLong,
+        order_type: OrderType::Market,
+        limit_price: None,
+        post_only: false,
+        quantity: pos / Decimal::TWO,
+        expected_move_bps: 0,
+        candle_close_utc: t0 + chrono::Duration::seconds(25),
+    };
+    route_intent_to_paper_broker(
+        &reduce,
+        &allowlist,
+        &ks_engaged,
+        &mut rm,
+        &broker,
+        &mut audit,
+        50,
+        0,
+        0,
+        0,
+    )
+    .unwrap();
+}
+
+#[test]
+fn force_flatten_is_idempotent_when_an_exit_is_already_pending() {
+    use ballast_engine::fx::GbpFxRates;
+    use ballast_engine::runtime::force_flatten_account;
+    use ballast_engine::strategy::range_mean_reversion::RangeMeanReversionStrategy;
+    use ballast_engine::strategy::IntentKind;
+    use ballast_engine::{KillSwitch, PaperLedger, Symbol};
+
+    let dir = tempdir().unwrap();
+    let ledger = PaperLedger::open(&dir.path().join("flatten.sqlite")).unwrap();
+    ledger
+        .ensure_account("strategy_a", Decimal::new(1000, 0))
+        .unwrap();
+
+    let sym = Symbol::parse("BTC/GBP").unwrap();
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 12, 18, 0, 0).unwrap();
+    let allowlist = Allowlist::example_liquid_crypto();
+    let broker = PaperFillBroker::new_for_account(
+        "strategy_a",
+        "kraken",
+        Decimal::new(1000, 0),
+        VenueFeeSchedule::default(),
+    );
+    let mut rm = RiskManager::new(
+        RiskLimits::scaffold_defaults(),
+        DailyControlsConfig::default(),
+        NaiveDate::from_ymd_opt(2026, 12, 12).unwrap(),
+    );
+    let mut strat = RangeMeanReversionStrategy::default();
+    let mut audit = MemoryAuditLog::new();
+
+    // Open a long: market buy, filled by a trade.
+    let enter = Intent {
+        intent_id: "ff-enter-1".to_owned(),
+        symbol: sym.clone(),
+        kind: IntentKind::EnterLong,
+        order_type: OrderType::Market,
+        limit_price: None,
+        post_only: false,
+        quantity: Decimal::new(1, 2),
+        expected_move_bps: 250,
+        candle_close_utc: t0,
+    };
+    let ks_clear = KillSwitch::clear("test").unwrap();
+    route_intent_to_paper_broker(
+        &enter, &allowlist, &ks_clear, &mut rm, &broker, &mut audit, 50, 0, 10_000, 0,
+    )
+    .unwrap();
+    let trade_open = MarketEvent::Trade {
+        symbol: sym.clone(),
+        timestamp: t0 + chrono::Duration::seconds(10),
+        price: Decimal::new(50_000, 0),
+        quantity: Decimal::ONE,
+        is_buyer_maker: false,
+    };
+    let fill = broker.on_market_event(&trade_open).remove(0);
+    strat.on_fill(&sym, Side::Buy, fill.price, broker.position_qty("BTC/GBP"));
+    assert!(broker.position_qty("BTC/GBP") > Decimal::ZERO);
+
+    // The strategy's own intra-bar stop fires first and marks an exit pending.
+    let ks_engaged = KillSwitch::engage("intraday drawdown halt").unwrap();
+    let stop_tick = strat
+        .on_tick(
+            &sym,
+            Decimal::new(48_500, 0),
+            broker.position_qty("BTC/GBP"),
+            t0 + chrono::Duration::seconds(30),
+        )
+        .expect("intra-bar hard stop must emit an exit");
+    assert_eq!(stop_tick.kind, IntentKind::ExitLong);
+    assert!(strat.has_pending_exit(&sym));
+
+    // Force-flatten on the engage transition does not double-submit.
+    let fx = GbpFxRates::new();
+    assert_eq!(
+        force_flatten_account(
+            "strategy_a",
+            std::slice::from_ref(&sym),
+            &allowlist,
+            &ks_engaged,
+            &mut rm,
+            &broker,
+            &mut strat,
+            &ledger,
+            &mut audit,
+            t0 + chrono::Duration::seconds(35),
+            &fx,
+            50,
+        ),
+        0
+    );
+
+    // With no exit working, the flatten submits exactly one marketable exit...
+    strat.on_cancel(&sym, IntentKind::ExitLong);
+    assert_eq!(
+        force_flatten_account(
+            "strategy_a",
+            std::slice::from_ref(&sym),
+            &allowlist,
+            &ks_engaged,
+            &mut rm,
+            &broker,
+            &mut strat,
+            &ledger,
+            &mut audit,
+            t0 + chrono::Duration::seconds(40),
+            &fx,
+            50,
+        ),
+        1
+    );
+    assert!(strat.has_pending_exit(&sym));
+
+    // ...and a second flatten call stays at zero (no stacked exits).
+    assert_eq!(
+        force_flatten_account(
+            "strategy_a",
+            std::slice::from_ref(&sym),
+            &allowlist,
+            &ks_engaged,
+            &mut rm,
+            &broker,
+            &mut strat,
+            &ledger,
+            &mut audit,
+            t0 + chrono::Duration::seconds(45),
+            &fx,
+            50,
+        ),
+        0
+    );
+
+    // The flatten exit fills on the next tick and the book is flat.
+    let crash_tick = MarketEvent::Tick {
+        symbol: sym.clone(),
+        timestamp: t0 + chrono::Duration::seconds(50),
+        bid: Decimal::new(48_400, 0),
+        ask: Decimal::new(48_410, 0),
+        last: Decimal::new(48_405, 0),
+    };
+    let fills = broker.on_market_event(&crash_tick);
+    assert!(!fills.is_empty());
+    assert_eq!(broker.position_qty("BTC/GBP"), Decimal::ZERO);
 }

@@ -120,7 +120,6 @@ pub fn run_deterministic_replay(
         if let Some(candle) = CandleAggregator::accept(ev) {
             last_prices.insert(candle.symbol.as_str().to_owned(), candle.close);
             let date = candle.close_time.date_naive();
-            rm.on_utc_date(date);
 
             let open_exposure_gbp: Decimal = last_prices
                 .iter()
@@ -132,9 +131,12 @@ pub fn run_deterministic_replay(
                 })
                 .sum();
             let current_equity = broker.quote_cash() + open_exposure_gbp;
+            // The UTC rollover stores the equity mark as the new day's open;
+            // day P&L, the daily loss halt, and the profit lock all measure
+            // from it instead of the original funded stake.
+            rm.on_utc_date(date, current_equity);
             rm.update_equity(
                 current_equity,
-                starting_equity_gbp,
                 &mut kill_switch,
                 &mut audit,
                 &candle.close_time.to_rfc3339(),

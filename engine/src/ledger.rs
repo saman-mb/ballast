@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::str::FromStr;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Debug)]
 pub enum LedgerError {
@@ -82,8 +82,13 @@ impl PaperLedger {
 
         if version == 0 {
             conn.execute_batch(include_str!("../../db/schema.sql"))?;
-        } else if version == 1 {
-            migrate_v1_to_v2(&conn)?;
+        } else {
+            if version <= 1 {
+                migrate_v1_to_v2(&conn)?;
+            }
+            if version <= 2 {
+                migrate_v2_to_v3(&conn)?;
+            }
         }
 
         let ks_count: i64 =
@@ -563,9 +568,9 @@ impl PaperLedger {
         self.conn.execute(
             "INSERT INTO risk_state (
                 account_id, utc_date, daily_loss_halted, profit_locked, manual_or_error_halted,
-                stale_feed_halted, day_peak_pnl_bps, day_peak_equity_gbp, max_intraday_drawdown_bps,
-                error_streak, orders_today, updated_at_utc
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                stale_feed_halted, day_peak_pnl_bps, day_open_equity_gbp, day_peak_equity_gbp,
+                max_intraday_drawdown_bps, error_streak, orders_today, updated_at_utc
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(account_id) DO UPDATE SET
                 utc_date = excluded.utc_date,
                 daily_loss_halted = excluded.daily_loss_halted,
@@ -573,6 +578,7 @@ impl PaperLedger {
                 manual_or_error_halted = excluded.manual_or_error_halted,
                 stale_feed_halted = excluded.stale_feed_halted,
                 day_peak_pnl_bps = excluded.day_peak_pnl_bps,
+                day_open_equity_gbp = excluded.day_open_equity_gbp,
                 day_peak_equity_gbp = excluded.day_peak_equity_gbp,
                 max_intraday_drawdown_bps = excluded.max_intraday_drawdown_bps,
                 error_streak = excluded.error_streak,
@@ -586,6 +592,7 @@ impl PaperLedger {
                 i32::from(rm.manual_or_error_halted),
                 i32::from(rm.stale_feed_halted),
                 rm.day_peak_pnl_bps,
+                rm.day_open_equity_gbp.to_string(),
                 rm.day_peak_equity_gbp.to_string(),
                 rm.max_intraday_drawdown_bps,
                 i64::from(rm.error_streak),
@@ -602,12 +609,24 @@ impl PaperLedger {
         account_id: &str,
         rm: &mut RiskManager,
     ) -> Result<(), LedgerError> {
-        let row: Option<(String, i32, i32, i32, i32, i64, String, i64, i64, i64)> = self
+        let row: Option<(
+            String,
+            i32,
+            i32,
+            i32,
+            i32,
+            i64,
+            String,
+            String,
+            i64,
+            i64,
+            i64,
+        )> = self
             .conn
             .query_row(
                 "SELECT utc_date, daily_loss_halted, profit_locked, manual_or_error_halted,
-                        stale_feed_halted, day_peak_pnl_bps, day_peak_equity_gbp,
-                        max_intraday_drawdown_bps, error_streak, orders_today
+                        stale_feed_halted, day_peak_pnl_bps, day_open_equity_gbp,
+                        day_peak_equity_gbp, max_intraday_drawdown_bps, error_streak, orders_today
                  FROM risk_state WHERE account_id = ?1",
                 params![account_id],
                 |r| {
@@ -622,11 +641,12 @@ impl PaperLedger {
                         r.get(7)?,
                         r.get(8)?,
                         r.get(9)?,
+                        r.get(10)?,
                     ))
                 },
             )
             .ok();
-        if let Some((d, dlh, pl, meh, sfh, dpp, dpe, mdd, es, ot)) = row {
+        if let Some((d, dlh, pl, meh, sfh, dpp, doe, dpe, mdd, es, ot)) = row {
             if let Ok(nd) = NaiveDate::parse_from_str(&d, "%Y-%m-%d") {
                 rm.current_utc_date = nd;
             }
@@ -635,6 +655,7 @@ impl PaperLedger {
             rm.manual_or_error_halted = meh != 0;
             rm.stale_feed_halted = sfh != 0;
             rm.day_peak_pnl_bps = dpp;
+            rm.day_open_equity_gbp = Decimal::from_str(&doe).unwrap_or(Decimal::ZERO);
             rm.day_peak_equity_gbp = Decimal::from_str(&dpe).unwrap_or(Decimal::ZERO);
             rm.max_intraday_drawdown_bps = mdd;
             rm.error_streak = es.max(0) as u32;
@@ -824,6 +845,19 @@ impl PaperLedger {
             fill_count: fill_count as usize,
         })
     }
+}
+
+/// v2 -> v3: `risk_state` gains the UTC day-open equity mark so day P&L
+/// baselines survive a restart mid-day.
+fn migrate_v2_to_v3(conn: &Connection) -> Result<(), LedgerError> {
+    conn.execute_batch(
+        "
+        PRAGMA user_version = 3;
+
+        ALTER TABLE risk_state ADD COLUMN day_open_equity_gbp TEXT NOT NULL DEFAULT '0';
+        ",
+    )?;
+    Ok(())
 }
 
 fn migrate_v1_to_v2(conn: &Connection) -> Result<(), LedgerError> {

@@ -5,7 +5,7 @@
 //! taker fallback), and trailing ATR + hard + time stops. Runs in `Regime::Trend` only.
 
 use crate::broker::OrderType;
-use crate::domain::{CandleInterval, Symbol};
+use crate::domain::{CandleInterval, Symbol, UtcTimestamp};
 use crate::fx::GbpFxRates;
 use crate::indicators::{adx, atr, donchian, OhlcBar};
 use crate::regime::Regime;
@@ -54,6 +54,9 @@ pub struct TrendBreakoutStrategy {
     /// Trade state keyed per symbol so BTC's entry/exit bookkeeping never
     /// leaks into ETH or SOL decisions.
     states: HashMap<Symbol, SymbolTradeState>,
+    /// Trailing ATR stop level per symbol, refreshed on each closed candle and
+    /// evaluated intra-bar on ticks.
+    trailing_stops: HashMap<Symbol, Decimal>,
     seq: u64,
 }
 
@@ -78,6 +81,7 @@ impl TrendBreakoutStrategy {
             fx,
             histories: HashMap::new(),
             states: HashMap::new(),
+            trailing_stops: HashMap::new(),
             seq: 0,
         }
     }
@@ -121,6 +125,7 @@ impl Strategy for TrendBreakoutStrategy {
                 state.entry_price = None;
                 state.peak_since_entry = None;
                 state.bars_held = 0;
+                self.trailing_stops.remove(symbol);
             }
             Side::Sell => {
                 state.pending_exit = false;
@@ -142,6 +147,56 @@ impl Strategy for TrendBreakoutStrategy {
             IntentKind::EnterLong => state.pending_entry = false,
             IntentKind::ExitLong | IntentKind::ReduceLong => state.pending_exit = false,
         }
+    }
+
+    fn has_pending_exit(&self, symbol: &Symbol) -> bool {
+        self.states
+            .get(symbol)
+            .is_some_and(|state| state.pending_exit)
+    }
+
+    fn on_force_exit(&mut self, symbol: &Symbol) {
+        self.states.entry(symbol.clone()).or_default().pending_exit = true;
+    }
+
+    /// Intra-bar protection: evaluate the hard stop and the cached trailing
+    /// ATR stop on the last traded price, so a crash between candle closes
+    /// still exits with a marketable order.
+    fn on_tick(
+        &mut self,
+        symbol: &Symbol,
+        last_price: Decimal,
+        position_qty: Decimal,
+        timestamp: UtcTimestamp,
+    ) -> Option<Intent> {
+        if position_qty <= Decimal::ZERO {
+            return None;
+        }
+        let state = self.states.get(symbol)?;
+        if state.pending_exit {
+            return None;
+        }
+        let entry_price = state.entry_price?;
+        let hard_stop = entry_price * (Decimal::ONE - self.config.hard_stop_pct);
+        let trailing_stop = self.trailing_stops.get(symbol).copied();
+        let stop_hit =
+            last_price <= hard_stop || trailing_stop.is_some_and(|stop| last_price <= stop);
+        if !stop_hit {
+            return None;
+        }
+        self.seq += 1;
+        self.states.entry(symbol.clone()).or_default().pending_exit = true;
+        Some(Intent {
+            intent_id: format!("stra-tick-exit-{}", self.seq),
+            symbol: symbol.clone(),
+            kind: IntentKind::ExitLong,
+            order_type: OrderType::Market,
+            limit_price: None,
+            post_only: false,
+            quantity: position_qty,
+            expected_move_bps: 0,
+            candle_close_utc: timestamp,
+        })
     }
 
     fn on_closed_candle(
@@ -184,6 +239,8 @@ impl Strategy for TrendBreakoutStrategy {
             state.peak_since_entry = Some(peak);
 
             let trailing_stop = peak - (self.config.atr_trail_mult * cur_atr);
+            self.trailing_stops
+                .insert(candle.symbol.clone(), trailing_stop);
             let hard_stop = state.entry_price.map_or(Decimal::ZERO, |e| {
                 e * (Decimal::ONE - self.config.hard_stop_pct)
             });
