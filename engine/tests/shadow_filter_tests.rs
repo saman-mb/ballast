@@ -180,6 +180,19 @@ async fn spawn_strategy_a_ws_fixture() -> SocketAddr {
             }
             let b_open = base + ChronoDur::minutes(125);
             let b_close = b_open + ChronoDur::minutes(5);
+            sink.send(Message::Text(
+                serde_json::json!({
+                    "event_type": "book_snapshot","symbol":"BTC/GBP",
+                    "timestamp": (b_close - ChronoDur::seconds(1)).to_rfc3339(),
+                    "bids": [{"price":"49990","quantity":"5"}],
+                    "asks": [{"price":"50000","quantity":"5"}],
+                    "sequence": 2
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
             let _ = sink
                 .send(Message::Text(
                     serde_json::json!({
@@ -199,20 +212,27 @@ async fn spawn_strategy_a_ws_fixture() -> SocketAddr {
                     .into(),
                 ))
                 .await;
-            let _ = sink
-                .send(Message::Text(
-                    serde_json::json!({
-                        "event_type": "trade",
-                        "symbol": "BTC/GBP",
-                        "timestamp": (b_close + ChronoDur::seconds(2)).to_rfc3339(),
-                        "price": "48000",
-                        "quantity": "10",
-                        "is_buyer_maker": true
-                    })
-                    .to_string()
-                    .into(),
-                ))
-                .await;
+            // Allow a nonblocking shadow response to join a later print.
+            for offset in [0, 1] {
+                if offset == 1 {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+                let _ = sink
+                    .send(Message::Text(
+                        serde_json::json!({
+                            "event_type": "trade",
+                            "symbol": "BTC/GBP",
+                            "timestamp": (b_close + ChronoDur::seconds(2 + offset)).to_rfc3339(),
+                            "price": "48000",
+                            "quantity": "10",
+                            "is_buyer_maker": true
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await;
+            }
+            let base = b_close + ChronoDur::minutes(1);
             for i in 0..21i64 {
                 let close = 50_000 + i * 150;
                 let t_open = base + ChronoDur::hours(i);
@@ -225,7 +245,7 @@ async fn spawn_strategy_a_ws_fixture() -> SocketAddr {
                             "interval": "h1",
                             "open_time": t_open.to_rfc3339(),
                             "close_time": t_close.to_rfc3339(),
-                            "open": (close - 50).to_string(),
+                            "open": (close - 30).to_string(),
                             "high": (close + 40).to_string(),
                             "low": (close - 40).to_string(),
                             "close": close.to_string(),
@@ -256,10 +276,10 @@ async fn spawn_strategy_a_ws_fixture() -> SocketAddr {
                             serde_json::json!({
                                 "event_type": "book_snapshot",
                                 "symbol": "BTC/GBP",
-                                "timestamp": (t_close + ChronoDur::seconds(20)).to_rfc3339(),
+                                "timestamp": (t_close + ChronoDur::seconds(3599)).to_rfc3339(),
                                 "bids": [{"price": (close - 50).to_string(), "quantity": "5"}],
                                 "asks": [{"price": (close + 205).to_string(), "quantity": "5"}],
-                                "sequence": 1
+                                "sequence": 3
                             })
                             .to_string()
                             .into(),
@@ -269,20 +289,26 @@ async fn spawn_strategy_a_ws_fixture() -> SocketAddr {
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
             let t_fill = base + ChronoDur::hours(21) + ChronoDur::seconds(30);
-            let _ = sink
-                .send(Message::Text(
-                    serde_json::json!({
-                        "event_type": "trade",
-                        "symbol": "BTC/GBP",
-                        "timestamp": t_fill.to_rfc3339(),
-                        "price": "53000",
-                        "quantity": "10",
-                        "is_buyer_maker": false
-                    })
-                    .to_string()
-                    .into(),
-                ))
-                .await;
+            // Allow a nonblocking shadow response to join a later print.
+            for offset in [0, 1] {
+                if offset == 1 {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+                let _ = sink
+                    .send(Message::Text(
+                        serde_json::json!({
+                            "event_type": "trade",
+                            "symbol": "BTC/GBP",
+                            "timestamp": (t_fill + ChronoDur::seconds(offset)).to_rfc3339(),
+                            "price": "53000",
+                            "quantity": "10",
+                            "is_buyer_maker": true
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await;
+            }
             let _ = reader.await;
         }
     });
@@ -339,6 +365,8 @@ async fn run_fixture(db: &Path, agent: PathBuf, report_dir: Option<PathBuf>, ws:
     let daemon = tokio::spawn(async move { run_daemon_until_shutdown(cfg, rx).await });
     wait_for_fill(db, "strategy_a").await;
     wait_for_fill(db, "strategy_b").await;
+    // The final shadow decision may complete after the control fill.
+    tokio::time::sleep(Duration::from_millis(300)).await;
     let _ = tx.send(true);
     daemon
         .await
@@ -520,7 +548,7 @@ async fn filter_scale_keeps_control_identical_scales_shadow_down_and_nets_api_co
         "0.00002",
     );
     run_fixture(&db, agent, Some(report_dir.clone()), ws).await;
-    // Shadow fills on the same trade event; wait briefly for its ledger row.
+    // A shadow entry can fill on the next eligible print.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while tokio::time::Instant::now() < deadline
         && count_account_fills(&db, "strategy_a_shadow") == 0
