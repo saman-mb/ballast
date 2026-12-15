@@ -1,0 +1,367 @@
+use ballast_tui::app::{poll_once, App};
+use ballast_tui::health::HealthUrl;
+use ballast_tui::render::{render_plain, render_ui};
+use ballast_tui::state::ViewState;
+use ballast_tui::theme::{ColorDepth, Theme};
+use ratatui::backend::TestBackend;
+use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+use ratatui::Terminal;
+use std::process::Command;
+use std::time::Duration;
+
+mod common;
+
+const HEALTH_LIVE: &str = include_str!("fixtures/health_live.json");
+
+fn fixture_state() -> (ViewState, tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("dashboard.sqlite");
+    common::create_dashboard_fixture_db(&db);
+    let (addr, server) = common::serve_once(HEALTH_LIVE);
+    let url = HealthUrl::parse(&format!("http://{addr}/health")).unwrap();
+    let outcome = poll_once(&db, &url);
+    server.join().unwrap();
+    let mut state = ViewState::new();
+    state.apply_poll(&outcome);
+    assert!(
+        state.ledger_loaded,
+        "ledger must load: {:?}",
+        state.ledger_error
+    );
+    assert!(
+        state.health_reachable,
+        "health must load: {:?}",
+        state.health_reason
+    );
+    (state, dir, db)
+}
+
+fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
+    let buffer = terminal.backend().buffer();
+    let area = buffer.area;
+    let mut lines = Vec::new();
+    for y in 0..area.height {
+        let mut line = String::new();
+        for x in 0..area.width {
+            if let Some(cell) = buffer.cell((x, y)) {
+                line.push_str(cell.symbol());
+            }
+        }
+        lines.push(line);
+    }
+    lines.join("\n")
+}
+
+fn render_text(state: &ViewState, width: u16, height: u16) -> String {
+    let theme = Theme::from_depth(ColorDepth::Mono);
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal
+        .draw(|frame| render_ui(frame, state, &theme))
+        .unwrap();
+    buffer_text(&terminal)
+}
+
+#[test]
+fn fixture_ledger_and_health_drive_every_dashboard_pane() {
+    let (state, _dir, db) = fixture_state();
+    let before = std::fs::read(&db).unwrap();
+
+    let plain = render_plain(&state);
+    for expected in [
+        "mode=paper",
+        "kill_switch_engaged=false",
+        "kill_switch_reason=\"operator cleared for paper validation\"",
+        "feed=fresh",
+        "health_status=ok",
+        "feed_latency_ms=42",
+        "open_paper_orders=2",
+        "stuck_orders=0",
+        "selected_account=all",
+        "daily_net_pnl_gbp=4.644321",
+        "cumulative_net_pnl_gbp=7.794321",
+        "equity_gbp=2008.644321",
+        "cash_gbp=2006.894321",
+        "exposure_gbp=1.750000",
+        "equity_curve_scaled=0,0,8",
+        "equity_curve_glyphs=▁▁█",
+        "accounts=2",
+        "account=strategy_a strategy_id=trend_breakout starting_equity_gbp=1000.00 cash_gbp=1012.104321",
+        "account=strategy_b strategy_id=range_mean_reversion starting_equity_gbp=1000.00 cash_gbp=994.79",
+        "position=account=strategy_a symbol=BTC/GBP quantity=0.001 avg_entry_price=50000.25 updated_at_utc=2026-12-14T10:00:01Z",
+        "position=account=strategy_b symbol=ETH/GBP quantity=0.02 avg_entry_price=2000.50 updated_at_utc=2026-12-14T11:00:02Z",
+        "working_order=account=strategy_a order_id=ord-a-open symbol=BTC/GBP side=buy",
+        "working_order=account=strategy_b order_id=ord-b-partial symbol=ETH/GBP side=buy",
+        "order=order_id=ord-a-filled account=strategy_a created_at_utc=2026-12-14T10:00:00Z symbol=BTC/GBP side=buy",
+        "order=order_id=ord-b-filled account=strategy_b created_at_utc=2026-12-14T11:00:00Z symbol=ETH/GBP side=sell",
+        "fill=fill_id=fill-a-1 order_id=ord-a-filled account=strategy_a filled_at_utc=2026-12-14T10:00:01Z symbol=BTC/GBP side=buy quantity=0.001 price=50000.25 gbp_value=50.00025 gbp_fx_rate=1 gbp_fx_source=native_gbp fee_amount=0.12 fee_asset=GBP",
+        "fill=fill_id=fill-b-1 order_id=ord-b-filled account=strategy_b filled_at_utc=2026-12-14T11:00:02Z symbol=ETH/GBP side=sell quantity=0.02 price=2000.50 gbp_value=40.01 gbp_fx_rate=1 gbp_fx_source=native_gbp fee_amount=0.08 fee_asset=GBP",
+        "fills=2",
+        "regime=BTC/GBP Trend",
+        "regime=ETH/GBP Range",
+        "regime=SOL/GBP Illiquid",
+        "kind=signal",
+        "kind=risk_rejection",
+        "kind=order",
+        "kind=fill",
+        "kind=kill_switch",
+    ] {
+        assert!(plain.contains(expected), "plain missing {expected:?}:\n{plain}");
+    }
+    assert!(
+        !plain.contains("symbol=SOL/GBP quantity=0"),
+        "zero-quantity position must not render as open: {plain}"
+    );
+
+    let screen = render_text(&state, 180, 50);
+    for expected in [
+        "Mode: paper",
+        "Health: ok",
+        "Feed: fresh",
+        "Feed latency: 42 ms",
+        "Open paper orders: 2",
+        "Stuck orders: 0",
+        "Fills: 2",
+        "Kill switch: CLEAR",
+        "operator cleared for paper validation",
+        "Daily net PnL (GBP): 4.644321",
+        "Cumulative net PnL (GBP): 7.794321",
+        "Equity (GBP): 2008.644321",
+        "Cash (GBP): 2006.894321",
+        "Exposure (GBP): 1.750000",
+        "Equity curve: ▁▁█",
+        "Account: strategy_a",
+        "cash_gbp=1012.104321",
+        "BTC/GBP: Trend",
+        "ETH/GBP: Range",
+        "SOL/GBP: Illiquid",
+        "strategy_a BTC/GBP qty=0.001 avg_entry_price=50000.25",
+        "updated_at_utc=2026-12-14T10:00:01Z",
+        "ord-a-open",
+        "ord-b-partial",
+        "fill-a-1",
+        "fill-b-1",
+        "gbp_value=50.00025",
+        "gbp_fx_source=native_gbp",
+        "fee_amount=0.12",
+        "gbp_value=40.01",
+        "fee_amount=0.08",
+        "ord-a-filled",
+        "ord-b-filled",
+        "ETH/GBP sell exit",
+        "cost_gate: expected move below cost gate",
+        "kill_switch CLEAR:",
+        "operator cleared for paper validation",
+    ] {
+        assert!(
+            screen.contains(expected),
+            "TUI missing {expected:?}:\n{screen}"
+        );
+    }
+    assert!(
+        !screen.contains("SOL/GBP qty=0"),
+        "zero-quantity position must not render as open:\n{screen}"
+    );
+    assert_eq!(
+        before,
+        std::fs::read(&db).unwrap(),
+        "TUI must not write the ledger"
+    );
+}
+
+#[test]
+fn account_switching_changes_pnl_and_blotter_without_leaking_other_account_rows() {
+    let (mut state, _dir, _db) = fixture_state();
+    let app_start = App::new(state.clone(), Duration::from_millis(1000));
+
+    // Cycle with the account-switch key from the all-accounts view.
+    let mut app = app_start;
+    app.handle_key(KeyCode::Right, KeyModifiers::NONE);
+    assert_eq!(app.state.selected_account.as_deref(), Some("strategy_a"));
+    let a_screen = render_text(&app.state, 180, 50);
+    for expected in [
+        "account: strategy_a",
+        "Daily net PnL (GBP): 7.454321",
+        "Cumulative net PnL (GBP): 12.704321",
+        "Equity (GBP): 1013.354321",
+        "Cash (GBP): 1012.104321",
+        "Exposure (GBP): 1.250000",
+        "fill-a-1",
+        "ord-a-open",
+        "strategy_a BTC/GBP qty=0.001",
+        "Fills: 1",
+    ] {
+        assert!(
+            a_screen.contains(expected),
+            "strategy_a view missing {expected:?}:\n{a_screen}"
+        );
+    }
+    for forbidden in [
+        "strategy_b",
+        "fill-b-1",
+        "ord-b-partial",
+        "ETH/GBP qty=0.02",
+        "-2.81",
+    ] {
+        assert!(
+            !a_screen.contains(forbidden),
+            "strategy_a view leaked {forbidden:?}:\n{a_screen}"
+        );
+    }
+
+    app.handle_key(KeyCode::Right, KeyModifiers::NONE);
+    assert_eq!(app.state.selected_account.as_deref(), Some("strategy_b"));
+    let b_screen = render_text(&app.state, 180, 50);
+    for expected in [
+        "account: strategy_b",
+        "Daily net PnL (GBP): -2.81",
+        "Cumulative net PnL (GBP): -4.91",
+        "Equity (GBP): 995.29",
+        "Cash (GBP): 994.79",
+        "Exposure (GBP): 0.50",
+        "fill-b-1",
+        "ord-b-partial",
+        "Fills: 1",
+    ] {
+        assert!(
+            b_screen.contains(expected),
+            "strategy_b view missing {expected:?}:\n{b_screen}"
+        );
+    }
+    for forbidden in [
+        "strategy_a",
+        "fill-a-1",
+        "ord-a-open",
+        "BTC/GBP qty=0.001",
+        "7.454321",
+    ] {
+        assert!(
+            !b_screen.contains(forbidden),
+            "strategy_b view leaked {forbidden:?}:\n{b_screen}"
+        );
+    }
+    // Global kill-switch audit row remains visible in an account view.
+    assert!(b_screen.contains("kill_switch CLEAR"));
+
+    app.handle_key(KeyCode::Right, KeyModifiers::NONE);
+    assert_eq!(app.state.selected_account, None);
+    let all_screen = render_text(&app.state, 180, 50);
+    assert!(all_screen.contains("fill-a-1") && all_screen.contains("fill-b-1"));
+
+    app.handle_key(KeyCode::Left, KeyModifiers::NONE);
+    assert_eq!(app.state.selected_account.as_deref(), Some("strategy_b"));
+    state.select_account(Some("strategy_b".to_owned()));
+    let plain_b = render_plain(&state);
+    assert!(plain_b.contains("selected_account=strategy_b"));
+    assert!(plain_b.contains("daily_net_pnl_gbp=-2.81"));
+    assert!(plain_b.contains("fill=fill_id=fill-b-1"));
+    assert!(!plain_b.contains("strategy_a"));
+    assert!(!plain_b.contains("fill-a-1"));
+}
+
+#[test]
+fn plain_account_flag_switches_scope_and_preserves_ledger() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("dashboard.sqlite");
+    common::create_dashboard_fixture_db(&db);
+    let before = std::fs::read(&db).unwrap();
+
+    let (addr, server) = common::serve_once(HEALTH_LIVE);
+    let output = Command::new(env!("CARGO_BIN_EXE_ballast-tui"))
+        .args([
+            "--plain",
+            "--account",
+            "strategy_a",
+            "--db",
+            db.to_str().unwrap(),
+            "--health-url",
+            &format!("http://{addr}/health"),
+        ])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("selected_account=strategy_a"), "{stdout}");
+    assert!(stdout.contains("daily_net_pnl_gbp=7.454321"), "{stdout}");
+    assert!(
+        stdout.contains("cumulative_net_pnl_gbp=12.704321"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("fill=fill_id=fill-a-1"), "{stdout}");
+    assert!(stdout.contains("regime=BTC/GBP Trend"), "{stdout}");
+    assert!(!stdout.contains("strategy_b"), "{stdout}");
+    assert!(!stdout.contains("fill-b-1"), "{stdout}");
+    assert_eq!(
+        before,
+        std::fs::read(&db).unwrap(),
+        "plain mode must not modify the ledger"
+    );
+}
+
+#[test]
+fn plain_and_tui_show_the_same_pnl_regime_and_kill_switch_facts() {
+    let (state, _dir, _db) = fixture_state();
+    let plain = render_plain(&state);
+    let screen = render_text(&state, 180, 50);
+
+    for (plain_key, tui_text) in [
+        ("mode=paper", "Mode: paper"),
+        ("kill_switch_engaged=false", "Kill switch: CLEAR"),
+        (
+            "kill_switch_reason=\"operator cleared for paper validation\"",
+            "operator cleared for paper validation",
+        ),
+        (
+            "daily_net_pnl_gbp=4.644321",
+            "Daily net PnL (GBP): 4.644321",
+        ),
+        (
+            "cumulative_net_pnl_gbp=7.794321",
+            "Cumulative net PnL (GBP): 7.794321",
+        ),
+        ("regime=BTC/GBP Trend", "BTC/GBP: Trend"),
+        ("regime=ETH/GBP Range", "ETH/GBP: Range"),
+        ("regime=SOL/GBP Illiquid", "SOL/GBP: Illiquid"),
+    ] {
+        assert!(plain.contains(plain_key), "plain missing {plain_key}");
+        assert!(
+            screen.contains(tui_text),
+            "TUI missing {tui_text}:\n{screen}"
+        );
+    }
+}
+
+#[test]
+fn dashboard_fixture_decimals_stay_exact_text_and_integer_sparkline() {
+    let health = HEALTH_LIVE;
+    assert!(health.contains("\"feed_latency_ms\":42"));
+    assert!(health.contains("\"regimes\":{\"BTC/GBP\":\"trend\",\"ETH/GBP\":\"range\"}"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("dashboard.sqlite");
+    common::create_dashboard_fixture_db(&db);
+    let (addr, server) = common::serve_once(HEALTH_LIVE);
+    let url = HealthUrl::parse(&format!("http://{addr}/health")).unwrap();
+    let outcome = poll_once(&db, &url);
+    server.join().unwrap();
+    let mut state = ViewState::new();
+    state.apply_poll(&outcome);
+    // Decimal text is preserved end to end from SQLite through the UI state.
+    let fill = state
+        .recent_fills
+        .iter()
+        .find(|f| f.fill_id == "fill-a-1")
+        .unwrap();
+    assert_eq!(fill.gbp_value, "50.00025");
+    assert_eq!(fill.price, "50000.25");
+    assert_eq!(fill.quantity, "0.001");
+    assert_eq!(fill.fee_amount, "0.12");
+    assert_eq!(state.accounts[0].cash_gbp, "1012.104321");
+    let curve = ballast_tui::dashboard::equity_curve(&state).unwrap();
+    assert!(curve.scaled.iter().all(|level| *level <= 8));
+    assert_eq!(curve.scaled, vec![0, 0, 8]);
+}

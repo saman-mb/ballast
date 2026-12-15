@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use ballast_tui::app::{poll_once, run_tui, use_plain_mode, App};
-use ballast_tui::{render_plain, HealthUrl, ViewState};
+use ballast_tui::{render_plain, CliOperator, HealthUrl, ViewState};
 use clap::Parser;
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
@@ -32,6 +32,12 @@ struct Cli {
     /// Health poll interval in milliseconds.
     #[arg(long, default_value_t = 1000)]
     poll_ms: u64,
+    /// Account id to show first; omit for the all-accounts view.
+    #[arg(long)]
+    account: Option<String>,
+    /// Engine operator CLI binary used for confirmed halt/clear actions.
+    #[arg(long, env = "BALLAST_ENGINE_BIN", default_value = "ballast-engine")]
+    engine_bin: PathBuf,
 }
 
 #[tokio::main]
@@ -52,6 +58,9 @@ async fn run() -> i32 {
     let ledger_ok = outcome.ledger.is_ok();
     let mut state = ViewState::new();
     state.apply_poll(&outcome);
+    if let Some(account) = &cli.account {
+        state.select_account(Some(account.clone()));
+    }
 
     let term = std::env::var("TERM").ok();
     let plain = use_plain_mode(cli.plain, std::io::stdout().is_terminal(), term.as_deref());
@@ -61,7 +70,8 @@ async fn run() -> i32 {
     }
 
     let poll_interval = Duration::from_millis(cli.poll_ms.max(50));
-    let app = App::new(state.clone(), poll_interval);
+    let operator = CliOperator::new(cli.engine_bin.clone(), cli.db.clone());
+    let app = App::new(state.clone(), poll_interval).with_operator(Box::new(operator));
     match run_tui(app, cli.db, health_url).await {
         Ok(()) => 0,
         Err(err) => {

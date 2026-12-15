@@ -1,6 +1,8 @@
 //! Loopback-only health endpoint URL validation and HTTP JSON polling.
 
+use crate::regime::RegimeState;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::time::Duration;
@@ -176,6 +178,10 @@ pub struct HealthReport {
     pub reason: Option<String>,
     pub kill_switch_engaged: Option<bool>,
     pub stuck_orders: usize,
+    /// Optional per-symbol regimes when the health document reports them.
+    pub regimes: BTreeMap<String, RegimeState>,
+    /// Optional adapter feed latency in milliseconds.
+    pub feed_latency_ms: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -188,6 +194,10 @@ struct RawHealthPayload {
     kill_switch_engaged: Option<bool>,
     #[serde(default)]
     stuck_orders: Option<usize>,
+    #[serde(default)]
+    regimes: BTreeMap<String, String>,
+    #[serde(default)]
+    feed_latency_ms: Option<u64>,
 }
 
 /// Parse the `/health` JSON body and refuse anything other than paper mode.
@@ -205,12 +215,24 @@ pub fn parse_health_json(body: &str) -> Result<HealthReport, String> {
         .reason
         .map(|r| r.trim().to_owned())
         .filter(|r| !r.is_empty());
+    let mut regimes = BTreeMap::new();
+    for (symbol, raw_regime) in raw.regimes {
+        let symbol = symbol.trim();
+        if symbol.is_empty() {
+            return Err("health document contains an empty regime symbol".to_owned());
+        }
+        let regime = RegimeState::parse(&raw_regime)
+            .map_err(|e| format!("health regime for {symbol}: {e}"))?;
+        regimes.insert(symbol.to_owned(), regime);
+    }
     Ok(HealthReport {
         status,
         mode: "paper".to_owned(),
         reason,
         kill_switch_engaged: raw.kill_switch_engaged,
         stuck_orders: raw.stuck_orders.unwrap_or(0),
+        regimes,
+        feed_latency_ms: raw.feed_latency_ms,
     })
 }
 
@@ -320,6 +342,35 @@ mod tests {
         assert!(parse_health_json(r#"{"status":"ok","mode":"live"}"#).is_err());
         assert!(parse_health_json(r#"{"status":"unknown","mode":"paper"}"#).is_err());
         assert!(parse_health_json("not json").is_err());
+    }
+
+    #[test]
+    fn parses_optional_regimes_and_feed_latency_while_missing_fields_default() {
+        use crate::regime::RegimeState;
+
+        let minimal = parse_health_json(r#"{"status":"ok","mode":"paper"}"#).unwrap();
+        assert!(minimal.regimes.is_empty());
+        assert_eq!(minimal.feed_latency_ms, None);
+
+        let rich = parse_health_json(
+            r#"{
+                "status":"ok","mode":"paper","feed_latency_ms":42,
+                "regimes":{"BTC/GBP":"trend","ETH/GBP":"range","SOL/GBP":"illiquid"}
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(rich.feed_latency_ms, Some(42));
+        assert_eq!(rich.regimes["BTC/GBP"], RegimeState::Trend);
+        assert_eq!(rich.regimes["ETH/GBP"], RegimeState::Range);
+        assert_eq!(rich.regimes["SOL/GBP"], RegimeState::Illiquid);
+
+        assert!(parse_health_json(
+            r#"{"status":"ok","mode":"paper","regimes":{"BTC/GBP":"moon"}}"#
+        )
+        .is_err());
+        assert!(
+            parse_health_json(r#"{"status":"ok","mode":"paper","regimes":{" ":"trend"}}"#).is_err()
+        );
     }
 
     #[test]

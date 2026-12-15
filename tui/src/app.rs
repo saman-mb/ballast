@@ -2,6 +2,7 @@
 
 use crate::health::HealthUrl;
 use crate::ledger::ReadOnlyLedger;
+use crate::operator::{OperatorPrompt, OperatorRequest, OperatorRunner};
 use crate::render::render_ui;
 use crate::state::{PollOutcome, ViewState};
 use crate::theme::Theme;
@@ -91,6 +92,7 @@ pub struct App {
     pub state: ViewState,
     pub should_quit: bool,
     pub poll_interval: Duration,
+    operator: Option<Box<dyn OperatorRunner>>,
 }
 
 impl App {
@@ -100,7 +102,14 @@ impl App {
             state,
             should_quit: false,
             poll_interval,
+            operator: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_operator(mut self, runner: Box<dyn OperatorRunner>) -> Self {
+        self.operator = Some(runner);
+        self
     }
 
     pub fn handle_event(&mut self, event: Event) {
@@ -116,13 +125,54 @@ impl App {
     }
 
     pub fn handle_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
+        if code == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL) {
+            self.should_quit = true;
+            return;
+        }
+        if self.state.operator.is_prompting() {
+            match self.state.operator.prompt.clone() {
+                OperatorPrompt::Idle => {}
+                OperatorPrompt::ClearReason { .. } => match code {
+                    KeyCode::Esc => self.state.operator.cancel(),
+                    KeyCode::Enter => self.state.operator.submit_clear_reason(),
+                    KeyCode::Backspace => self.state.operator.backspace(),
+                    KeyCode::Char(ch) => self.state.operator.type_char(ch),
+                    _ => {}
+                },
+                OperatorPrompt::ConfirmHalt { .. } | OperatorPrompt::ConfirmClear { .. } => {
+                    match code {
+                        KeyCode::Char('y') | KeyCode::Char('Y') => {
+                            if let Some(request) = self.state.operator.confirm() {
+                                self.execute_operator(request);
+                            }
+                        }
+                        KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                            self.state.operator.cancel();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            return;
+        }
         match code {
             KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
-            KeyCode::Char('c') if modifiers.contains(KeyModifiers::CONTROL) => {
-                self.should_quit = true;
-            }
+            KeyCode::Char('h') => self.state.operator.arm_halt(),
+            KeyCode::Char('c') => self.state.operator.arm_clear(),
+            KeyCode::Left => self.state.cycle_account(false),
+            KeyCode::Right => self.state.cycle_account(true),
             _ => {}
         }
+    }
+
+    fn execute_operator(&mut self, request: OperatorRequest) {
+        let result = match &self.operator {
+            Some(runner) => runner.run(request.action, &request.reason),
+            None => Err("operator command runner not configured".to_owned()),
+        };
+        self.state
+            .operator
+            .record_result(request.action, &request.reason, &result);
     }
 }
 

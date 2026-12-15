@@ -212,8 +212,12 @@ fn decimal_money_round_trips_without_binary_floats() {
     // Guard against binary floats sneaking into the display crate.
     let sources = [
         include_str!("../src/app.rs"),
+        include_str!("../src/dashboard.rs"),
         include_str!("../src/health.rs"),
         include_str!("../src/ledger.rs"),
+        include_str!("../src/lib.rs"),
+        include_str!("../src/operator.rs"),
+        include_str!("../src/regime.rs"),
         include_str!("../src/render.rs"),
         include_str!("../src/state.rs"),
         include_str!("../src/theme.rs"),
