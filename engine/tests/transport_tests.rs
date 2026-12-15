@@ -187,3 +187,58 @@ async fn http_429_retry_after_delays_next_request() {
     assert_eq!(second, "ok");
     assert!(t0.elapsed() >= Duration::from_millis(950));
 }
+
+#[tokio::test]
+async fn transport_emits_disconnected_on_repeated_connection_drops() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                if let Ok(mut ws) = accept_async(stream).await {
+                    let _ = tokio::time::timeout(Duration::from_millis(20), ws.next()).await;
+                    let _ = ws.close(None).await;
+                }
+            });
+        }
+    });
+
+    let (tx, mut rx) = mpsc::channel(32);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let cfg = WsTransportConfig {
+        url: format!("ws://{addr}"),
+        subscribe_frames: vec![r#"{"op":"subscribe"}"#.to_owned()],
+        ping_frame: None,
+        backoff: BackoffPolicy {
+            base: Duration::from_millis(10),
+            max: Duration::from_millis(20),
+            max_jitter_ms: 0,
+        },
+        ping_interval: Duration::from_secs(5),
+        stale_timeout: Duration::from_secs(5),
+        require_book_resync: false,
+        max_session_duration: None,
+    };
+
+    let adapter = Arc::new(FixtureMockAdapter::new());
+    let handle = tokio::spawn(run_public_ws_loop(cfg, adapter, tx, shutdown_rx));
+
+    let mut disconnects = 0usize;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline && disconnects < 2 {
+        if let Ok(Some(MarketEvent::Status {
+            status: FeedStatus::Disconnected,
+            ..
+        })) = tokio::time::timeout(Duration::from_millis(400), rx.recv()).await
+        {
+            disconnects += 1;
+        }
+    }
+
+    let _ = shutdown_tx.send(true);
+    let _ = handle.await;
+    assert!(
+        disconnects >= 2,
+        "expected repeated Disconnected statuses, saw {disconnects}"
+    );
+}

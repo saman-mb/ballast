@@ -11,20 +11,25 @@ use crate::paper_broker::{PaperFill, RehydratedOrder};
 use crate::report::DailyDayInput;
 use crate::risk::RiskManager;
 use crate::signal::Side;
+use crate::strategy::SymbolTradeState;
 use chrono::{DateTime, NaiveDate, Utc};
 use rusqlite::{params, Connection};
 use rust_decimal::Decimal;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::fs::{File, OpenOptions};
+use std::io::{Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 3;
+pub const CURRENT_SCHEMA_VERSION: u32 = 4;
 
 #[derive(Debug)]
 pub enum LedgerError {
     Sqlite(rusqlite::Error),
     UnsupportedSchemaVersion(u32),
     InvalidDecimal(String),
+    InvalidSymbol(String),
+    DatabaseLocked(String),
 }
 
 impl std::fmt::Display for LedgerError {
@@ -35,6 +40,10 @@ impl std::fmt::Display for LedgerError {
                 write!(f, "unsupported future database schema version: {v}")
             }
             Self::InvalidDecimal(s) => write!(f, "invalid decimal in ledger: {s}"),
+            Self::InvalidSymbol(s) => write!(f, "invalid symbol in ledger: {s}"),
+            Self::DatabaseLocked(detail) => {
+                write!(f, "database is locked by another process: {detail}")
+            }
         }
     }
 }
@@ -88,6 +97,9 @@ impl PaperLedger {
             }
             if version <= 2 {
                 migrate_v2_to_v3(&conn)?;
+            }
+            if version <= 3 {
+                migrate_v3_to_v4(&conn)?;
             }
         }
 
@@ -596,7 +608,7 @@ impl PaperLedger {
                 rm.day_peak_equity_gbp.to_string(),
                 rm.max_intraday_drawdown_bps,
                 i64::from(rm.error_streak),
-                i64::from(rm.orders_today),
+                i64::from(rm.effective_orders_today()),
                 Utc::now().to_rfc3339(),
             ],
         )?;
@@ -687,6 +699,88 @@ impl PaperLedger {
             ],
         )?;
         Ok(())
+    }
+
+    /// Persist one account's per-symbol strategy trade state.
+    pub fn save_strategy_state(
+        &self,
+        account_id: &str,
+        symbol: &str,
+        state: &SymbolTradeState,
+    ) -> Result<(), LedgerError> {
+        self.conn.execute(
+            "INSERT INTO strategy_state (
+                account_id, symbol, entry_price, peak_since_entry, pending_entry,
+                pending_exit, bars_held, updated_at_utc
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(account_id, symbol) DO UPDATE SET
+                entry_price = excluded.entry_price,
+                peak_since_entry = excluded.peak_since_entry,
+                pending_entry = excluded.pending_entry,
+                pending_exit = excluded.pending_exit,
+                bars_held = excluded.bars_held,
+                updated_at_utc = excluded.updated_at_utc",
+            params![
+                account_id,
+                symbol,
+                state.entry_price.map(|d| d.to_string()),
+                state.peak_since_entry.map(|d| d.to_string()),
+                i32::from(state.pending_entry),
+                i32::from(state.pending_exit),
+                state.bars_held as i64,
+                Utc::now().to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Load all stored per-symbol strategy trade states for an account.
+    pub fn load_strategy_states(
+        &self,
+        account_id: &str,
+    ) -> Result<Vec<(crate::domain::Symbol, SymbolTradeState)>, LedgerError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT symbol, entry_price, peak_since_entry, pending_entry, pending_exit, bars_held
+             FROM strategy_state WHERE account_id = ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![account_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (sym_s, entry_s, peak_s, pe, px, bars) in rows {
+            let sym = crate::domain::Symbol::parse(&sym_s)
+                .map_err(|e| LedgerError::InvalidSymbol(format!("{sym_s}: {e}")))?;
+            let entry_price = entry_s
+                .as_deref()
+                .map(Decimal::from_str)
+                .transpose()
+                .map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?;
+            let peak_since_entry = peak_s
+                .as_deref()
+                .map(Decimal::from_str)
+                .transpose()
+                .map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?;
+            out.push((
+                sym,
+                SymbolTradeState {
+                    entry_price,
+                    peak_since_entry,
+                    pending_entry: pe != 0,
+                    pending_exit: px != 0,
+                    bars_held: bars.max(0) as usize,
+                },
+            ));
+        }
+        Ok(out)
     }
 
     pub fn recover(&self) -> Result<RecoveredState, LedgerError> {
@@ -847,6 +941,29 @@ impl PaperLedger {
     }
 }
 
+/// v3 -> v4: `strategy_state` persists per-symbol entry/peak/pending/bars so
+/// stops and pending flags survive a daemon restart.
+fn migrate_v3_to_v4(conn: &Connection) -> Result<(), LedgerError> {
+    conn.execute_batch(
+        "
+        PRAGMA user_version = 4;
+
+        CREATE TABLE IF NOT EXISTS strategy_state (
+          account_id TEXT NOT NULL,
+          symbol TEXT NOT NULL,
+          entry_price TEXT,
+          peak_since_entry TEXT,
+          pending_entry INTEGER NOT NULL,
+          pending_exit INTEGER NOT NULL,
+          bars_held INTEGER NOT NULL,
+          updated_at_utc TEXT NOT NULL,
+          PRIMARY KEY (account_id, symbol)
+        );
+        ",
+    )?;
+    Ok(())
+}
+
 /// v2 -> v3: `risk_state` gains the UTC day-open equity mark so day P&L
 /// baselines survive a restart mid-day.
 fn migrate_v2_to_v3(conn: &Connection) -> Result<(), LedgerError> {
@@ -965,4 +1082,33 @@ fn migrate_v1_to_v2(conn: &Connection) -> Result<(), LedgerError> {
         ",
     )?;
     Ok(())
+}
+
+/// Exclusive per-database process lease backed by an OS file lock next to the
+/// SQLite path. Stale lease files are harmless because the OS releases the
+/// lock when the process exits.
+pub struct LedgerLease {
+    _file: File,
+}
+
+impl LedgerLease {
+    pub fn try_acquire(db_path: &Path) -> Result<Self, LedgerError> {
+        let mut lock_name = db_path.as_os_str().to_os_string();
+        lock_name.push(".lock");
+        let lock_path = PathBuf::from(lock_name);
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|e| LedgerError::DatabaseLocked(format!("{}: {e}", lock_path.display())))?;
+        file.try_lock()
+            .map_err(|e| LedgerError::DatabaseLocked(format!("{}: {e}", lock_path.display())))?;
+        let _ = file.set_len(0);
+        let _ = file.seek(SeekFrom::Start(0));
+        let _ = write!(file, "{}", std::process::id());
+        let _ = file.flush();
+        Ok(Self { _file: file })
+    }
 }

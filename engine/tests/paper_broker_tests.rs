@@ -385,3 +385,73 @@ fn tick_lot_rounding_cost_min_and_open_cancel_happy_path() {
     });
     assert!(fills.is_empty());
 }
+
+#[test]
+fn paper_broker_reports_ioc_zero_fill_and_remainder_cancellations() {
+    let broker = PaperFillBroker::new(
+        "kraken",
+        Decimal::new(100_000, 0),
+        VenueFeeSchedule::default(),
+    );
+    broker.set_latency_ms(0);
+    let sym = Symbol::parse("BTC/USD").unwrap();
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 12, 18, 0, 0).unwrap();
+
+    // Zero-fill IOC against an empty bid/ask side cancels and is reported.
+    broker.on_market_event(&MarketEvent::BookSnapshot {
+        symbol: sym.clone(),
+        timestamp: t0,
+        bids: vec![],
+        asks: vec![],
+        sequence: 1,
+    });
+    let mut zero_req = OrderRequest::market("cid-zero", "BTC/USD", Side::Buy, "1");
+    zero_req.created_at_utc = Some(t0);
+    let zero_ack = broker.submit(&zero_req).unwrap();
+    let zero_fills = broker.on_market_event(&MarketEvent::Tick {
+        symbol: sym.clone(),
+        timestamp: t0 + Duration::seconds(1),
+        bid: Decimal::new(9990, 0),
+        ask: Decimal::new(10_000, 0),
+        last: Decimal::new(10_000, 0),
+    });
+    assert!(zero_fills.is_empty());
+    let cancels = broker.take_cancelled_orders();
+    assert_eq!(cancels.len(), 1);
+    assert_eq!(cancels[0].broker_order_id, zero_ack.broker_order_id);
+    assert_eq!(cancels[0].client_order_id, "cid-zero");
+    assert_eq!(cancels[0].symbol, "BTC/USD");
+    assert_eq!(cancels[0].side, Side::Buy);
+    assert!(broker.take_cancelled_orders().is_empty());
+
+    // IOC partial fill publishes the remainder cancellation too.
+    broker.on_market_event(&MarketEvent::BookSnapshot {
+        symbol: sym.clone(),
+        timestamp: t0 + Duration::seconds(2),
+        bids: vec![BookLevel {
+            price: Decimal::new(9_990, 0),
+            quantity: Decimal::new(1, 0),
+        }],
+        asks: vec![BookLevel {
+            price: Decimal::new(10_000, 0),
+            quantity: Decimal::new(1, 0),
+        }],
+        sequence: 2,
+    });
+    let mut rem_req = OrderRequest::market("cid-rem", "BTC/USD", Side::Buy, "2");
+    rem_req.created_at_utc = Some(t0 + Duration::seconds(2));
+    let rem_ack = broker.submit(&rem_req).unwrap();
+    let rem_fills = broker.on_market_event(&MarketEvent::Tick {
+        symbol: sym,
+        timestamp: t0 + Duration::seconds(3),
+        bid: Decimal::new(9_990, 0),
+        ask: Decimal::new(10_000, 0),
+        last: Decimal::new(10_000, 0),
+    });
+    assert_eq!(rem_fills.len(), 1);
+    assert_eq!(rem_fills[0].quantity, Decimal::new(1, 0));
+    let cancels = broker.take_cancelled_orders();
+    assert_eq!(cancels.len(), 1);
+    assert_eq!(cancels[0].broker_order_id, rem_ack.broker_order_id);
+    assert_eq!(cancels[0].client_order_id, "cid-rem");
+}

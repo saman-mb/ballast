@@ -159,6 +159,19 @@ impl Strategy for TrendBreakoutStrategy {
         self.states.entry(symbol.clone()).or_default().pending_exit = true;
     }
 
+    fn symbol_states(&self) -> Vec<(Symbol, SymbolTradeState)> {
+        self.states
+            .iter()
+            .map(|(symbol, state)| (symbol.clone(), state.clone()))
+            .collect()
+    }
+
+    fn rehydrate_symbol_states(&mut self, states: Vec<(Symbol, SymbolTradeState)>) {
+        for (symbol, state) in states {
+            self.states.insert(symbol, state);
+        }
+    }
+
     /// Intra-bar protection: evaluate the hard stop and the cached trailing
     /// ATR stop on the last traded price, so a crash between candle closes
     /// still exits with a marketable order.
@@ -226,11 +239,11 @@ impl Strategy for TrendBreakoutStrategy {
         };
 
         history.push(candle.as_bar());
-        let cur_atr = atr(history, self.config.atr_period)?;
-        let cur_adx = adx(history, self.config.adx_period)?;
+        let cur_atr = atr(history, self.config.atr_period);
         let state = self.states.entry(candle.symbol.clone()).or_default();
 
-        // Manage open long exits first.
+        // Manage open long exits first, before indicator warmup: a stored
+        // entry keeps its hard and time stops even with empty restart history.
         if position_qty > Decimal::ZERO {
             state.bars_held += 1;
             let peak = state
@@ -238,16 +251,20 @@ impl Strategy for TrendBreakoutStrategy {
                 .map_or(candle.high, |p| p.max(candle.high));
             state.peak_since_entry = Some(peak);
 
-            let trailing_stop = peak - (self.config.atr_trail_mult * cur_atr);
-            self.trailing_stops
-                .insert(candle.symbol.clone(), trailing_stop);
-            let hard_stop = state.entry_price.map_or(Decimal::ZERO, |e| {
-                e * (Decimal::ONE - self.config.hard_stop_pct)
-            });
+            let trailing_stop = if let Some(atr_v) = cur_atr {
+                let stop = peak - (self.config.atr_trail_mult * atr_v);
+                self.trailing_stops.insert(candle.symbol.clone(), stop);
+                Some(stop)
+            } else {
+                self.trailing_stops.get(&candle.symbol).copied()
+            };
+            let hard_stop = state
+                .entry_price
+                .map(|e| e * (Decimal::ONE - self.config.hard_stop_pct));
 
             if !state.pending_exit
-                && (candle.close <= trailing_stop
-                    || candle.close <= hard_stop
+                && (trailing_stop.is_some_and(|stop| candle.close <= stop)
+                    || hard_stop.is_some_and(|stop| candle.close <= stop)
                     || state.bars_held >= self.config.max_hold_bars)
             {
                 self.seq += 1;
@@ -266,6 +283,9 @@ impl Strategy for TrendBreakoutStrategy {
             }
             return None;
         }
+
+        let cur_atr = cur_atr?;
+        let cur_adx = adx(history, self.config.adx_period)?;
 
         // Entry: Trend regime only, and no pending unfilled entry for this symbol.
         if state.pending_entry || regime != Regime::Trend || cur_adx < self.config.adx_min {

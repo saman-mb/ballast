@@ -327,3 +327,46 @@ fn fresh_account_day_opens_at_first_equity_mark() {
     );
     assert!(rm2.profit_locked);
 }
+
+#[test]
+fn shared_order_budget_enforces_combined_rate_cap_across_accounts() {
+    use ballast_engine::risk::SharedOrderBudget;
+    use rust_decimal::Decimal;
+    use std::sync::Arc;
+
+    let d1 = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
+    let d2 = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+    let controls = DailyControlsConfig {
+        max_orders_per_minute: 3,
+        max_orders_per_day: 4,
+        ..DailyControlsConfig::default()
+    };
+    let budget = Arc::new(SharedOrderBudget::new());
+    let mut rm_a = RiskManager::new(RiskLimits::scaffold_defaults(), controls, d1);
+    let mut rm_b = RiskManager::new(RiskLimits::scaffold_defaults(), controls, d1);
+    rm_a.attach_shared_order_budget(Arc::clone(&budget));
+    rm_b.attach_shared_order_budget(Arc::clone(&budget));
+    let snap = ExposureSnapshot {
+        open_gross_exposure_gbp_pence: 0,
+        order_notional_gbp_pence: 10_000,
+        day_drawdown_bps: 0,
+    };
+
+    // Three entries across the two accounts fill the shared per-minute cap.
+    assert!(rm_a.check_new_entry(snap, 100).is_ok());
+    assert!(rm_b.check_new_entry(snap, 100).is_ok());
+    assert!(rm_a.check_new_entry(snap, 100).is_ok());
+    assert!(rm_b.check_new_entry(snap, 100).is_err());
+
+    // Next minute allows the fourth combined order, then the shared day cap holds.
+    assert!(rm_a.check_new_entry(snap, 101).is_ok());
+    assert!(rm_b.check_new_entry(snap, 101).is_err());
+    assert_eq!(rm_a.effective_orders_today(), 4);
+    assert_eq!(rm_b.effective_orders_today(), 4);
+
+    // UTC rollover resets the shared daily counter once.
+    rm_a.on_utc_date(d2, Decimal::new(1000, 0));
+    rm_b.on_utc_date(d2, Decimal::new(1000, 0));
+    assert_eq!(rm_a.effective_orders_today(), 0);
+    assert!(rm_b.check_new_entry(snap, 200).is_ok());
+}

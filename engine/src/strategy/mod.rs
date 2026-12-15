@@ -129,6 +129,14 @@ pub trait Strategy: Send + Sync {
 
     /// Mark an exit as working after a supervisor force-flatten submit.
     fn on_force_exit(&mut self, _symbol: &Symbol) {}
+
+    /// Snapshot of per-symbol trade state for SQLite persistence.
+    fn symbol_states(&self) -> Vec<(Symbol, SymbolTradeState)> {
+        Vec::new()
+    }
+
+    /// Restore persisted per-symbol trade state after a restart.
+    fn rehydrate_symbol_states(&mut self, _states: Vec<(Symbol, SymbolTradeState)>) {}
 }
 
 /// Filters [`MarketEvent::Candle`] to `closed == true` only (prevents look-ahead).

@@ -71,6 +71,15 @@ pub struct RehydratedOrder {
     pub status: OrderStatus,
 }
 
+/// A working order cancelled by the simulator (IOC/FOK remainder or manual cancel).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CancelledOrder {
+    pub broker_order_id: String,
+    pub client_order_id: String,
+    pub symbol: String,
+    pub side: Side,
+}
+
 #[derive(Debug, Clone)]
 struct OrderBookState {
     bids: Vec<BookLevel>,
@@ -104,6 +113,7 @@ struct SimInner {
     orders: BTreeMap<String, PaperOrderState>,
     client_id_index: HashMap<String, String>,
     fills: Vec<PaperFill>,
+    cancelled_orders: Vec<CancelledOrder>,
     next_seq: u64,
 }
 
@@ -146,6 +156,7 @@ impl PaperFillBroker {
                 orders: BTreeMap::new(),
                 client_id_index: HashMap::new(),
                 fills: Vec::new(),
+                cancelled_orders: Vec::new(),
                 next_seq: 1,
             }),
         }
@@ -182,6 +193,7 @@ impl PaperFillBroker {
         st.inventory = positions;
         st.orders.clear();
         st.client_id_index.clear();
+        st.cancelled_orders.clear();
         let latency = st.latency;
         for o in open_orders {
             let req = OrderRequest {
@@ -230,6 +242,13 @@ impl PaperFillBroker {
     #[must_use]
     pub fn fills(&self) -> Vec<PaperFill> {
         self.lock_inner().fills.clone()
+    }
+
+    /// Drain orders the simulator cancelled since the last market event.
+    #[must_use]
+    pub fn take_cancelled_orders(&self) -> Vec<CancelledOrder> {
+        let mut st = self.lock_inner();
+        std::mem::take(&mut st.cancelled_orders)
     }
 
     /// Feed a normalized [`MarketEvent`] into the simulator.
@@ -340,6 +359,27 @@ impl PaperFillBroker {
     }
 }
 
+fn mark_cancelled(st: &mut SimInner, oid: &str) {
+    let event = if let Some(o) = st.orders.get_mut(oid) {
+        if matches!(o.status, OrderStatus::Open | OrderStatus::PartiallyFilled) {
+            o.status = OrderStatus::Cancelled;
+            Some(CancelledOrder {
+                broker_order_id: o.broker_order_id.clone(),
+                client_order_id: o.req.client_order_id.clone(),
+                symbol: o.req.symbol.clone(),
+                side: o.req.side,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(event) = event {
+        st.cancelled_orders.push(event);
+    }
+}
+
 fn apply_levels(side: &mut Vec<BookLevel>, deltas: &[BookLevel], desc: bool) {
     for d in deltas {
         side.retain(|l| l.price != d.price);
@@ -393,17 +433,13 @@ fn try_fill_market_from_book(
     };
 
     if walked_qty < rem && ord.req.time_in_force == TimeInForce::Fok {
-        if let Some(o) = st.orders.get_mut(oid) {
-            o.status = OrderStatus::Cancelled;
-        }
+        mark_cancelled(st, oid);
         return None;
     }
 
     if walked_qty <= Decimal::ZERO {
         if ord.req.time_in_force == TimeInForce::Ioc {
-            if let Some(o) = st.orders.get_mut(oid) {
-                o.status = OrderStatus::Cancelled;
-            }
+            mark_cancelled(st, oid);
         }
         return None;
     }
@@ -417,9 +453,7 @@ fn try_fill_market_from_book(
 
     let fill = record_fill(st, oid, walked_qty, exec_price, false, ts)?;
     if walked_qty < rem && ord.req.time_in_force == TimeInForce::Ioc {
-        if let Some(o) = st.orders.get_mut(oid) {
-            o.status = OrderStatus::Cancelled;
-        }
+        mark_cancelled(st, oid);
     }
     Some(fill)
 }
@@ -728,19 +762,28 @@ impl Broker for PaperFillBroker {
 
     fn cancel(&self, broker_order_id: &str) -> Result<CancelAck, BrokerError> {
         let mut st = self.lock_inner();
-        let ord = st
-            .orders
-            .get_mut(broker_order_id)
-            .ok_or_else(|| BrokerError::NotFound(broker_order_id.to_owned()))?;
-        if matches!(
-            ord.status,
-            OrderStatus::Filled | OrderStatus::Cancelled | OrderStatus::Rejected
-        ) {
-            return Err(BrokerError::Rejected(format!(
-                "cannot cancel terminal order {broker_order_id}"
-            )));
-        }
-        ord.status = OrderStatus::Cancelled;
+        let event = {
+            let ord = st
+                .orders
+                .get_mut(broker_order_id)
+                .ok_or_else(|| BrokerError::NotFound(broker_order_id.to_owned()))?;
+            if matches!(
+                ord.status,
+                OrderStatus::Filled | OrderStatus::Cancelled | OrderStatus::Rejected
+            ) {
+                return Err(BrokerError::Rejected(format!(
+                    "cannot cancel terminal order {broker_order_id}"
+                )));
+            }
+            ord.status = OrderStatus::Cancelled;
+            CancelledOrder {
+                broker_order_id: ord.broker_order_id.clone(),
+                client_order_id: ord.req.client_order_id.clone(),
+                symbol: ord.req.symbol.clone(),
+                side: ord.req.side,
+            }
+        };
+        st.cancelled_orders.push(event);
         Ok(CancelAck {
             broker_order_id: broker_order_id.to_owned(),
             status: OrderStatus::Cancelled,

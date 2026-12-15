@@ -11,12 +11,12 @@ use crate::domain::{CandleInterval, FeedStatus, MarketEvent, Symbol};
 use crate::fx::GbpFxRates;
 use crate::indicators::{atr_bps, spread_bps, OhlcBar};
 use crate::kill_switch::KillSwitch;
-use crate::ledger::PaperLedger;
+use crate::ledger::{LedgerLease, PaperLedger};
 use crate::observability::{init_json_tracing, serve_health_endpoint, ObservabilityConfig};
 use crate::paper_broker::PaperFillBroker;
 use crate::regime::RegimeRouter;
 use crate::report::{compute_report, render_markdown, DailyDayInput};
-use crate::risk::{Allowlist, DailyControlsConfig, ProfitLockMode, RiskManager};
+use crate::risk::{Allowlist, DailyControlsConfig, ProfitLockMode, RiskManager, SharedOrderBudget};
 use crate::strategy::range_mean_reversion::RangeMeanReversionStrategy;
 use crate::strategy::trend_breakout::TrendBreakoutStrategy;
 use crate::strategy::{route_intent_to_paper_broker, CandleAggregator, Intent, Strategy};
@@ -159,6 +159,7 @@ pub fn cli_halt(db_path: &Path, reason: &str) -> Result<(), String> {
 /// Operator CLI: `clear --reason <str>`.
 pub fn cli_clear(db_path: &Path, reason: &str) -> Result<(), String> {
     let ks = KillSwitch::clear(reason).map_err(|e| e.to_string())?;
+    let _lease = LedgerLease::try_acquire(db_path).map_err(|e| e.to_string())?;
     let ledger = PaperLedger::open(db_path).map_err(|e| e.to_string())?;
     let mut audit = MemoryAuditLog::new();
     ledger
@@ -175,6 +176,69 @@ fn day_pnl_bps_from_open(equity: Decimal, day_open: Decimal) -> i64 {
     } else {
         0
     }
+}
+
+/// Persist all per-symbol trade states for one account.
+fn persist_strategy_states(ledger: &PaperLedger, acct: &str, strat: &dyn Strategy) {
+    for (sym, state) in strat.symbol_states() {
+        let _ = ledger.save_strategy_state(acct, sym.as_str(), &state);
+    }
+}
+
+/// Mark-to-market open position exposure for one account in GBP.
+fn open_exposure_gbp(
+    broker: &PaperFillBroker,
+    last_prices: &HashMap<String, Decimal>,
+    fx: &GbpFxRates,
+) -> Decimal {
+    last_prices
+        .iter()
+        .map(|(s, p)| {
+            let fxr = Symbol::parse(s)
+                .map(|sym| fx.gbp_per_quote_unit(&sym))
+                .unwrap_or(Decimal::ONE);
+            broker.position_qty(s) * *p * fxr
+        })
+        .sum()
+}
+
+/// Process-wide gross exposure in GBP across every account: marked positions
+/// plus unfilled buy-order notional so stacked working entries cannot exceed
+/// the shared £1,000 gross ceiling.
+#[must_use]
+pub fn process_open_exposure_gbp(
+    brokers: &[&PaperFillBroker],
+    last_prices: &HashMap<String, Decimal>,
+    fx: &GbpFxRates,
+) -> Decimal {
+    let mut total: Decimal = brokers
+        .iter()
+        .map(|b| open_exposure_gbp(b, last_prices, fx))
+        .sum();
+    for broker in brokers {
+        if let Ok(orders) = crate::broker::Broker::open_orders(*broker) {
+            for order in orders {
+                if order.side != crate::signal::Side::Buy {
+                    continue;
+                }
+                let remaining = (order.quantity - order.filled_quantity).max(Decimal::ZERO);
+                if remaining <= Decimal::ZERO {
+                    continue;
+                }
+                let Some(price) = order
+                    .limit_price
+                    .or_else(|| last_prices.get(&order.symbol).copied())
+                else {
+                    continue;
+                };
+                let fxr = Symbol::parse(&order.symbol)
+                    .map(|sym| fx.gbp_per_quote_unit(&sym))
+                    .unwrap_or(Decimal::ONE);
+                total += remaining * price * fxr;
+            }
+        }
+    }
+    total
 }
 
 /// Route one strategy intent to the paper broker and record the outcome in
@@ -244,6 +308,7 @@ fn submit_intent_to_paper(
                 audit,
             );
             let _ = ledger.save_risk_state(acct, rm);
+            persist_strategy_states(ledger, acct, strat);
             true
         }
         Err(reason) => {
@@ -251,6 +316,7 @@ fn submit_intent_to_paper(
             tracing::info!(trace_id = trace_id, account = acct, reason = %reason, "intent rejected");
             let _ = ledger.record_risk_rejection(&intent.intent_id, "risk_or_kill_switch", &reason);
             let _ = ledger.save_risk_state(acct, rm);
+            persist_strategy_states(ledger, acct, strat);
             false
         }
     }
@@ -314,6 +380,7 @@ pub fn force_flatten_account(
             submitted += 1;
         }
     }
+    persist_strategy_states(ledger, acct, strat);
     submitted
 }
 
@@ -324,6 +391,7 @@ pub async fn run_daemon_until_shutdown(
 ) -> Result<(), String> {
     let _ = validate_env_mode().map_err(|e| e.to_string())?;
     init_json_tracing();
+    let _db_lease = LedgerLease::try_acquire(&cfg.db_path).map_err(|e| e.to_string())?;
 
     let (limits, allowlist_rel) =
         load_risk_limits_yaml(&cfg.risk_config_path).map_err(|e| e.to_string())?;
@@ -371,6 +439,15 @@ pub async fn run_daemon_until_shutdown(
         ..DailyControlsConfig::default()
     };
 
+    let mut strat_a = TrendBreakoutStrategy::new_with_fx(
+        crate::strategy::trend_breakout::TrendBreakoutConfig::default(),
+        fx.clone(),
+    );
+    let mut strat_b = RangeMeanReversionStrategy::new_with_fx(
+        crate::strategy::range_mean_reversion::RangeMeanReversionConfig::default(),
+        fx.clone(),
+    );
+
     let broker_a = Arc::new(PaperFillBroker::new_for_account(
         "strategy_a",
         &cfg.venue,
@@ -397,8 +474,11 @@ pub async fn run_daemon_until_shutdown(
         broker_b.register_instrument(meta);
     }
 
+    let shared_order_budget = Arc::new(SharedOrderBudget::new());
     let mut rm_a = RiskManager::new(limits, controls, today);
     let mut rm_b = RiskManager::new(limits, controls, today);
+    rm_a.attach_shared_order_budget(Arc::clone(&shared_order_budget));
+    rm_b.attach_shared_order_budget(Arc::clone(&shared_order_budget));
     let mut kill_switch;
 
     {
@@ -451,6 +531,19 @@ pub async fn run_daemon_until_shutdown(
             .map_err(|e| e.to_string())?;
         l.load_risk_state("strategy_b", &mut rm_b)
             .map_err(|e| e.to_string())?;
+        let seed_date = rm_a.current_utc_date.max(rm_b.current_utc_date);
+        let seeded_orders = rm_a.orders_today.max(rm_b.orders_today);
+        shared_order_budget.seed(seed_date, seeded_orders);
+        rm_a.orders_today = seeded_orders;
+        rm_b.orders_today = seeded_orders;
+        let states_a = l
+            .load_strategy_states("strategy_a")
+            .map_err(|e| e.to_string())?;
+        let states_b = l
+            .load_strategy_states("strategy_b")
+            .map_err(|e| e.to_string())?;
+        strat_a.rehydrate_symbol_states(states_a);
+        strat_b.rehydrate_symbol_states(states_b);
     }
 
     let registry = AdapterRegistry::with_builtin();
@@ -544,14 +637,6 @@ pub async fn run_daemon_until_shutdown(
         None
     };
 
-    let mut strat_a = TrendBreakoutStrategy::new_with_fx(
-        crate::strategy::trend_breakout::TrendBreakoutConfig::default(),
-        fx.clone(),
-    );
-    let mut strat_b = RangeMeanReversionStrategy::new_with_fx(
-        crate::strategy::range_mean_reversion::RangeMeanReversionConfig::default(),
-        fx.clone(),
-    );
     // Regime is judged per symbol: one router and one spread sample each.
     let mut routers: HashMap<Symbol, RegimeRouter> = HashMap::new();
     let mut spreads: HashMap<Symbol, Decimal> = HashMap::new();
@@ -596,13 +681,8 @@ pub async fn run_daemon_until_shutdown(
                             rm_b.set_feed_stale(120, &mut audit, &now_s);
                         }
                         FeedStatus::Disconnected => {
-                            let was_engaged = kill_switch.is_engaged();
                             rm_a.record_error(&mut kill_switch, &mut audit, &now_s);
                             rm_b.record_error(&mut kill_switch, &mut audit, &now_s);
-                            if !was_engaged && kill_switch.is_engaged() {
-                                let l = ledger.lock().await;
-                                let _ = l.record_kill_switch(&kill_switch, "risk_manager", &mut audit);
-                            }
                         }
                         FeedStatus::Connected => {
                             rm_a.record_success();
@@ -615,7 +695,6 @@ pub async fn run_daemon_until_shutdown(
                     let l = ledger.lock().await;
                     let _ = l.save_risk_state("strategy_a", &rm_a);
                     let _ = l.save_risk_state("strategy_b", &rm_b);
-                    continue;
                 }
 
                 // Process fills for both independent £1,000 accounts.
@@ -624,15 +703,30 @@ pub async fn run_daemon_until_shutdown(
                     ("strategy_b", &broker_b, &mut strat_b as &mut dyn Strategy),
                 ] {
                     let fills = brk.on_market_event(&ev);
+                    let cancels = brk.take_cancelled_orders();
+                    if fills.is_empty() && cancels.is_empty() {
+                        continue;
+                    }
+                    let l = ledger.lock().await;
                     for f in fills {
                         tracing::info!(trace_id = %trace_id, account = acct, fill_id = %f.fill_id, price = %f.price, qty = %f.quantity, "paper fill");
                         let pos = brk.position_qty(&f.symbol);
                         if let Ok(sym) = Symbol::parse(&f.symbol) {
                             strat.on_fill(&sym, f.side, f.price, pos);
                         }
-                        let l = ledger.lock().await;
                         let _ = l.record_fill_idempotent(acct, &f, &mut audit);
                     }
+                    for c in cancels {
+                        if let Ok(sym) = Symbol::parse(&c.symbol) {
+                            let kind = match c.side {
+                                crate::signal::Side::Buy => crate::strategy::IntentKind::EnterLong,
+                                crate::signal::Side::Sell => crate::strategy::IntentKind::ExitLong,
+                            };
+                            strat.on_cancel(&sym, kind);
+                        }
+                        let _ = l.record_order_cancelled(&c.broker_order_id);
+                    }
+                    persist_strategy_states(&l, acct, &*strat);
                 }
 
                 match &ev {
@@ -699,15 +793,7 @@ pub async fn run_daemon_until_shutdown(
                             &mut strat_b as &mut dyn Strategy,
                         ),
                     ] {
-                        let open_exp: Decimal = last_prices
-                            .iter()
-                            .map(|(s, p)| {
-                                let fxr = Symbol::parse(s)
-                                    .map(|sym| fx.gbp_per_quote_unit(&sym))
-                                    .unwrap_or(Decimal::ONE);
-                                brk.position_qty(s) * *p * fxr
-                            })
-                            .sum();
+                        let open_exp = open_exposure_gbp(brk.as_ref(), &last_prices, &fx);
                         let equity = brk.quote_cash() + open_exp;
                         rm.on_utc_date(tick_ts.date_naive(), equity);
                         rm.update_equity(
@@ -718,6 +804,11 @@ pub async fn run_daemon_until_shutdown(
                         );
                         let pos = brk.position_qty(tick_sym.as_str());
                         if let Some(intent) = strat.on_tick(&tick_sym, tick_px, pos, tick_ts) {
+                            let process_open_exp = process_open_exposure_gbp(
+                                &[broker_a.as_ref(), broker_b.as_ref()],
+                                &last_prices,
+                                &fx,
+                            );
                             // Protective exits are risk-reducing and bypass the
                             // meta filter; the kill switch never blocks them.
                             let l = ledger.lock().await;
@@ -733,7 +824,7 @@ pub async fn run_daemon_until_shutdown(
                                 &mut audit,
                                 &fx,
                                 rt_cost_bps,
-                                open_exp,
+                                process_open_exp,
                                 tick_px,
                                 &trace_id,
                             );
@@ -762,15 +853,7 @@ pub async fn run_daemon_until_shutdown(
                         ("strategy_a", &broker_a, &mut rm_a, &mut strat_a as &mut dyn Strategy),
                         ("strategy_b", &broker_b, &mut rm_b, &mut strat_b as &mut dyn Strategy),
                     ] {
-                        let open_exp: Decimal = last_prices
-                            .iter()
-                            .map(|(s, p)| {
-                                let fxr = Symbol::parse(s)
-                                    .map(|sym| fx.gbp_per_quote_unit(&sym))
-                                    .unwrap_or(Decimal::ONE);
-                                brk.position_qty(s) * *p * fxr
-                            })
-                            .sum();
+                        let open_exp = open_exposure_gbp(brk.as_ref(), &last_prices, &fx);
                         let equity = brk.quote_cash() + open_exp;
                         rm.on_utc_date(c_date, equity);
                         rm.update_equity(
@@ -835,6 +918,11 @@ pub async fn run_daemon_until_shutdown(
                             }
 
                             if !vetoed && intent.quantity > Decimal::ZERO {
+                                let process_open_exp = process_open_exposure_gbp(
+                                    &[broker_a.as_ref(), broker_b.as_ref()],
+                                    &last_prices,
+                                    &fx,
+                                );
                                 let l = ledger.lock().await;
                                 submit_intent_to_paper(
                                     &intent,
@@ -848,7 +936,7 @@ pub async fn run_daemon_until_shutdown(
                                     &mut audit,
                                     &fx,
                                     rt_cost_bps,
-                                    open_exp,
+                                    process_open_exp,
                                     candle.close,
                                     &trace_id,
                                 );
@@ -856,6 +944,8 @@ pub async fn run_daemon_until_shutdown(
                                 strat.on_reject(&intent.symbol, intent.kind);
                             }
                         }
+                        let l = ledger.lock().await;
+                        persist_strategy_states(&l, acct, &*strat);
                     }
                 }
 
@@ -903,6 +993,7 @@ pub async fn run_daemon_until_shutdown(
                                 "kill switch engaged; force-flattened open longs"
                             );
                         }
+                        persist_strategy_states(&l, acct, &*strat);
                     }
                 }
             }
@@ -912,22 +1003,15 @@ pub async fn run_daemon_until_shutdown(
     // Flush final snapshots, daily_stats, and optional JSON/Markdown report on shutdown.
     {
         let l = ledger.lock().await;
-        for (acct, brk, rm) in [
-            ("strategy_a", &broker_a, &rm_a),
-            ("strategy_b", &broker_b, &rm_b),
+        for (acct, brk, rm, strat) in [
+            ("strategy_a", &broker_a, &rm_a, &strat_a as &dyn Strategy),
+            ("strategy_b", &broker_b, &rm_b, &strat_b as &dyn Strategy),
         ] {
-            let open_exp: Decimal = last_prices
-                .iter()
-                .map(|(s, p)| {
-                    let fxr = Symbol::parse(s)
-                        .map(|sym| fx.gbp_per_quote_unit(&sym))
-                        .unwrap_or(Decimal::ONE);
-                    brk.position_qty(s) * *p * fxr
-                })
-                .sum();
+            let open_exp = open_exposure_gbp(brk.as_ref(), &last_prices, &fx);
             let eq = brk.quote_cash() + open_exp;
             let _ = l.record_equity_snapshot(acct, eq);
             let _ = l.save_risk_state(acct, rm);
+            persist_strategy_states(&l, acct, strat);
             // Daily stats measure from the day's opening equity, not the
             // original funded stake; a day that opened above the stake can be red.
             let day_open = if rm.day_open_equity_gbp > Decimal::ZERO {

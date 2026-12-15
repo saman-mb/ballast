@@ -12,14 +12,14 @@ fn fresh_db_starts_with_engaged_kill_switch_and_current_schema() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("ballast.sqlite");
     let ledger = PaperLedger::open(&db_path).unwrap();
-    assert_eq!(ledger.schema_version().unwrap(), 3);
+    assert_eq!(ledger.schema_version().unwrap(), 4);
 
     let recovered = ledger.recover().unwrap();
     assert!(recovered.kill_switch.is_engaged());
 }
 
 #[test]
-fn v1_database_migrates_to_v2_and_future_version_fails_closed() {
+fn v1_database_migrates_to_current_schema_and_future_version_fails_closed() {
     let dir = tempdir().unwrap();
     let v1_path = dir.path().join("v1.sqlite");
     {
@@ -34,7 +34,7 @@ fn v1_database_migrates_to_v2_and_future_version_fails_closed() {
         .unwrap();
     }
     let migrated = PaperLedger::open(&v1_path).unwrap();
-    assert_eq!(migrated.schema_version().unwrap(), 3);
+    assert_eq!(migrated.schema_version().unwrap(), 4);
 
     let future_path = dir.path().join("future.sqlite");
     {
@@ -45,7 +45,7 @@ fn v1_database_migrates_to_v2_and_future_version_fails_closed() {
 }
 
 #[test]
-fn v2_database_migrates_to_v3_and_day_open_equity_roundtrips() {
+fn v2_database_migrates_to_current_schema_and_day_open_equity_roundtrips() {
     use ballast_engine::risk::{DailyControlsConfig, RiskManager};
     use ballast_engine::RiskLimits;
     use chrono::NaiveDate;
@@ -89,7 +89,7 @@ fn v2_database_migrates_to_v3_and_day_open_equity_roundtrips() {
         .unwrap();
     }
     let ledger = PaperLedger::open(&v2_path).unwrap();
-    assert_eq!(ledger.schema_version().unwrap(), 3);
+    assert_eq!(ledger.schema_version().unwrap(), 4);
     ledger
         .ensure_account("strategy_a", Decimal::new(1000, 0))
         .unwrap();
@@ -366,4 +366,74 @@ fn ledger_partial_fills_tables_and_dual_account_partitioning() {
     assert_eq!(hist.len(), 1);
     let rep = compute_report(&day, &hist);
     assert_eq!(rep.net_pnl_gbp, Decimal::new(8, 0));
+}
+
+#[test]
+fn strategy_state_roundtrips_per_account_and_migrates_v3_to_v4() {
+    use ballast_engine::strategy::SymbolTradeState;
+    use ballast_engine::Symbol;
+
+    let dir = tempdir().unwrap();
+    let v3_path = dir.path().join("v3.sqlite");
+    {
+        let conn = Connection::open(&v3_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA user_version = 3;
+             CREATE TABLE kill_switch_events (
+               event_id TEXT PRIMARY KEY,
+               occurred_at_utc TEXT NOT NULL,
+               engaged INTEGER NOT NULL,
+               reason TEXT NOT NULL,
+               actor TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+    }
+    let ledger = PaperLedger::open(&v3_path).unwrap();
+    assert_eq!(ledger.schema_version().unwrap(), 4);
+
+    let btc = Symbol::parse("BTC/GBP").unwrap();
+    let state_a = SymbolTradeState {
+        entry_price: Some(Decimal::new(50_000, 0)),
+        peak_since_entry: Some(Decimal::new(51_000, 0)),
+        pending_entry: false,
+        pending_exit: true,
+        bars_held: 7,
+    };
+    let state_b = SymbolTradeState {
+        entry_price: None,
+        peak_since_entry: None,
+        pending_entry: true,
+        pending_exit: false,
+        bars_held: 0,
+    };
+    ledger
+        .save_strategy_state("strategy_a", btc.as_str(), &state_a)
+        .unwrap();
+    ledger
+        .save_strategy_state("strategy_b", btc.as_str(), &state_b)
+        .unwrap();
+
+    let loaded_a = ledger.load_strategy_states("strategy_a").unwrap();
+    assert_eq!(loaded_a.len(), 1);
+    assert_eq!(loaded_a[0].0, btc);
+    assert_eq!(loaded_a[0].1, state_a);
+
+    let loaded_b = ledger.load_strategy_states("strategy_b").unwrap();
+    assert_eq!(loaded_b.len(), 1);
+    assert_eq!(loaded_b[0].1, state_b);
+
+    // Upsert replaces the stored state for the same (account, symbol).
+    let updated = SymbolTradeState {
+        entry_price: Some(Decimal::new(49_500, 0)),
+        peak_since_entry: Some(Decimal::new(50_500, 0)),
+        pending_entry: false,
+        pending_exit: false,
+        bars_held: 9,
+    };
+    ledger
+        .save_strategy_state("strategy_a", btc.as_str(), &updated)
+        .unwrap();
+    let loaded_a = ledger.load_strategy_states("strategy_a").unwrap();
+    assert_eq!(loaded_a[0].1, updated);
 }

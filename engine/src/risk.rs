@@ -5,6 +5,7 @@
 //! when they land exactly on the cap.
 
 use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
 
 /// Canonical liquid pairs used until an allowlist file loader exists.
 pub const EXAMPLE_LIQUID_CRYPTO: &[&str] = &["BTC/USD", "ETH/USD", "BTC/GBP", "ETH/GBP", "SOL/USD"];
@@ -155,6 +156,78 @@ impl Default for DailyControlsConfig {
     }
 }
 
+/// Process-wide order-rate counters shared by every account's [`RiskManager`].
+///
+/// A daemon with two strategy accounts attaches both managers to one budget so
+/// per-minute and per-day entry caps apply to the combined process, not twice.
+#[derive(Debug)]
+pub struct SharedOrderBudget {
+    inner: Mutex<SharedOrderBudgetState>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SharedOrderBudgetState {
+    utc_date: Option<chrono::NaiveDate>,
+    orders_today: u32,
+    orders_this_minute: u32,
+    last_order_minute: i64,
+}
+
+impl Default for SharedOrderBudget {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SharedOrderBudget {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(SharedOrderBudgetState {
+                utc_date: None,
+                orders_today: 0,
+                orders_this_minute: 0,
+                last_order_minute: -1,
+            }),
+        }
+    }
+
+    /// Seed the persisted daily order count after a restart.
+    pub fn seed(&self, utc_date: chrono::NaiveDate, orders_today: u32) {
+        let mut st = self.lock_state();
+        match st.utc_date {
+            Some(existing) if existing > utc_date => {}
+            Some(existing) if existing == utc_date => {
+                st.orders_today = st.orders_today.max(orders_today);
+            }
+            _ => {
+                st.utc_date = Some(utc_date);
+                st.orders_today = orders_today;
+                st.orders_this_minute = 0;
+                st.last_order_minute = -1;
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn orders_today(&self) -> u32 {
+        self.lock_state().orders_today
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, SharedOrderBudgetState> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn roll_to_date(st: &mut SharedOrderBudgetState, date: chrono::NaiveDate) {
+        if st.utc_date.is_none_or(|existing| date > existing) {
+            st.utc_date = Some(date);
+            st.orders_today = 0;
+            st.orders_this_minute = 0;
+            st.last_order_minute = -1;
+        }
+    }
+}
+
 /// Stateful Risk Manager v2 enforcing daily loss halts, profit locks,
 /// stale-feed circuit breaker, error-streak halt, order-rate caps, and cost gate.
 #[derive(Debug, Clone)]
@@ -175,6 +248,7 @@ pub struct RiskManager {
     pub orders_today: u32,
     pub orders_this_minute: u32,
     pub last_order_minute: i64,
+    shared_order_budget: Option<Arc<SharedOrderBudget>>,
 }
 
 impl RiskManager {
@@ -202,7 +276,21 @@ impl RiskManager {
             orders_today: 0,
             orders_this_minute: 0,
             last_order_minute: -1,
+            shared_order_budget: None,
         }
+    }
+
+    /// Attach a process-wide order-rate budget shared across accounts.
+    pub fn attach_shared_order_budget(&mut self, budget: Arc<SharedOrderBudget>) {
+        self.shared_order_budget = Some(budget);
+    }
+
+    /// Effective daily order count (shared process-wide budget when attached).
+    #[must_use]
+    pub fn effective_orders_today(&self) -> u32 {
+        self.shared_order_budget
+            .as_ref()
+            .map_or(self.orders_today, |b| b.orders_today())
     }
 
     /// Roll over to a new UTC date. `day_open_equity_gbp` is the equity mark at
@@ -225,6 +313,13 @@ impl RiskManager {
             self.max_intraday_drawdown_bps = 0;
             self.orders_today = 0;
             self.orders_this_minute = 0;
+            if let Some(budget) = &self.shared_order_budget {
+                let mut st = budget.lock_state();
+                SharedOrderBudget::roll_to_date(&mut st, new_date);
+                self.orders_today = st.orders_today;
+                self.orders_this_minute = st.orders_this_minute;
+                self.last_order_minute = st.last_order_minute;
+            }
         }
     }
 
@@ -344,6 +439,32 @@ impl RiskManager {
             || self.stale_feed_halted
         {
             return Err("new entries halted by daily consistency controls");
+        }
+        if let Some(budget) = self.shared_order_budget.clone() {
+            let mut st = budget.lock_state();
+            SharedOrderBudget::roll_to_date(&mut st, self.current_utc_date);
+            if unix_minute != st.last_order_minute {
+                st.last_order_minute = unix_minute;
+                st.orders_this_minute = 0;
+            }
+            if st.orders_this_minute >= self.controls.max_orders_per_minute
+                || st.orders_today >= self.controls.max_orders_per_day
+            {
+                return Err("order rate cap exceeded");
+            }
+            assess(&self.limits, snapshot).map_err(|e| match e {
+                RiskReject::DailyDrawdown => {
+                    self.daily_loss_halted = true;
+                    "daily drawdown is at or beyond the kill threshold"
+                }
+                _ => "risk ceiling breach",
+            })?;
+            st.orders_this_minute += 1;
+            st.orders_today += 1;
+            self.orders_this_minute = st.orders_this_minute;
+            self.orders_today = st.orders_today;
+            self.last_order_minute = st.last_order_minute;
+            return Ok(());
         }
         if unix_minute != self.last_order_minute {
             self.last_order_minute = unix_minute;

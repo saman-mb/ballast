@@ -249,6 +249,16 @@ pub struct WsTransportConfig {
     pub max_session_duration: Option<Duration>,
 }
 
+async fn send_status(events_tx: &mpsc::Sender<MarketEvent>, status: FeedStatus, detail: String) {
+    let _ = events_tx
+        .send(MarketEvent::Status {
+            timestamp: chrono::Utc::now(),
+            status,
+            detail,
+        })
+        .await;
+}
+
 /// Drives a public WebSocket connection with automatic reconnect, resubscribe,
 /// staleness detection, malformed-frame isolation, and book-resync gating.
 pub async fn run_public_ws_loop(
@@ -258,6 +268,7 @@ pub async fn run_public_ws_loop(
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) {
     let mut attempt: u32 = 0;
+    let mut sessions: u32 = 0;
 
     loop {
         if *shutdown_rx.borrow() {
@@ -267,15 +278,18 @@ pub async fn run_public_ws_loop(
         match connect_async(&config.url).await {
             Ok((ws_stream, _)) => {
                 attempt = 0;
-                let _ = events_tx
-                    .send(MarketEvent::Status {
-                        timestamp: chrono::Utc::now(),
-                        status: FeedStatus::Connected,
-                        detail: format!("connected to {}", config.url),
-                    })
-                    .await;
-
+                let first_session = sessions == 0;
+                sessions = sessions.saturating_add(1);
                 let (mut write, mut read) = ws_stream.split();
+                let mut session_connected = first_session;
+                if first_session {
+                    send_status(
+                        &events_tx,
+                        FeedStatus::Connected,
+                        format!("connected to {}", config.url),
+                    )
+                    .await;
+                }
                 let mut sub_ok = true;
                 for frame in &config.subscribe_frames {
                     if write
@@ -337,6 +351,15 @@ pub async fn run_public_ws_loop(
                                         watchdog.record_inbound();
                                         match adapter.parse_ws_message(&text) {
                                             Ok(events) => {
+                                                if !session_connected {
+                                                    send_status(
+                                                        &events_tx,
+                                                        FeedStatus::Connected,
+                                                        format!("connected to {}", config.url),
+                                                    )
+                                                    .await;
+                                                    session_connected = true;
+                                                }
                                                 for ev in events {
                                                     match &ev {
                                                         MarketEvent::BookSnapshot { .. } => {
@@ -382,12 +405,30 @@ pub async fn run_public_ws_loop(
                                     }
                                     Some(Ok(Message::Ping(payload))) => {
                                         watchdog.record_inbound();
+                                        if !session_connected {
+                                            send_status(
+                                                &events_tx,
+                                                FeedStatus::Connected,
+                                                format!("connected to {}", config.url),
+                                            )
+                                            .await;
+                                            session_connected = true;
+                                        }
                                         if write.send(Message::Pong(payload)).await.is_err() {
                                             break;
                                         }
                                     }
                                     Some(Ok(Message::Pong(_))) => {
                                         watchdog.record_inbound();
+                                        if !session_connected {
+                                            send_status(
+                                                &events_tx,
+                                                FeedStatus::Connected,
+                                                format!("connected to {}", config.url),
+                                            )
+                                            .await;
+                                            session_connected = true;
+                                        }
                                     }
                                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
                                         break;
@@ -406,6 +447,12 @@ pub async fn run_public_ws_loop(
             }
         }
 
+        send_status(
+            &events_tx,
+            FeedStatus::Disconnected,
+            format!("feed disconnected; reconnecting attempt={attempt}"),
+        )
+        .await;
         let _ = events_tx
             .send(MarketEvent::Status {
                 timestamp: chrono::Utc::now(),

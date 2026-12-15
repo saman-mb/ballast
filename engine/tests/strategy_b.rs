@@ -298,3 +298,99 @@ fn strategy_b_intra_bar_hard_stop_exits_without_waiting_for_the_close() {
         .is_none());
     assert!(s.has_pending_exit(&sym));
 }
+
+#[test]
+fn strategy_b_rehydrated_state_keeps_hard_and_time_stops_without_warmup() {
+    use ballast_engine::strategy::SymbolTradeState;
+
+    let sym = Symbol::parse("BTC/GBP").unwrap();
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+    let base_state = SymbolTradeState {
+        entry_price: Some(Decimal::new(50_000, 0)),
+        peak_since_entry: None,
+        pending_entry: false,
+        pending_exit: false,
+        bars_held: 5,
+    };
+    let mut s = RangeMeanReversionStrategy::new(RangeMeanReversionConfig::default());
+    s.rehydrate_symbol_states(vec![(sym.clone(), base_state.clone())]);
+    assert_eq!(s.symbol_states().len(), 1);
+    assert_eq!(
+        s.symbol_state(&sym).unwrap().entry_price,
+        Some(Decimal::new(50_000, 0))
+    );
+    assert_eq!(s.symbol_state(&sym).unwrap().bars_held, 5);
+
+    let below_stop = ClosedCandle {
+        symbol: sym.clone(),
+        interval: CandleInterval::M5,
+        open_time: t0,
+        close_time: t0 + Duration::minutes(5),
+        open: Decimal::new(49_000, 0),
+        high: Decimal::new(49_100, 0),
+        low: Decimal::new(48_000, 0),
+        close: Decimal::new(48_400, 0),
+        volume: Decimal::ONE,
+    };
+    let intent = s
+        .on_closed_candle(
+            &below_stop,
+            Regime::Range,
+            Decimal::new(1, 2),
+            Decimal::new(1000, 0),
+        )
+        .expect("rehydrated hard stop must exit on the first post-restart candle");
+    assert_eq!(intent.kind, IntentKind::ExitLong);
+
+    let above_stop = ClosedCandle {
+        open_time: t0 + Duration::minutes(5),
+        close_time: t0 + Duration::minutes(10),
+        open: Decimal::new(49_600, 0),
+        high: Decimal::new(49_800, 0),
+        low: Decimal::new(49_500, 0),
+        close: Decimal::new(49_700, 0),
+        ..below_stop.clone()
+    };
+    let mut s2 = RangeMeanReversionStrategy::new(RangeMeanReversionConfig::default());
+    s2.rehydrate_symbol_states(vec![(sym.clone(), base_state.clone())]);
+    assert!(s2
+        .on_closed_candle(
+            &above_stop,
+            Regime::Range,
+            Decimal::new(1, 2),
+            Decimal::new(1000, 0),
+        )
+        .is_none());
+
+    let aged_state = SymbolTradeState {
+        bars_held: 17,
+        ..base_state.clone()
+    };
+    let mut s3 = RangeMeanReversionStrategy::new(RangeMeanReversionConfig::default());
+    s3.rehydrate_symbol_states(vec![(sym.clone(), aged_state)]);
+    let time_exit = s3
+        .on_closed_candle(
+            &above_stop,
+            Regime::Range,
+            Decimal::new(1, 2),
+            Decimal::new(1000, 0),
+        )
+        .expect("time stop must survive restart");
+    assert_eq!(time_exit.kind, IntentKind::ExitLong);
+
+    let pending_state = SymbolTradeState {
+        pending_exit: true,
+        ..base_state
+    };
+    let mut s4 = RangeMeanReversionStrategy::new(RangeMeanReversionConfig::default());
+    s4.rehydrate_symbol_states(vec![(sym.clone(), pending_state)]);
+    assert!(s4.has_pending_exit(&sym));
+    assert!(s4
+        .on_tick(
+            &sym,
+            Decimal::new(47_000, 0),
+            Decimal::new(1, 2),
+            t0 + Duration::minutes(10)
+        )
+        .is_none());
+}

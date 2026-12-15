@@ -37,7 +37,7 @@ pub use domain::{BookLevel, CandleInterval, FeedStatus, InstrumentMeta, MarketEv
 pub use fx::GbpFxRates;
 pub use kill_switch::{KillSwitch, KillSwitchError};
 pub use ledger::{LedgerError, PaperLedger, RecoveredState};
-pub use paper_broker::{PaperFill, PaperFillBroker, VenueFeeSchedule};
+pub use paper_broker::{CancelledOrder, PaperFill, PaperFillBroker, VenueFeeSchedule};
 pub use risk::{assess, Allowlist, ExposureSnapshot, RiskLimits, RiskReject};
 pub use signal::{validate_exit_signal, validate_signal, Side, Signal, SignalReject, Venue};
 

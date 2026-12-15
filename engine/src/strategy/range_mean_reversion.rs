@@ -155,6 +155,19 @@ impl Strategy for RangeMeanReversionStrategy {
         self.states.entry(symbol.clone()).or_default().pending_exit = true;
     }
 
+    fn symbol_states(&self) -> Vec<(Symbol, SymbolTradeState)> {
+        self.states
+            .iter()
+            .map(|(symbol, state)| (symbol.clone(), state.clone()))
+            .collect()
+    }
+
+    fn rehydrate_symbol_states(&mut self, states: Vec<(Symbol, SymbolTradeState)>) {
+        for (symbol, state) in states {
+            self.states.insert(symbol, state);
+        }
+    }
+
     /// Intra-bar hard-stop protection: a tick through the hard stop inside an
     /// open bar emits a marketable exit instead of waiting for the close.
     fn on_tick(
@@ -208,20 +221,25 @@ impl Strategy for RangeMeanReversionStrategy {
             .entry((candle.symbol.clone(), candle.interval))
             .or_default();
         closes.push(candle.close);
-        let bb = bollinger(closes, self.config.bb_period, self.config.bb_std)?;
-        let z = z_score(closes, self.config.bb_period)?;
-        let r = rsi(closes, self.config.rsi_period)?;
+        let bb = bollinger(closes, self.config.bb_period, self.config.bb_std);
+        let z = z_score(closes, self.config.bb_period);
+        let r = rsi(closes, self.config.rsi_period);
 
         let state = self.states.entry(candle.symbol.clone()).or_default();
+        // Open-position stops run before indicator warmup so a rehydrated
+        // entry keeps its hard/time stops immediately after restart.
         if position_qty > Decimal::ZERO {
             state.bars_held += 1;
-            let hard_stop = state.entry_price.map_or(Decimal::ZERO, |e| {
-                e * (Decimal::ONE - self.config.hard_stop_pct)
-            });
+            let hard_stop = state
+                .entry_price
+                .map(|e| e * (Decimal::ONE - self.config.hard_stop_pct));
+            let revert_exit = bb
+                .as_ref()
+                .zip(z)
+                .is_some_and(|(bb, z)| candle.close >= bb.mid || z >= Decimal::ZERO);
             if !state.pending_exit
-                && (candle.close >= bb.mid
-                    || z >= Decimal::ZERO
-                    || candle.close <= hard_stop
+                && (revert_exit
+                    || hard_stop.is_some_and(|stop| candle.close <= stop)
                     || state.bars_held >= self.config.max_hold_bars)
             {
                 self.seq += 1;
@@ -243,6 +261,9 @@ impl Strategy for RangeMeanReversionStrategy {
             return None;
         }
 
+        let bb = bb?;
+        let z = z?;
+        let r = r?;
         if state.pending_entry || regime != Regime::Range || candle.close <= Decimal::ZERO {
             return None;
         }
