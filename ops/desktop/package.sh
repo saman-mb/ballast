@@ -47,8 +47,9 @@ PLIST
     plutil -lint "$app/Contents/Info.plist"
     for binary in "$app/Contents/MacOS/"*; do
         lipo "$binary" -verify_arch "$arch"
-        codesign --force --sign - "$binary"
     done
+    # Intel linkers can leave helpers unsigned. Seal nested code before the main app.
+    codesign --force --sign - "$app/Contents/MacOS/ballast-engine"
     codesign --force --sign - "$app"
     codesign --verify --strict --deep "$app"
     local archive="Ballast-$version-macos-$arch.zip"
