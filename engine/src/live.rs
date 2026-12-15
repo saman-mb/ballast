@@ -6,6 +6,7 @@
 //! routing stays disabled until a separately reviewed change wires an
 //! authenticated live broker and flips `enforce_scaffold_mode`.
 
+pub mod coinbase;
 pub mod kraken;
 
 use crate::config::TradingMode;

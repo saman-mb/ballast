@@ -46,6 +46,18 @@ The allowlist in `config/allowlist.example.yaml` is the same five pairs on both 
 - Kill-switch engage calls Kraken `CancelAll` before refusing new submits. `cancel` maps to `CancelOrder`; the adapter adds no withdraw, transfer, or key-export method.
 - Symbols are translated between canonical `BASE/QUOTE` and Kraken native names (`BTC/USD` to `XBT/USD`), sells are limited to reducing an open long, and fee tiers and order quantities stay decimal text.
 
+### Coinbase Advanced live execution adapter
+
+`engine/src/live/coinbase.rs` holds the Coinbase Advanced Trade spot execution adapter behind the live credential boundary in `engine/src/live.rs`. It constructs only from a `LiveAuthorization` produced by a passing live preflight, starts with the kill switch engaged, and is not wired into the paper daemon. Live routing remains refused by `enforce_scaffold_mode(TradingMode::Live)`.
+
+- The key is the trade-only credential item labeled `coinbase-advanced-trade-only`: a CDP API key id plus an ECDSA P-256 private key loaded only by the engine. Each REST call and each private user WebSocket connection mints a new short-lived ES256 JWT with `kid` set to the key id, a random `nonce`, `sub`, `iss`, `nbf`/`exp`, and a `uri` binding the HTTP method, host, path, and query. Keys, JWTs, and signatures have redacted `Debug` output and are never logged or persisted.
+- The authenticated user WebSocket subscribes to the `user` channel with the JWT, reconnects with a fresh JWT before expiry, and drops in-memory JWT material on refresh, disconnect, and shutdown.
+- Startup reconciliation compares venue open orders and balances with the SQLite ledger. Matching open orders are adopted once by `client_order_id`; an unexplained mismatch engages the kill switch (cancel-all) and sends no corrective order.
+- Kill-switch engage cancels all open Coinbase orders via `orders/batch_cancel` before refusing new submits. `cancel` maps to `orders/batch_cancel`; the adapter adds no withdraw, transfer, or key-export method.
+- Symbols translate between canonical `BASE/QUOTE` and Coinbase native `BASE-QUOTE` (`BTC/USD` to `BTC-USD`), sells are limited to reducing an open long, and prices, quantities, and fees stay decimal text.
+
+This adapter is spot and long-only on Coinbase. It does not trade on Binance; Binance remains data and paper only for UK users.
+
 ## Binance (UK data & paper venue only)
 
 Binance is registered solely as a **public market-data and paper-fill venue** for UK operators, using `data-api.binance.vision` and `data-stream.binance.vision` only. It advertises `has_gbp_pairs = false` (`QuotePolicy::UsdtOnly`), emits canonical `BASE/USDT` symbols, and has no private endpoints or live order routing in Phase 1.
