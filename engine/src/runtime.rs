@@ -1140,6 +1140,7 @@ pub async fn run_daemon_until_shutdown(
     let mut audit = MemoryAuditLog::new();
     let mut current_day = today;
     let started_at = Instant::now();
+    let mut last_event_at: Option<Instant> = None;
     let mut stale_feed_seconds: u64 = 0;
     let mut stale_alerted = false;
     let mut stuck_alerted = false;
@@ -1157,6 +1158,12 @@ pub async fn run_daemon_until_shutdown(
             }
             maybe_ev = ev_rx.recv() => {
                 let Some(ev) = maybe_ev else { break; };
+                let arrived_at = Instant::now();
+                let feed_latency_ms = last_event_at.replace(arrived_at).map_or(0, |previous| {
+                    u64::try_from(arrived_at.duration_since(previous).as_millis())
+                        .unwrap_or(u64::MAX)
+                });
+                health.set_feed_latency_ms(Some(feed_latency_ms));
                 let trace_id = uuid::Uuid::new_v4().to_string();
                 // A kill-switch engage during this event is recorded once and
                 // force-flattens open longs at the end of the event.
@@ -1459,6 +1466,12 @@ pub async fn run_daemon_until_shutdown(
                         .unwrap_or(Decimal::ZERO); // unknown spread is warmup, not illiquid
                     let router = routers.entry(candle.symbol.clone()).or_default();
                     let regime = router.update(adx_v, atr_v, spread_v, feed_stale);
+                    health.set_regimes(
+                        routers
+                            .iter()
+                            .map(|(symbol, router)| (symbol.as_str().to_owned(), router.current()))
+                            .collect(),
+                    );
                     let feature_indicators = feature_indicators_map(iv_bars);
 
                     let mut shadow_copies: HashMap<String, (Intent, FeatureSnapshotV1)> =

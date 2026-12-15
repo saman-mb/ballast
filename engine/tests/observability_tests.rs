@@ -85,6 +85,75 @@ async fn health_endpoint_reports_halt_stale_disconnected_and_stuck_always_paper(
     let _ = tx.send(true);
 }
 
+#[test]
+fn health_state_reports_optional_regimes_and_feed_latency_defaulting_to_empty_and_null() {
+    use ballast_engine::observability::HealthState;
+    use ballast_engine::regime::Regime;
+    use std::collections::BTreeMap;
+
+    let health = HealthState::new();
+    let v: serde_json::Value = serde_json::from_str(&health.render_body()).unwrap();
+    assert_eq!(v["status"], "ok");
+    assert_eq!(v["mode"], "paper");
+    assert_eq!(v["regimes"], serde_json::json!({}));
+    assert!(v["feed_latency_ms"].is_null());
+
+    let mut regimes = BTreeMap::new();
+    regimes.insert("BTC/GBP".to_owned(), Regime::Trend);
+    regimes.insert("ETH/GBP".to_owned(), Regime::Illiquid);
+    health.set_regimes(regimes);
+    health.set_feed_latency_ms(Some(42));
+    let v: serde_json::Value = serde_json::from_str(&health.render_body()).unwrap();
+    assert_eq!(v["regimes"]["BTC/GBP"], "trend");
+    assert_eq!(v["regimes"]["ETH/GBP"], "illiquid");
+    assert_eq!(v["feed_latency_ms"], 42);
+
+    // New fields remain present alongside halt/stale/stuck fields.
+    health.set_kill_switch(true, "drawdown halt");
+    let v: serde_json::Value = serde_json::from_str(&health.render_body()).unwrap();
+    assert_eq!(v["status"], "halt");
+    assert_eq!(v["reason"], "drawdown halt");
+    assert_eq!(v["kill_switch_engaged"], true);
+    assert_eq!(v["regimes"]["BTC/GBP"], "trend");
+    assert_eq!(v["feed_latency_ms"], 42);
+}
+
+#[tokio::test]
+async fn health_endpoint_serves_regimes_and_feed_latency() {
+    use ballast_engine::observability::{serve_health_endpoint_with_state, HealthState};
+    use ballast_engine::regime::Regime;
+    use std::collections::BTreeMap;
+
+    let cfg = ObservabilityConfig {
+        health_bind: "127.0.0.1:0".parse().unwrap(),
+        alert_webhook_url: None,
+    };
+    let health = HealthState::new();
+    let (tx, rx) = watch::channel(false);
+    let addr = serve_health_endpoint_with_state(cfg, rx, health.clone())
+        .await
+        .unwrap();
+    let url = format!("http://{addr}/health");
+
+    let body = reqwest::get(&url).await.unwrap().text().await.unwrap();
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["regimes"], serde_json::json!({}));
+    assert!(v["feed_latency_ms"].is_null());
+
+    let mut regimes = BTreeMap::new();
+    regimes.insert("BTC/GBP".to_owned(), Regime::Range);
+    regimes.insert("SOL/GBP".to_owned(), Regime::Stale);
+    health.set_regimes(regimes);
+    health.set_feed_latency_ms(Some(42));
+    let body = reqwest::get(&url).await.unwrap().text().await.unwrap();
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["mode"], "paper");
+    assert_eq!(v["regimes"]["BTC/GBP"], "range");
+    assert_eq!(v["regimes"]["SOL/GBP"], "stale");
+    assert_eq!(v["feed_latency_ms"], 42);
+    let _ = tx.send(true);
+}
+
 #[tokio::test]
 async fn configured_alert_webhook_posts_json_and_none_is_noop() {
     use ballast_engine::observability::send_alert;
