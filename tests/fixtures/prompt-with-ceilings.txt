@@ -1,0 +1,1 @@
+System prompt fixture that must be rejected: position ceiling 500.00 GBP, gross exposure 1000.00 GBP, daily drawdown 200 bps, allowlist BTC/USD ETH/USD BTC/GBP ETH/GBP SOL/USD.

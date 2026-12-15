@@ -1,9 +1,9 @@
--- Ballast audit & paper trading ledger (SQLite schema v4).
+-- Ballast audit & paper trading ledger (SQLite schema v7).
 -- The engine opens and migrates this database. Decimal amounts are TEXT so
 -- the log does not store binary floating point. Timestamps are UTC ISO-8601.
 
 PRAGMA foreign_keys = ON;
-PRAGMA user_version = 4;
+PRAGMA user_version = 7;
 
 CREATE TABLE signals (
   signal_id TEXT PRIMARY KEY,
@@ -156,6 +156,7 @@ CREATE TABLE daily_stats (
   fees_gbp TEXT NOT NULL,
   slippage_gbp TEXT NOT NULL,
   net_pnl_gbp TEXT NOT NULL,
+  estimated_api_cost_gbp TEXT NOT NULL DEFAULT '0',
   trade_count INTEGER NOT NULL,
   win_count INTEGER NOT NULL,
   max_intraday_drawdown_bps INTEGER NOT NULL,
@@ -172,11 +173,14 @@ CREATE TABLE setup_features (
   feature_id TEXT PRIMARY KEY,
   signal_id TEXT NOT NULL,
   account_id TEXT NOT NULL,
+  symbol TEXT,
   recorded_at_utc TEXT NOT NULL,
   feature_schema_version INTEGER NOT NULL,
   feature_snapshot_json TEXT NOT NULL,
   meta_filter_json TEXT,
-  outcome_net_bps TEXT
+  outcome_net_bps TEXT,
+  closed_at_utc TEXT,
+  net_pnl_gbp TEXT
 );
 
 CREATE TABLE strategy_state (
@@ -190,3 +194,39 @@ CREATE TABLE strategy_state (
   updated_at_utc TEXT NOT NULL,
   PRIMARY KEY (account_id, symbol)
 );
+
+CREATE TABLE api_costs (
+  utc_date TEXT NOT NULL,
+  account_id TEXT NOT NULL,
+  cost_label TEXT NOT NULL,
+  prompt_tokens INTEGER NOT NULL DEFAULT 0,
+  completion_tokens INTEGER NOT NULL DEFAULT 0,
+  estimated_cost_gbp TEXT NOT NULL,
+  updated_at_utc TEXT NOT NULL,
+  PRIMARY KEY (utc_date, account_id, cost_label)
+);
+
+CREATE INDEX idx_api_costs_account_date ON api_costs (account_id, utc_date);
+
+CREATE TABLE drift_samples (
+  sample_id TEXT PRIMARY KEY,
+  recorded_at_utc TEXT NOT NULL,
+  utc_date TEXT NOT NULL,
+  venue TEXT NOT NULL,
+  order_id TEXT NOT NULL,
+  signal_id TEXT NOT NULL,
+  symbol TEXT NOT NULL,
+  side TEXT NOT NULL CHECK (side IN ('buy', 'sell')),
+  paper_price TEXT NOT NULL,
+  live_price TEXT NOT NULL,
+  paper_fee_amount TEXT NOT NULL,
+  live_fee_amount TEXT NOT NULL,
+  paper_quantity TEXT NOT NULL,
+  live_quantity TEXT NOT NULL,
+  price_divergence_bps TEXT NOT NULL,
+  fee_divergence_bps TEXT NOT NULL,
+  latency_divergence_ms INTEGER NOT NULL,
+  breached INTEGER NOT NULL CHECK (breached IN (0, 1))
+);
+
+CREATE INDEX idx_drift_samples_venue_date ON drift_samples (venue, utc_date);

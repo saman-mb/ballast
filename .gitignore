@@ -30,3 +30,6 @@ target/
 __pycache__/
 *.py[cod]
 .venv/
+
+# agent orchestration scratch (never committed)
+.superpowers/

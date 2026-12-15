@@ -1,0 +1,84 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ballast.local/schemas/dataset-export-v1.schema.json",
+  "title": "DatasetExportV1",
+  "description": "One closed trade training example exported by `ballast-engine export-dataset`. Decimal values are text; basis points are integers. Binary floats are rejected.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "feature_schema_version",
+    "feature_id",
+    "signal_id",
+    "account_id",
+    "closed_at_utc",
+    "net_pnl_gbp",
+    "symbol",
+    "regime",
+    "strategy_id",
+    "candle_close_utc",
+    "spread_bps",
+    "expected_move_bps",
+    "round_trip_cost_bps",
+    "day_pnl_bps",
+    "open_positions",
+    "indicators",
+    "fee_tier"
+  ],
+  "properties": {
+    "feature_schema_version": { "const": 1 },
+    "feature_id": { "type": "string", "minLength": 1 },
+    "signal_id": { "type": "string", "minLength": 1 },
+    "account_id": { "type": "string", "minLength": 1 },
+    "closed_at_utc": { "type": "string", "format": "date-time" },
+    "net_pnl_gbp": { "$ref": "#/$defs/decimal" },
+    "symbol": { "type": "string", "pattern": "^[A-Z0-9]{1,12}/[A-Z0-9]{1,12}$" },
+    "regime": { "type": "string", "enum": ["trend", "range", "chaos", "illiquid", "stale"] },
+    "strategy_id": { "type": "string", "minLength": 1 },
+    "candle_close_utc": { "type": "string", "format": "date-time" },
+    "spread_bps": { "$ref": "#/$defs/decimal" },
+    "expected_move_bps": { "type": "integer" },
+    "round_trip_cost_bps": { "type": "integer" },
+    "day_pnl_bps": { "type": "integer" },
+    "open_positions": { "type": "integer", "minimum": 0 },
+    "indicators": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "donchian_upper",
+        "donchian_lower",
+        "donchian_mid",
+        "adx",
+        "bollinger_upper",
+        "bollinger_mid",
+        "bollinger_lower",
+        "bollinger_std_dev",
+        "atr",
+        "rsi",
+        "z_score"
+      ],
+      "properties": {
+        "donchian_upper": { "$ref": "#/$defs/decimal" },
+        "donchian_lower": { "$ref": "#/$defs/decimal" },
+        "donchian_mid": { "$ref": "#/$defs/decimal" },
+        "adx": { "$ref": "#/$defs/decimal" },
+        "bollinger_upper": { "$ref": "#/$defs/decimal" },
+        "bollinger_mid": { "$ref": "#/$defs/decimal" },
+        "bollinger_lower": { "$ref": "#/$defs/decimal" },
+        "bollinger_std_dev": { "$ref": "#/$defs/decimal" },
+        "atr": { "$ref": "#/$defs/decimal" },
+        "rsi": { "$ref": "#/$defs/decimal" },
+        "z_score": { "$ref": "#/$defs/decimal" }
+      }
+    },
+    "fee_tier": {
+      "type": "string",
+      "pattern": "^maker_bps=-?(0|[1-9][0-9]*)(\\.[0-9]{1,8})?;taker_bps=-?(0|[1-9][0-9]*)(\\.[0-9]{1,8})?;slippage_bps=-?(0|[1-9][0-9]*)(\\.[0-9]{1,8})?$"
+    }
+  },
+  "$defs": {
+    "decimal": {
+      "type": "string",
+      "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]{1,8})?$"
+    }
+  }
+}

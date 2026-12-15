@@ -5,7 +5,15 @@
 mode: off # off | meta_filter | spool
 base_url: "http://127.0.0.1:8080/v1"
 model: "ballast-qwen4-35b"
-api_key_env: ""
+# Optional api_key_env is an environment variable name or Keychain account label, never a raw key.
+api_key_env: "BALLAST_MODEL_API_KEY"
 spool_dir: "agent/spool"
 feature_schema_version: 1
 timeout_ms: 5000
+
+# Reporting-only API cost estimate. Keys are labels; values are GBP per token
+# as decimal text. Local inference is an explicit zero entry.
+api_cost_label: "local"
+api_cost_table:
+  local: "0"
+  hosted_example: "0.00002"

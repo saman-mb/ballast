@@ -3,6 +3,7 @@
 //! Live mode is strictly refused (`ConfigError::LiveModeDisabled`).
 
 use crate::domain::Symbol;
+use crate::drift::DriftThresholds;
 use crate::fx::GbpFxRates;
 use crate::paper_broker::VenueFeeSchedule;
 use crate::risk::{Allowlist, RiskLimits};
@@ -10,7 +11,7 @@ use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 /// Where the engine is allowed to act.
@@ -55,6 +56,7 @@ pub enum AgentMode {
 
 /// Optional OpenAI-compatible or spool agent configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct AgentConfig {
     pub mode: AgentMode,
     pub base_url: String,
@@ -63,6 +65,20 @@ pub struct AgentConfig {
     pub spool_dir: String,
     pub feature_schema_version: u32,
     pub timeout_ms: u64,
+    /// Label selected from `api_cost_table` for reporting-only API cost estimates.
+    #[serde(default = "default_api_cost_label")]
+    pub api_cost_label: String,
+    /// Reporting-only price per token table: label -> decimal GBP text.
+    #[serde(default = "default_api_cost_table")]
+    pub api_cost_table: BTreeMap<String, String>,
+}
+
+fn default_api_cost_label() -> String {
+    "local".to_owned()
+}
+
+fn default_api_cost_table() -> BTreeMap<String, String> {
+    BTreeMap::from([("local".to_owned(), "0".to_owned())])
 }
 
 impl Default for AgentConfig {
@@ -75,8 +91,100 @@ impl Default for AgentConfig {
             spool_dir: "agent/spool".to_owned(),
             feature_schema_version: 1,
             timeout_ms: 5000,
+            api_cost_label: default_api_cost_label(),
+            api_cost_table: default_api_cost_table(),
         }
     }
+}
+
+impl AgentConfig {
+    /// Resolve the selected label's price per token from the configured table.
+    /// Local inference is an explicit zero entry; missing/invalid labels fail closed.
+    pub fn api_cost_price_gbp(&self) -> Result<Decimal, String> {
+        let label = self.api_cost_label.trim();
+        if label.is_empty() {
+            return Err("api_cost_label must be non-empty".to_owned());
+        }
+        let raw = self
+            .api_cost_table
+            .get(label)
+            .ok_or_else(|| format!("api_cost_label '{label}' missing from api_cost_table"))?;
+        let price =
+            Decimal::from_str(raw.trim()).map_err(|e| format!("api_cost_table[{label}]: {e}"))?;
+        if price < Decimal::ZERO {
+            return Err(format!("api_cost_table[{label}] must be non-negative"));
+        }
+        Ok(price)
+    }
+
+    pub fn validate_api_cost(&self) -> Result<(), String> {
+        self.api_cost_price_gbp().map(|_| ())
+    }
+
+    /// Resolve the spool directory. `BALLAST_SIGNAL_SPOOL` overrides the
+    /// configured path when set; otherwise `spool_dir` applies.
+    #[must_use]
+    pub fn resolved_spool_dir(&self) -> PathBuf {
+        if let Ok(env_dir) = std::env::var("BALLAST_SIGNAL_SPOOL") {
+            let trimmed = env_dir.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+        let configured = self.spool_dir.trim();
+        if configured.is_empty() {
+            PathBuf::from("agent/spool")
+        } else {
+            PathBuf::from(configured)
+        }
+    }
+
+    /// Fail-closed checks for the generic OpenAI-compatible endpoint settings.
+    /// Credentials are referenced by env/keychain label only; literal secret
+    /// values are refused.
+    pub fn validate(&self) -> Result<(), String> {
+        self.validate_api_cost()?;
+        if self.feature_schema_version != 1 {
+            return Err("feature_schema_version must be 1".to_owned());
+        }
+        let key_ref = self.api_key_env.trim();
+        if looks_like_credential(key_ref) {
+            return Err(
+                "api_key_env must be an environment variable name or Keychain label".to_owned(),
+            );
+        }
+        let base_url = self.base_url.trim();
+        if self.mode == AgentMode::MetaFilter && base_url.is_empty() {
+            return Err("base_url must be set for meta_filter mode".to_owned());
+        }
+        if !base_url.is_empty() {
+            if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+                return Err("base_url must start with http:// or https://".to_owned());
+            }
+            let authority = base_url
+                .split_once("://")
+                .map(|(_, rest)| rest.split('/').next().unwrap_or(""))
+                .unwrap_or("");
+            if authority.contains('@') {
+                return Err("base_url must not embed credentials".to_owned());
+            }
+        }
+        if self.mode == AgentMode::MetaFilter && self.model.trim().is_empty() {
+            return Err("model must be set for meta_filter mode".to_owned());
+        }
+        Ok(())
+    }
+}
+
+fn looks_like_credential(value: &str) -> bool {
+    if value.is_empty() {
+        return false;
+    }
+    let prefixes = ["sk-", "gsk_", "xai-", "AIza", "Bearer "];
+    prefixes.iter().any(|p| value.starts_with(p))
+        || value.len() > 128
+        || value.chars().any(char::is_whitespace)
+        || value.contains('=')
 }
 
 /// In-memory view of engine configuration.
@@ -165,6 +273,26 @@ struct FeesYaml {
 #[derive(Debug, Deserialize)]
 struct GbpFxYaml {
     gbp_fx: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CanaryYaml {
+    max_position_notional_gbp: String,
+    max_gross_exposure_gbp: String,
+    max_daily_drawdown_bps: i64,
+    drift_max_price_divergence_bps: String,
+    drift_max_fee_divergence_bps: String,
+    drift_max_latency_divergence_ms: i64,
+    drift_sustained_window: u32,
+    drift_min_pairs_for_go: usize,
+}
+
+/// Reviewed micro-capital canary profile and drift thresholds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanaryConfig {
+    pub limits: RiskLimits,
+    pub drift: DriftThresholds,
 }
 
 /// Fail-closed loader for `config/risk.example.yaml`.
@@ -276,10 +404,125 @@ pub fn load_gbp_fx_yaml(path: &Path) -> Result<GbpFxRates, ConfigError> {
     Ok(rates)
 }
 
+/// Fail-closed loader for `config/canary.example.yaml`.
+///
+/// Canary ceilings must stay at or below `RiskLimits::canary_defaults` (which
+/// are themselves strictly tighter than the paper scaffold defaults), and
+/// drift thresholds must not be looser than `DriftThresholds::reviewed_defaults`.
+/// Tighter values are accepted; any loosening or unknown field is refused.
+pub fn load_canary_config_yaml(path: &Path) -> Result<CanaryConfig, ConfigError> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| ConfigError::InvalidFile(format!("{}: {e}", path.display())))?;
+    let parsed: CanaryYaml = serde_yaml::from_str(&raw)
+        .map_err(|e| ConfigError::InvalidFile(format!("{}: {e}", path.display())))?;
+
+    let parse_pence = |label: &str, value: &str| -> Result<i64, ConfigError> {
+        let gbp = Decimal::from_str(value)
+            .map_err(|e| ConfigError::InvalidFile(format!("{label}: {e}")))?;
+        if gbp <= Decimal::ZERO {
+            return Err(ConfigError::InvalidFile(format!(
+                "{label} must be positive"
+            )));
+        }
+        let scaled = gbp * Decimal::new(100, 0);
+        if !scaled.fract().is_zero() {
+            return Err(ConfigError::InvalidFile(format!(
+                "{label} must be whole pence"
+            )));
+        }
+        scaled
+            .to_i64()
+            .ok_or_else(|| ConfigError::InvalidFile(format!("invalid pence for {label}")))
+    };
+    let parse_bps = |label: &str, value: &str| -> Result<Decimal, ConfigError> {
+        let bps = Decimal::from_str(value)
+            .map_err(|e| ConfigError::InvalidFile(format!("{label}: {e}")))?;
+        if bps <= Decimal::ZERO {
+            return Err(ConfigError::InvalidFile(format!(
+                "{label} must be positive"
+            )));
+        }
+        Ok(bps)
+    };
+
+    let pos_pence = parse_pence(
+        "max_position_notional_gbp",
+        &parsed.max_position_notional_gbp,
+    )?;
+    let gross_pence = parse_pence("max_gross_exposure_gbp", &parsed.max_gross_exposure_gbp)?;
+    if parsed.max_daily_drawdown_bps <= 0 {
+        return Err(ConfigError::InvalidFile(
+            "max_daily_drawdown_bps must be positive".to_owned(),
+        ));
+    }
+    let price_bps = parse_bps(
+        "drift_max_price_divergence_bps",
+        &parsed.drift_max_price_divergence_bps,
+    )?;
+    let fee_bps = parse_bps(
+        "drift_max_fee_divergence_bps",
+        &parsed.drift_max_fee_divergence_bps,
+    )?;
+    if parsed.drift_max_latency_divergence_ms <= 0 {
+        return Err(ConfigError::InvalidFile(
+            "drift_max_latency_divergence_ms must be positive".to_owned(),
+        ));
+    }
+    if parsed.drift_sustained_window == 0 {
+        return Err(ConfigError::InvalidFile(
+            "drift_sustained_window must be positive".to_owned(),
+        ));
+    }
+    if parsed.drift_min_pairs_for_go == 0 {
+        return Err(ConfigError::InvalidFile(
+            "drift_min_pairs_for_go must be positive".to_owned(),
+        ));
+    }
+
+    let canary_defaults = RiskLimits::canary_defaults();
+    if pos_pence > canary_defaults.max_position_notional_gbp_pence
+        || gross_pence > canary_defaults.max_gross_exposure_gbp_pence
+        || parsed.max_daily_drawdown_bps > canary_defaults.max_daily_drawdown_bps
+    {
+        return Err(ConfigError::LoosenedLimits(
+            "configured canary ceilings exceed canary_defaults".to_owned(),
+        ));
+    }
+    let drift_defaults = DriftThresholds::reviewed_defaults();
+    if price_bps > drift_defaults.max_price_divergence_bps
+        || fee_bps > drift_defaults.max_fee_divergence_bps
+        || parsed.drift_max_latency_divergence_ms > drift_defaults.max_latency_divergence_ms
+        || parsed.drift_sustained_window > drift_defaults.sustained_window
+        || parsed.drift_min_pairs_for_go < drift_defaults.min_pairs_for_go
+    {
+        return Err(ConfigError::LoosenedLimits(
+            "configured drift thresholds exceed reviewed_defaults".to_owned(),
+        ));
+    }
+
+    Ok(CanaryConfig {
+        limits: RiskLimits {
+            max_position_notional_gbp_pence: pos_pence,
+            max_gross_exposure_gbp_pence: gross_pence,
+            max_daily_drawdown_bps: parsed.max_daily_drawdown_bps,
+        },
+        drift: DriftThresholds {
+            max_price_divergence_bps: price_bps,
+            max_fee_divergence_bps: fee_bps,
+            max_latency_divergence_ms: parsed.drift_max_latency_divergence_ms,
+            sustained_window: parsed.drift_sustained_window,
+            min_pairs_for_go: parsed.drift_min_pairs_for_go,
+        },
+    })
+}
+
 /// Load `config/agent.example.yaml`.
 pub fn load_agent_config_yaml(path: &Path) -> Result<AgentConfig, ConfigError> {
     let raw = std::fs::read_to_string(path)
         .map_err(|e| ConfigError::InvalidFile(format!("{}: {e}", path.display())))?;
-    serde_yaml::from_str(&raw)
-        .map_err(|e| ConfigError::InvalidFile(format!("{}: {e}", path.display())))
+    let cfg: AgentConfig = serde_yaml::from_str(&raw)
+        .map_err(|e| ConfigError::InvalidFile(format!("{}: {e}", path.display())))?;
+    cfg.validate()
+        .map_err(|e| ConfigError::InvalidFile(format!("{}: {e}", path.display())))?;
+    Ok(cfg)
 }

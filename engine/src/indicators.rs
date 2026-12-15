@@ -4,6 +4,7 @@
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use rust_decimal::MathematicalOps;
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OhlcBar {
@@ -273,4 +274,77 @@ pub fn bps_between(from: Decimal, to: Decimal) -> Option<i64> {
     ((to - from) / from * Decimal::new(10_000, 0))
         .trunc()
         .to_i64()
+}
+
+/// Canonical indicator periods captured in a v1 trade-feature snapshot:
+/// Donchian 20, ADX 14, Bollinger 20/2, ATR 14, RSI 14, z-score 20.
+pub const FEATURE_DONCHIAN_LOOKBACK: usize = 20;
+pub const FEATURE_ADX_PERIOD: usize = 14;
+pub const FEATURE_BOLLINGER_PERIOD: usize = 20;
+pub const FEATURE_ATR_PERIOD: usize = 14;
+pub const FEATURE_RSI_PERIOD: usize = 14;
+pub const FEATURE_ZSCORE_PERIOD: usize = 20;
+
+/// Format a fixed-point value as decimal text with at most 8 fractional
+/// digits. Used for SQLite and JSON feature snapshot fields.
+#[must_use]
+pub fn decimal_text(value: Decimal) -> String {
+    value.round_dp(8).normalize().to_string()
+}
+
+/// Populate the v1 `indicators` map with Donchian, ADX, Bollinger, ATR, RSI,
+/// and z-score values as decimal text. Series that are still warming up
+/// serialize as zero so every v1 snapshot carries the full indicator set.
+#[must_use]
+pub fn feature_indicators_map(bars: &[OhlcBar]) -> BTreeMap<String, String> {
+    let closes: Vec<Decimal> = bars.iter().map(|b| b.close).collect();
+    let mut out = BTreeMap::new();
+
+    let dc = donchian(bars, FEATURE_DONCHIAN_LOOKBACK);
+    out.insert(
+        "donchian_upper".to_owned(),
+        decimal_text(dc.map_or(Decimal::ZERO, |d| d.upper)),
+    );
+    out.insert(
+        "donchian_lower".to_owned(),
+        decimal_text(dc.map_or(Decimal::ZERO, |d| d.lower)),
+    );
+    out.insert(
+        "donchian_mid".to_owned(),
+        decimal_text(dc.map_or(Decimal::ZERO, |d| d.mid)),
+    );
+    out.insert(
+        "adx".to_owned(),
+        decimal_text(adx(bars, FEATURE_ADX_PERIOD).unwrap_or(Decimal::ZERO)),
+    );
+    let bb = bollinger(&closes, FEATURE_BOLLINGER_PERIOD, Decimal::TWO);
+    out.insert(
+        "bollinger_upper".to_owned(),
+        decimal_text(bb.map_or(Decimal::ZERO, |b| b.upper)),
+    );
+    out.insert(
+        "bollinger_mid".to_owned(),
+        decimal_text(bb.map_or(Decimal::ZERO, |b| b.mid)),
+    );
+    out.insert(
+        "bollinger_lower".to_owned(),
+        decimal_text(bb.map_or(Decimal::ZERO, |b| b.lower)),
+    );
+    out.insert(
+        "bollinger_std_dev".to_owned(),
+        decimal_text(bb.map_or(Decimal::ZERO, |b| b.std_dev)),
+    );
+    out.insert(
+        "atr".to_owned(),
+        decimal_text(atr(bars, FEATURE_ATR_PERIOD).unwrap_or(Decimal::ZERO)),
+    );
+    out.insert(
+        "rsi".to_owned(),
+        decimal_text(rsi(&closes, FEATURE_RSI_PERIOD).unwrap_or(Decimal::ZERO)),
+    );
+    out.insert(
+        "z_score".to_owned(),
+        decimal_text(z_score(&closes, FEATURE_ZSCORE_PERIOD).unwrap_or(Decimal::ZERO)),
+    );
+    out
 }

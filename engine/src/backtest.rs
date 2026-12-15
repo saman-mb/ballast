@@ -15,7 +15,9 @@ use crate::agent_client::FeatureSnapshotV1;
 use crate::audit::MemoryAuditLog;
 use crate::domain::{FeedStatus, MarketEvent, Symbol, UtcTimestamp};
 use crate::fx::GbpFxRates;
-use crate::indicators::{atr_bps, push_capped, spread_bps, OhlcBar};
+use crate::indicators::{
+    atr_bps, decimal_text, feature_indicators_map, push_capped, spread_bps, OhlcBar,
+};
 use crate::kill_switch::KillSwitch;
 use crate::paper_broker::{PaperFillBroker, VenueFeeSchedule};
 use crate::regime::{Regime, RegimeRouter};
@@ -453,12 +455,12 @@ pub fn run_deterministic_replay_with_audit(
                     regime,
                     strategy_id: strategy.id().to_owned(),
                     candle_close_utc: candle.close_time.to_rfc3339(),
-                    spread_bps: spread_val.to_string(),
+                    spread_bps: decimal_text(spread_val),
                     expected_move_bps: intent.expected_move_bps,
                     round_trip_cost_bps,
                     day_pnl_bps: 0,
                     open_positions: usize::from(pos > Decimal::ZERO),
-                    indicators: BTreeMap::new(),
+                    indicators: feature_indicators_map(iv_bars),
                 };
 
                 let open_gross_pence = (open_exposure_gbp * Decimal::new(100, 0))

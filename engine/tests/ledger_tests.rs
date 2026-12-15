@@ -12,7 +12,7 @@ fn fresh_db_starts_with_engaged_kill_switch_and_current_schema() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("ballast.sqlite");
     let ledger = PaperLedger::open(&db_path).unwrap();
-    assert_eq!(ledger.schema_version().unwrap(), 4);
+    assert_eq!(ledger.schema_version().unwrap(), 7);
 
     let recovered = ledger.recover().unwrap();
     assert!(recovered.kill_switch.is_engaged());
@@ -34,7 +34,7 @@ fn v1_database_migrates_to_current_schema_and_future_version_fails_closed() {
         .unwrap();
     }
     let migrated = PaperLedger::open(&v1_path).unwrap();
-    assert_eq!(migrated.schema_version().unwrap(), 4);
+    assert_eq!(migrated.schema_version().unwrap(), 7);
 
     let future_path = dir.path().join("future.sqlite");
     {
@@ -84,12 +84,22 @@ fn v2_database_migrates_to_current_schema_and_day_open_equity_roundtrips() {
                error_streak INTEGER NOT NULL,
                orders_today INTEGER NOT NULL,
                updated_at_utc TEXT NOT NULL
-             );",
+             );
+            CREATE TABLE setup_features (
+              feature_id TEXT PRIMARY KEY,
+              signal_id TEXT NOT NULL,
+              account_id TEXT NOT NULL,
+              recorded_at_utc TEXT NOT NULL,
+              feature_schema_version INTEGER NOT NULL,
+              feature_snapshot_json TEXT NOT NULL,
+              meta_filter_json TEXT,
+              outcome_net_bps TEXT
+            )",
         )
         .unwrap();
     }
     let ledger = PaperLedger::open(&v2_path).unwrap();
-    assert_eq!(ledger.schema_version().unwrap(), 4);
+    assert_eq!(ledger.schema_version().unwrap(), 7);
     ledger
         .ensure_account("strategy_a", Decimal::new(1000, 0))
         .unwrap();
@@ -352,6 +362,7 @@ fn ledger_partial_fills_tables_and_dual_account_partitioning() {
         halt_events: 0,
         profit_lock_events: 0,
         regime_seconds: BTreeMap::new(),
+        estimated_api_cost_gbp: Decimal::ZERO,
     };
     ledger
         .upsert_daily_stats(
@@ -437,12 +448,22 @@ fn strategy_state_roundtrips_per_account_and_migrates_v3_to_v4() {
                engaged INTEGER NOT NULL,
                reason TEXT NOT NULL,
                actor TEXT NOT NULL
-             );",
+             );
+            CREATE TABLE setup_features (
+              feature_id TEXT PRIMARY KEY,
+              signal_id TEXT NOT NULL,
+              account_id TEXT NOT NULL,
+              recorded_at_utc TEXT NOT NULL,
+              feature_schema_version INTEGER NOT NULL,
+              feature_snapshot_json TEXT NOT NULL,
+              meta_filter_json TEXT,
+              outcome_net_bps TEXT
+            )",
         )
         .unwrap();
     }
     let ledger = PaperLedger::open(&v3_path).unwrap();
-    assert_eq!(ledger.schema_version().unwrap(), 4);
+    assert_eq!(ledger.schema_version().unwrap(), 7);
 
     let btc = Symbol::parse("BTC/GBP").unwrap();
     let state_a = SymbolTradeState {
@@ -586,6 +607,7 @@ fn daily_stats_upsert_preserves_distinct_utc_days_with_real_uptime() {
             halt_events: 0,
             profit_lock_events: 0,
             regime_seconds: BTreeMap::new(),
+            estimated_api_cost_gbp: Decimal::ZERO,
         };
         ledger
             .upsert_daily_stats(
@@ -603,4 +625,452 @@ fn daily_stats_upsert_preserves_distinct_utc_days_with_real_uptime() {
     assert_eq!(hist[0].uptime_seconds, 37);
     assert_eq!(hist[1].utc_date, day2);
     assert_eq!(hist[1].uptime_seconds, 12);
+}
+
+fn sample_feature_snapshot_json() -> String {
+    serde_json::json!({
+        "feature_schema_version": 1,
+        "symbol": "BTC/GBP",
+        "regime": "trend",
+        "strategy_id": "strategy_a_trend_breakout",
+        "candle_close_utc": "2026-12-15T10:00:00+00:00",
+        "spread_bps": "5",
+        "expected_move_bps": 250,
+        "round_trip_cost_bps": 180,
+        "day_pnl_bps": 0,
+        "open_positions": 0,
+        "indicators": {
+            "donchian_upper": "50100",
+            "donchian_lower": "49900",
+            "donchian_mid": "50000",
+            "adx": "30",
+            "bollinger_upper": "50100",
+            "bollinger_mid": "50000",
+            "bollinger_lower": "49900",
+            "bollinger_std_dev": "50",
+            "atr": "100",
+            "rsi": "60",
+            "z_score": "0.5"
+        },
+        "fee_tier": "maker_bps=40;taker_bps=80;slippage_bps=5"
+    })
+    .to_string()
+}
+
+#[test]
+fn v4_database_migrates_to_v5_with_close_join_columns() {
+    let dir = tempdir().unwrap();
+    let v4_path = dir.path().join("v4.sqlite");
+    {
+        let conn = Connection::open(&v4_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA user_version = 4;
+             CREATE TABLE kill_switch_events (
+               event_id TEXT PRIMARY KEY,
+               occurred_at_utc TEXT NOT NULL,
+               engaged INTEGER NOT NULL,
+               reason TEXT NOT NULL,
+               actor TEXT NOT NULL
+             );
+             CREATE TABLE setup_features (
+               feature_id TEXT PRIMARY KEY,
+               signal_id TEXT NOT NULL,
+               account_id TEXT NOT NULL,
+               recorded_at_utc TEXT NOT NULL,
+               feature_schema_version INTEGER NOT NULL,
+               feature_snapshot_json TEXT NOT NULL,
+               meta_filter_json TEXT,
+               outcome_net_bps TEXT
+             );
+             INSERT INTO setup_features VALUES (
+               'feat-old', 'sig-old', 'strategy_a', '2026-12-14T00:00:00+00:00', 1, '{}', NULL, NULL
+             );",
+        )
+        .unwrap();
+    }
+    let ledger = PaperLedger::open(&v4_path).unwrap();
+    assert_eq!(ledger.schema_version().unwrap(), 7);
+    let conn = Connection::open(&v4_path).unwrap();
+    let mut stmt = conn.prepare("PRAGMA table_info(setup_features)").unwrap();
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    for expected in ["symbol", "closed_at_utc", "net_pnl_gbp"] {
+        assert!(
+            cols.iter().any(|c| c == expected),
+            "missing column {expected}"
+        );
+    }
+    let old_rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM setup_features WHERE feature_id = 'feat-old'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(old_rows, 1);
+}
+
+#[test]
+fn entry_snapshot_is_written_with_order_and_close_joins_realized_net_pnl() {
+    use ballast_engine::broker::{OrderType, TimeInForce};
+    use ballast_engine::ledger::EntryFeatureRecord;
+
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("snapshots.sqlite");
+    let ledger = PaperLedger::open(&db).unwrap();
+    ledger
+        .ensure_account("strategy_a", Decimal::new(1000, 0))
+        .unwrap();
+    let mut audit = MemoryAuditLog::new();
+    let t0 = Utc::now();
+    let feature = EntryFeatureRecord {
+        feature_id: "feat-entry-1".to_owned(),
+        feature_schema_version: 1,
+        feature_snapshot_json: sample_feature_snapshot_json(),
+        meta_filter_json: None,
+        recorded_at_utc: t0,
+    };
+    ledger
+        .record_entry_order_accepted(
+            "stra-ent-1",
+            "paper-strategy_a-kraken-1",
+            "stra-ent-1",
+            "strategy_a",
+            "BTC/GBP",
+            "buy",
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            Decimal::new(1, 2),
+            Some(Decimal::new(50_000, 0)),
+            true,
+            t0,
+            &feature,
+            &mut audit,
+        )
+        .unwrap();
+
+    // A snapshot write failure rolls back the order in the same transaction.
+    let err = ledger.record_entry_order_accepted(
+        "stra-ent-dup",
+        "paper-strategy_a-kraken-dup",
+        "stra-ent-dup",
+        "strategy_a",
+        "BTC/GBP",
+        "buy",
+        OrderType::Limit,
+        TimeInForce::Gtc,
+        Decimal::new(1, 2),
+        Some(Decimal::new(50_000, 0)),
+        true,
+        t0,
+        &feature,
+        &mut audit,
+    );
+    assert!(
+        err.is_err(),
+        "duplicate feature_id must fail the transaction"
+    );
+    let conn = Connection::open(&db).unwrap();
+    let dup_orders: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM orders WHERE order_id = 'paper-strategy_a-kraken-dup'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        dup_orders, 0,
+        "order must roll back with the failed snapshot"
+    );
+
+    let buy = PaperFill {
+        fill_id: "fill-buy-1".to_owned(),
+        broker_order_id: "paper-strategy_a-kraken-1".to_owned(),
+        client_order_id: "stra-ent-1".to_owned(),
+        symbol: "BTC/GBP".to_owned(),
+        side: Side::Buy,
+        quantity: Decimal::new(1, 2),
+        price: Decimal::new(50_000, 0),
+        fee_amount: Decimal::new(125, 2),
+        fee_asset: "GBP".to_owned(),
+        is_maker: true,
+        filled_at_utc: t0 + chrono::Duration::seconds(1),
+        economics: FillEconomics {
+            filled_at_utc: (t0 + chrono::Duration::seconds(1)).to_rfc3339(),
+            base_asset: "BTC".to_owned(),
+            quote_asset: "GBP".to_owned(),
+            quantity: "0.01".to_owned(),
+            fee_amount: "1.25".to_owned(),
+            fee_asset: "GBP".to_owned(),
+            gbp_value: "500.00".to_owned(),
+            gbp_fx_rate: "1".to_owned(),
+            gbp_fx_source: Some("native_gbp".to_owned()),
+        },
+    };
+    assert!(ledger
+        .record_fill_idempotent("strategy_a", &buy, &mut audit)
+        .unwrap());
+    assert!(
+        ledger.load_closed_trade_features(None).unwrap().is_empty(),
+        "open entry must stay out of the closed-trade export feed"
+    );
+    let open_rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM setup_features WHERE net_pnl_gbp IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(open_rows, 1, "open entry stays in the table");
+
+    let sell_order_at = t0 + chrono::Duration::seconds(2);
+    ledger
+        .record_order_accepted_full(
+            "stra-exit-1",
+            "paper-strategy_a-kraken-2",
+            "stra-exit-1",
+            "strategy_a",
+            "BTC/GBP",
+            "sell",
+            OrderType::Market,
+            TimeInForce::Ioc,
+            Decimal::new(1, 2),
+            None,
+            false,
+            sell_order_at,
+            &mut audit,
+        )
+        .unwrap();
+    let sell_at = sell_order_at + chrono::Duration::seconds(1);
+    let sell = PaperFill {
+        fill_id: "fill-sell-1".to_owned(),
+        broker_order_id: "paper-strategy_a-kraken-2".to_owned(),
+        client_order_id: "stra-exit-1".to_owned(),
+        symbol: "BTC/GBP".to_owned(),
+        side: Side::Sell,
+        quantity: Decimal::new(1, 2),
+        price: Decimal::new(51_000, 0),
+        fee_amount: Decimal::new(1275, 3),
+        fee_asset: "GBP".to_owned(),
+        is_maker: false,
+        filled_at_utc: sell_at,
+        economics: FillEconomics {
+            filled_at_utc: sell_at.to_rfc3339(),
+            base_asset: "BTC".to_owned(),
+            quote_asset: "GBP".to_owned(),
+            quantity: "0.01".to_owned(),
+            fee_amount: "1.275".to_owned(),
+            fee_asset: "GBP".to_owned(),
+            gbp_value: "510.00".to_owned(),
+            gbp_fx_rate: "1".to_owned(),
+            gbp_fx_source: Some("native_gbp".to_owned()),
+        },
+    };
+    assert!(ledger
+        .record_fill_idempotent("strategy_a", &sell, &mut audit)
+        .unwrap());
+
+    let closed = ledger.load_closed_trade_features(None).unwrap();
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].feature_id, "feat-entry-1");
+    assert_eq!(closed[0].signal_id, "stra-ent-1");
+    assert_eq!(closed[0].account_id, "strategy_a");
+    assert_eq!(closed[0].symbol, "BTC/GBP");
+    assert_eq!(closed[0].net_pnl_gbp, "7.475");
+    assert_eq!(closed[0].closed_at_utc, sell_at.to_rfc3339());
+
+    // A second entry that stays open is preserved but excluded from closed rows.
+    let feature2 = EntryFeatureRecord {
+        feature_id: "feat-entry-2".to_owned(),
+        recorded_at_utc: sell_at + chrono::Duration::seconds(10),
+        ..feature
+    };
+    ledger
+        .record_entry_order_accepted(
+            "stra-ent-2",
+            "paper-strategy_a-kraken-3",
+            "stra-ent-2",
+            "strategy_a",
+            "BTC/GBP",
+            "buy",
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            Decimal::new(1, 2),
+            Some(Decimal::new(51_000, 0)),
+            true,
+            sell_at + chrono::Duration::seconds(10),
+            &feature2,
+            &mut audit,
+        )
+        .unwrap();
+    let total_rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM setup_features", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(total_rows, 2);
+    assert_eq!(ledger.load_closed_trade_features(None).unwrap().len(), 1);
+}
+
+#[test]
+fn v5_database_migrates_to_v6_with_api_costs_and_daily_stats_cost_column() {
+    let dir = tempdir().unwrap();
+    let v5_path = dir.path().join("v5.sqlite");
+    {
+        let conn = Connection::open(&v5_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA user_version = 5;
+             CREATE TABLE kill_switch_events (
+               event_id TEXT PRIMARY KEY,
+               occurred_at_utc TEXT NOT NULL,
+               engaged INTEGER NOT NULL,
+               reason TEXT NOT NULL,
+               actor TEXT NOT NULL
+             );
+             CREATE TABLE daily_stats (
+               utc_date TEXT NOT NULL,
+               account_id TEXT NOT NULL,
+               starting_equity_gbp TEXT NOT NULL,
+               ending_equity_gbp TEXT NOT NULL,
+               peak_equity_gbp TEXT NOT NULL,
+               realized_pnl_gbp TEXT NOT NULL,
+               unrealized_pnl_gbp TEXT NOT NULL,
+               gross_edge_gbp TEXT NOT NULL,
+               fees_gbp TEXT NOT NULL,
+               slippage_gbp TEXT NOT NULL,
+               net_pnl_gbp TEXT NOT NULL,
+               trade_count INTEGER NOT NULL,
+               win_count INTEGER NOT NULL,
+               max_intraday_drawdown_bps INTEGER NOT NULL,
+               cost_gate_rejections INTEGER NOT NULL,
+               stale_feed_seconds INTEGER NOT NULL,
+               uptime_seconds INTEGER NOT NULL,
+               halt_count INTEGER NOT NULL,
+               profit_lock_count INTEGER NOT NULL,
+               regime_seconds_json TEXT NOT NULL,
+               PRIMARY KEY (utc_date, account_id)
+             );
+             INSERT INTO daily_stats VALUES (
+               '2026-12-14', 'strategy_a', '1000', '1000', '1000', '0', '0',
+               '0', '0', '0', '0', 0, 0, 0, 0, 0, 0, 0, 0, '{}'
+             );",
+        )
+        .unwrap();
+    }
+    let ledger = PaperLedger::open(&v5_path).unwrap();
+    assert_eq!(ledger.schema_version().unwrap(), 7);
+    let conn = Connection::open(&v5_path).unwrap();
+    let api_table: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'api_costs'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(api_table, 1);
+    let (old_row, cost): (i64, String) = conn
+        .query_row(
+            "SELECT trade_count, estimated_api_cost_gbp FROM daily_stats WHERE account_id = 'strategy_a'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(old_row, 0);
+    assert_eq!(cost, "0");
+    let hist = ledger.load_daily_stats("strategy_a", 30).unwrap();
+    assert_eq!(hist.len(), 1);
+    assert_eq!(hist[0].estimated_api_cost_gbp, Decimal::ZERO);
+}
+
+#[test]
+fn api_cost_accumulates_decimal_text_per_account_day_and_label() {
+    use ballast_engine::ledger::CURRENT_SCHEMA_VERSION;
+    use chrono::NaiveDate;
+
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("api_costs.sqlite");
+    let ledger = PaperLedger::open(&db).unwrap();
+    let day = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+    let next_day = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+
+    ledger
+        .record_api_cost(
+            "strategy_a_shadow",
+            day,
+            "hosted_example",
+            1_000,
+            500,
+            Decimal::new(15, 3),
+        )
+        .unwrap();
+    ledger
+        .record_api_cost(
+            "strategy_a_shadow",
+            day,
+            "hosted_example",
+            200,
+            100,
+            Decimal::new(6, 3),
+        )
+        .unwrap();
+    ledger
+        .record_api_cost("strategy_a_shadow", day, "local", 10, 5, Decimal::ZERO)
+        .unwrap();
+    ledger
+        .record_api_cost(
+            "strategy_a_shadow",
+            next_day,
+            "hosted_example",
+            10,
+            0,
+            Decimal::new(1, 2),
+        )
+        .unwrap();
+    ledger
+        .record_api_cost(
+            "strategy_b_shadow",
+            day,
+            "hosted_example",
+            10,
+            0,
+            Decimal::new(5, 3),
+        )
+        .unwrap();
+
+    assert_eq!(
+        ledger.load_api_cost_gbp("strategy_a_shadow", day).unwrap(),
+        Decimal::new(21, 3)
+    );
+    assert_eq!(
+        ledger
+            .load_api_cost_gbp("strategy_a_shadow", next_day)
+            .unwrap(),
+        Decimal::new(1, 2)
+    );
+    assert_eq!(
+        ledger.load_api_cost_gbp("strategy_b_shadow", day).unwrap(),
+        Decimal::new(5, 3)
+    );
+    assert_eq!(
+        ledger.load_api_cost_gbp("strategy_a", day).unwrap(),
+        Decimal::ZERO
+    );
+
+    let conn = Connection::open(&db).unwrap();
+    let (tokens_p, tokens_c, cost_text): (i64, i64, String) = conn
+        .query_row(
+            "SELECT prompt_tokens, completion_tokens, estimated_cost_gbp
+             FROM api_costs
+             WHERE utc_date = '2026-12-15' AND account_id = 'strategy_a_shadow'
+               AND cost_label = 'hosted_example'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(tokens_p, 1_200);
+    assert_eq!(tokens_c, 600);
+    assert_eq!(cost_text, "0.021");
+    assert_eq!(cost_text.parse::<Decimal>().unwrap(), Decimal::new(21, 3));
+    assert_eq!(CURRENT_SCHEMA_VERSION, 7);
 }

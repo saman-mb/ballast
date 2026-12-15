@@ -48,6 +48,18 @@ impl VenueFeeSchedule {
         let per_leg = self.taker_bps + self.default_slippage_bps + adverse_selection;
         (per_leg * Decimal::TWO).to_i64().unwrap_or(0)
     }
+
+    /// Fee schedule applied to an entry, as decimal text for feature
+    /// snapshots (`maker_bps=..;taker_bps=..;slippage_bps=..`).
+    #[must_use]
+    pub fn fee_tier_text(&self) -> String {
+        format!(
+            "maker_bps={};taker_bps={};slippage_bps={}",
+            self.maker_bps.round_dp(8).normalize(),
+            self.taker_bps.round_dp(8).normalize(),
+            self.default_slippage_bps.round_dp(8).normalize()
+        )
+    }
 }
 
 impl Default for VenueFeeSchedule {

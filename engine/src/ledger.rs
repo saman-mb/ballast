@@ -1,4 +1,4 @@
-//! SQLite paper ledger, v1 -> v2 schema migration, and idempotent restart recovery.
+//! SQLite paper ledger, schema migrations, and idempotent restart recovery.
 //!
 //! All monetary amounts are stored as `TEXT` decimal strings, timestamps as UTC
 //! ISO-8601, and fills require `gbp_value`, `gbp_fx_rate`, and `gbp_fx_source`.
@@ -6,6 +6,7 @@
 
 use crate::audit::{AuditEvent, MemoryAuditLog};
 use crate::broker::{OrderStatus, OrderType, TimeInForce};
+use crate::drift::DriftSampleRecord;
 use crate::kill_switch::KillSwitch;
 use crate::paper_broker::{PaperFill, RehydratedOrder};
 use crate::report::DailyDayInput;
@@ -13,7 +14,7 @@ use crate::risk::RiskManager;
 use crate::signal::Side;
 use crate::strategy::SymbolTradeState;
 use chrono::{DateTime, NaiveDate, Utc};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use rust_decimal::Decimal;
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -21,14 +22,16 @@ use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 4;
+pub const CURRENT_SCHEMA_VERSION: u32 = 7;
 
 #[derive(Debug)]
 pub enum LedgerError {
     Sqlite(rusqlite::Error),
     UnsupportedSchemaVersion(u32),
+    SchemaTooOld(u32),
     InvalidDecimal(String),
     InvalidSymbol(String),
+    InvalidSnapshot(String),
     DatabaseLocked(String),
 }
 
@@ -39,8 +42,13 @@ impl std::fmt::Display for LedgerError {
             Self::UnsupportedSchemaVersion(v) => {
                 write!(f, "unsupported future database schema version: {v}")
             }
+            Self::SchemaTooOld(v) => write!(
+                f,
+                "database schema version {v} is older than required {CURRENT_SCHEMA_VERSION}; run the engine once to migrate"
+            ),
             Self::InvalidDecimal(s) => write!(f, "invalid decimal in ledger: {s}"),
             Self::InvalidSymbol(s) => write!(f, "invalid symbol in ledger: {s}"),
+            Self::InvalidSnapshot(s) => write!(f, "invalid feature snapshot in ledger: {s}"),
             Self::DatabaseLocked(detail) => {
                 write!(f, "database is locked by another process: {detail}")
             }
@@ -65,6 +73,27 @@ pub struct RecoveredState {
     pub open_orders: Vec<RehydratedOrder>,
     pub next_seq: u64,
     pub fill_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryFeatureRecord {
+    pub feature_id: String,
+    pub feature_schema_version: u32,
+    pub feature_snapshot_json: String,
+    pub meta_filter_json: Option<String>,
+    pub recorded_at_utc: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosedTradeFeatureRow {
+    pub feature_id: String,
+    pub signal_id: String,
+    pub account_id: String,
+    pub symbol: String,
+    pub feature_schema_version: u32,
+    pub feature_snapshot_json: String,
+    pub closed_at_utc: String,
+    pub net_pnl_gbp: String,
 }
 
 pub struct PaperLedger {
@@ -101,6 +130,13 @@ impl PaperLedger {
             if version <= 3 {
                 migrate_v3_to_v4(&conn)?;
             }
+            if version <= 4 {
+                migrate_v4_to_v5(&conn)?;
+            }
+            if version <= 5 {
+                migrate_v5_to_v6(&conn)?;
+                migrate_v6_to_v7(&conn)?;
+            }
         }
 
         let ks_count: i64 =
@@ -118,6 +154,22 @@ impl PaperLedger {
             )?;
         }
 
+        Ok(Self { conn })
+    }
+
+    /// Open an existing ledger strictly read-only with `PRAGMA query_only=ON`.
+    /// Used by the dataset exporter: no migrations, no kill-switch seeding, no
+    /// WAL setup, and no writes to the database file.
+    pub fn open_read_only(path: &Path) -> Result<Self, LedgerError> {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.execute_batch("PRAGMA query_only = ON;")?;
+        let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version > CURRENT_SCHEMA_VERSION {
+            return Err(LedgerError::UnsupportedSchemaVersion(version));
+        }
+        if version < CURRENT_SCHEMA_VERSION {
+            return Err(LedgerError::SchemaTooOld(version));
+        }
         Ok(Self { conn })
     }
 
@@ -216,6 +268,80 @@ impl PaperLedger {
         created_at: DateTime<Utc>,
         audit: &mut MemoryAuditLog,
     ) -> Result<(), LedgerError> {
+        self.record_order_accepted_impl(
+            signal_id,
+            order_id,
+            client_order_id,
+            account_id,
+            symbol,
+            side,
+            order_type,
+            time_in_force,
+            qty,
+            limit_price,
+            post_only,
+            created_at,
+            None,
+            audit,
+        )
+    }
+
+    /// Record an accepted entry order and its v1 feature snapshot in the same
+    /// SQLite transaction. If either write fails, neither row is committed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_entry_order_accepted(
+        &self,
+        signal_id: &str,
+        order_id: &str,
+        client_order_id: &str,
+        account_id: &str,
+        symbol: &str,
+        side: &str,
+        order_type: OrderType,
+        time_in_force: TimeInForce,
+        qty: Decimal,
+        limit_price: Option<Decimal>,
+        post_only: bool,
+        created_at: DateTime<Utc>,
+        feature: &EntryFeatureRecord,
+        audit: &mut MemoryAuditLog,
+    ) -> Result<(), LedgerError> {
+        self.record_order_accepted_impl(
+            signal_id,
+            order_id,
+            client_order_id,
+            account_id,
+            symbol,
+            side,
+            order_type,
+            time_in_force,
+            qty,
+            limit_price,
+            post_only,
+            created_at,
+            Some(feature),
+            audit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_order_accepted_impl(
+        &self,
+        signal_id: &str,
+        order_id: &str,
+        client_order_id: &str,
+        account_id: &str,
+        symbol: &str,
+        side: &str,
+        order_type: OrderType,
+        time_in_force: TimeInForce,
+        qty: Decimal,
+        limit_price: Option<Decimal>,
+        post_only: bool,
+        created_at: DateTime<Utc>,
+        feature: Option<&EntryFeatureRecord>,
+        audit: &mut MemoryAuditLog,
+    ) -> Result<(), LedgerError> {
         let now = created_at.to_rfc3339();
         let parts: Vec<&str> = symbol.split('/').collect();
         let base = parts.first().copied().unwrap_or("BTC");
@@ -247,6 +373,22 @@ impl PaperLedger {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '0', ?9, ?10, ?11, 'open', ?11)",
             params![order_id, client_order_id, account_id, symbol, side, ot_str, tif_str, qty.to_string(), lp_str, i32::from(post_only), now],
         )?;
+        if let Some(feature) = feature {
+            tx.execute(
+                "INSERT INTO setup_features (feature_id, signal_id, account_id, symbol, recorded_at_utc, feature_schema_version, feature_snapshot_json, meta_filter_json, outcome_net_bps, closed_at_utc, net_pnl_gbp)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, NULL, NULL)",
+                params![
+                    feature.feature_id,
+                    signal_id,
+                    account_id,
+                    symbol,
+                    feature.recorded_at_utc.to_rfc3339(),
+                    feature.feature_schema_version,
+                    feature.feature_snapshot_json,
+                    feature.meta_filter_json,
+                ],
+            )?;
+        }
         tx.commit()?;
 
         audit.append(AuditEvent::OrderSubmitted {
@@ -297,6 +439,34 @@ impl PaperLedger {
         Ok(())
     }
 
+    /// Record an audited meta-filter block for a shadow entry intent. No
+    /// order or fill row is written; the rejection lands in `risk_rejections`.
+    pub fn record_meta_filter_veto(
+        &self,
+        signal_id: &str,
+        symbol: &str,
+        side: &str,
+        account_id: &str,
+        rationale: &str,
+    ) -> Result<(), LedgerError> {
+        let now = Utc::now().to_rfc3339();
+        let parts: Vec<&str> = symbol.split('/').collect();
+        let base = parts.first().copied().unwrap_or("BTC");
+        let quote = parts.get(1).copied().unwrap_or("GBP");
+        self.conn.execute(
+            "INSERT OR IGNORE INTO signals (signal_id, received_at_utc, source, venue, symbol, base_asset, quote_asset, side, intent, confidence, horizon, rationale, raw_json)
+             VALUES (?1, ?2, 'strategy', 'paper', ?3, ?4, ?5, ?6, 'enter', '1.0', 'intraday', ?7, '{}')",
+            params![signal_id, now, symbol, base, quote, side, rationale],
+        )?;
+        let detail = format!("account={account_id} rationale={rationale}");
+        self.conn.execute(
+            "INSERT INTO risk_rejections (rejection_id, signal_id, rejected_at_utc, code, detail)
+             VALUES (?1, ?2, ?3, 'meta_filter_veto', ?4)",
+            params![uuid::Uuid::new_v4().to_string(), signal_id, now, detail],
+        )?;
+        Ok(())
+    }
+
     /// Idempotently record a paper fill and atomically update cash, balances,
     /// position, and partial/full order status.
     pub fn record_fill_idempotent(
@@ -334,6 +504,7 @@ impl PaperLedger {
                 fill.economics.gbp_fx_source.as_deref().unwrap_or("paper_fx"),
             ],
         )?;
+        let fill_rowid = tx.last_insert_rowid();
 
         // Update cash_gbp on paper_accounts.
         let cash_str: String = tx.query_row(
@@ -432,6 +603,9 @@ impl PaperLedger {
             "UPDATE orders SET status = ?2 WHERE order_id = ?1",
             params![fill.broker_order_id, new_status],
         )?;
+        if fill.side == Side::Sell && cur_qty > Decimal::ZERO && new_qty <= Decimal::ZERO {
+            attach_close_net_pnl(&tx, account_id, &fill.symbol, &ts_str, fill_rowid)?;
+        }
         tx.commit()?;
 
         audit.append(AuditEvent::Fill {
@@ -474,8 +648,9 @@ impl PaperLedger {
                 utc_date, account_id, starting_equity_gbp, ending_equity_gbp, peak_equity_gbp,
                 realized_pnl_gbp, unrealized_pnl_gbp, gross_edge_gbp, fees_gbp, slippage_gbp,
                 net_pnl_gbp, trade_count, win_count, max_intraday_drawdown_bps, cost_gate_rejections,
-                stale_feed_seconds, uptime_seconds, halt_count, profit_lock_count, regime_seconds_json
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+                stale_feed_seconds, uptime_seconds, halt_count, profit_lock_count, regime_seconds_json,
+                estimated_api_cost_gbp
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
              ON CONFLICT(utc_date, account_id) DO UPDATE SET
                 ending_equity_gbp = excluded.ending_equity_gbp,
                 peak_equity_gbp = excluded.peak_equity_gbp,
@@ -493,7 +668,8 @@ impl PaperLedger {
                 uptime_seconds = excluded.uptime_seconds,
                 halt_count = excluded.halt_count,
                 profit_lock_count = excluded.profit_lock_count,
-                regime_seconds_json = excluded.regime_seconds_json",
+                regime_seconds_json = excluded.regime_seconds_json,
+                estimated_api_cost_gbp = excluded.estimated_api_cost_gbp",
             params![
                 day.utc_date.to_string(),
                 account_id,
@@ -515,6 +691,7 @@ impl PaperLedger {
                 day.halt_events as i64,
                 day.profit_lock_events as i64,
                 regime_json,
+                day.estimated_api_cost_gbp.to_string(),
             ],
         )?;
         Ok(())
@@ -529,7 +706,7 @@ impl PaperLedger {
             "SELECT utc_date, realized_pnl_gbp, unrealized_pnl_gbp, gross_edge_gbp, fees_gbp,
                     slippage_gbp, trade_count, win_count, max_intraday_drawdown_bps,
                     cost_gate_rejections, stale_feed_seconds, uptime_seconds, halt_count,
-                    profit_lock_count, regime_seconds_json
+                    profit_lock_count, regime_seconds_json, estimated_api_cost_gbp
              FROM daily_stats WHERE account_id = ?1 ORDER BY utc_date ASC LIMIT ?2",
         )?;
         let rows = stmt
@@ -550,16 +727,25 @@ impl PaperLedger {
                     r.get::<_, i64>(12)?,
                     r.get::<_, i64>(13)?,
                     r.get::<_, String>(14)?,
+                    r.get::<_, Option<String>>(15)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut out = Vec::with_capacity(rows.len());
-        for (d, rp, up, ge, fees, slip, tc, wc, dd, cg, sf, up_s, hc, plc, reg_j) in rows {
+        for (d, rp, up, ge, fees, slip, tc, wc, dd, cg, sf, up_s, hc, plc, reg_j, api_cost_s) in
+            rows
+        {
             let utc_date = NaiveDate::parse_from_str(&d, "%Y-%m-%d")
                 .map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?;
             let regime_seconds: BTreeMap<String, u64> =
                 serde_json::from_str(&reg_j).unwrap_or_default();
+            let estimated_api_cost_gbp = match api_cost_s.as_deref() {
+                Some(v) if !v.trim().is_empty() => {
+                    Decimal::from_str(v).map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?
+                }
+                _ => Decimal::ZERO,
+            };
             out.push(DailyDayInput {
                 utc_date,
                 realized_pnl_gbp: Decimal::from_str(&rp)
@@ -581,9 +767,88 @@ impl PaperLedger {
                 halt_events: hc.max(0) as usize,
                 profit_lock_events: plc.max(0) as usize,
                 regime_seconds,
+                estimated_api_cost_gbp,
             });
         }
         Ok(out)
+    }
+
+    /// Accumulate reporting-only estimated API spend for one account and UTC
+    /// day. The amount is decimal text; additions use `Decimal`, never floats.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_api_cost(
+        &self,
+        account_id: &str,
+        utc_date: NaiveDate,
+        cost_label: &str,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        estimated_cost_gbp: Decimal,
+    ) -> Result<(), LedgerError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let existing: Option<(i64, i64, String)> = tx
+            .query_row(
+                "SELECT prompt_tokens, completion_tokens, estimated_cost_gbp
+                 FROM api_costs WHERE utc_date = ?1 AND account_id = ?2 AND cost_label = ?3",
+                params![utc_date.to_string(), account_id, cost_label],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let (prompt_total, completion_total, cost_total) = match existing {
+            Some((p, c, cost_s)) => {
+                let current = Decimal::from_str(&cost_s)
+                    .map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?;
+                (
+                    p.max(0) as u64 + prompt_tokens,
+                    c.max(0) as u64 + completion_tokens,
+                    current + estimated_cost_gbp,
+                )
+            }
+            None => (prompt_tokens, completion_tokens, estimated_cost_gbp),
+        };
+        let cost_text = crate::indicators::decimal_text(cost_total);
+        tx.execute(
+            "INSERT INTO api_costs (utc_date, account_id, cost_label, prompt_tokens, completion_tokens, estimated_cost_gbp, updated_at_utc)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(utc_date, account_id, cost_label) DO UPDATE SET
+                prompt_tokens = excluded.prompt_tokens,
+                completion_tokens = excluded.completion_tokens,
+                estimated_cost_gbp = excluded.estimated_cost_gbp,
+                updated_at_utc = excluded.updated_at_utc",
+            params![
+                utc_date.to_string(),
+                account_id,
+                cost_label,
+                prompt_total as i64,
+                completion_total as i64,
+                cost_text,
+                Utc::now().to_rfc3339(),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Load the UTC day's estimated API cost for one account as a decimal sum.
+    pub fn load_api_cost_gbp(
+        &self,
+        account_id: &str,
+        utc_date: NaiveDate,
+    ) -> Result<Decimal, LedgerError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT estimated_cost_gbp FROM api_costs WHERE account_id = ?1 AND utc_date = ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![account_id, utc_date.to_string()], |r| {
+                r.get::<_, String>(0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut total = Decimal::ZERO;
+        for raw in rows {
+            total +=
+                Decimal::from_str(&raw).map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?;
+        }
+        Ok(total)
     }
 
     pub fn save_risk_state(&self, account_id: &str, rm: &RiskManager) -> Result<(), LedgerError> {
@@ -711,6 +976,37 @@ impl PaperLedger {
         Ok(())
     }
 
+    /// Closed trade feature snapshots for dataset export: only rows whose
+    /// close-time join attached realized post-fee PnL. Open entries stay in
+    /// `setup_features` and are omitted here.
+    pub fn load_closed_trade_features(
+        &self,
+        account_id: Option<&str>,
+    ) -> Result<Vec<ClosedTradeFeatureRow>, LedgerError> {
+        let sql = "SELECT feature_id, signal_id, account_id, symbol, feature_schema_version,
+                          feature_snapshot_json, closed_at_utc, net_pnl_gbp
+                   FROM setup_features
+                   WHERE closed_at_utc IS NOT NULL AND net_pnl_gbp IS NOT NULL AND symbol IS NOT NULL
+                     AND (?1 IS NULL OR account_id = ?1)
+                   ORDER BY closed_at_utc ASC, rowid ASC";
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt
+            .query_map(params![account_id], |r| {
+                Ok(ClosedTradeFeatureRow {
+                    feature_id: r.get(0)?,
+                    signal_id: r.get(1)?,
+                    account_id: r.get(2)?,
+                    symbol: r.get(3)?,
+                    feature_schema_version: r.get(4)?,
+                    feature_snapshot_json: r.get(5)?,
+                    closed_at_utc: r.get(6)?,
+                    net_pnl_gbp: r.get(7)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     /// Persist one account's per-symbol strategy trade state.
     pub fn save_strategy_state(
         &self,
@@ -791,6 +1087,128 @@ impl PaperLedger {
             ));
         }
         Ok(out)
+    }
+
+    /// Per-asset balances recorded for one account, as fixed-point decimals
+    /// parsed from the decimal-text `paper_balances` rows.
+    pub fn balances_for_account(
+        &self,
+        account_id: &str,
+    ) -> Result<BTreeMap<String, Decimal>, LedgerError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT asset, available FROM paper_balances WHERE account_id = ?1")?;
+        let rows = stmt.query_map(params![account_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = BTreeMap::new();
+        for row in rows {
+            let (asset, amount) = row?;
+            let parsed = Decimal::from_str(&amount)
+                .map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?;
+            out.insert(asset, parsed);
+        }
+        Ok(out)
+    }
+
+    /// Persist one paper-vs-live drift sample. Decimal text is validated
+    /// fail-closed before insert; nothing is stored for malformed input.
+    pub fn record_drift_sample(&self, sample: &DriftSampleRecord) -> Result<(), LedgerError> {
+        for (label, value) in [
+            ("paper_price", sample.paper_price.as_str()),
+            ("live_price", sample.live_price.as_str()),
+            ("paper_fee_amount", sample.paper_fee_amount.as_str()),
+            ("live_fee_amount", sample.live_fee_amount.as_str()),
+            ("paper_quantity", sample.paper_quantity.as_str()),
+            ("live_quantity", sample.live_quantity.as_str()),
+            ("price_divergence_bps", sample.price_divergence_bps.as_str()),
+            ("fee_divergence_bps", sample.fee_divergence_bps.as_str()),
+        ] {
+            Decimal::from_str(value)
+                .map_err(|e| LedgerError::InvalidDecimal(format!("{label}: {e}")))?;
+        }
+        if !matches!(sample.side.as_str(), "buy" | "sell") {
+            return Err(LedgerError::InvalidSnapshot(format!(
+                "unknown drift side {}",
+                sample.side
+            )));
+        }
+        self.conn.execute(
+            "INSERT INTO drift_samples (
+                sample_id, recorded_at_utc, utc_date, venue, order_id, signal_id, symbol, side,
+                paper_price, live_price, paper_fee_amount, live_fee_amount,
+                paper_quantity, live_quantity, price_divergence_bps, fee_divergence_bps,
+                latency_divergence_ms, breached
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+            params![
+                sample.sample_id,
+                sample.recorded_at_utc,
+                sample.utc_date,
+                sample.venue,
+                sample.order_id,
+                sample.signal_id,
+                sample.symbol,
+                sample.side,
+                sample.paper_price,
+                sample.live_price,
+                sample.paper_fee_amount,
+                sample.live_fee_amount,
+                sample.paper_quantity,
+                sample.live_quantity,
+                sample.price_divergence_bps,
+                sample.fee_divergence_bps,
+                sample.latency_divergence_ms,
+                i32::from(sample.breached),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Load recorded drift samples for one venue, optionally filtered to a UTC
+    /// day (`YYYY-MM-DD`).
+    pub fn load_drift_samples(
+        &self,
+        venue: &str,
+        utc_date: Option<&str>,
+    ) -> Result<Vec<DriftSampleRecord>, LedgerError> {
+        if let Some(date) = utc_date {
+            NaiveDate::parse_from_str(date, "%Y-%m-%d")
+                .map_err(|e| LedgerError::InvalidSnapshot(format!("invalid drift date: {e}")))?;
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT sample_id, recorded_at_utc, utc_date, venue, order_id, signal_id, symbol,
+                    side, paper_price, live_price, paper_fee_amount, live_fee_amount,
+                    paper_quantity, live_quantity, price_divergence_bps, fee_divergence_bps,
+                    latency_divergence_ms, breached
+             FROM drift_samples
+             WHERE venue = ?1 AND (?2 IS NULL OR utc_date = ?2)
+             ORDER BY rowid ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![venue, utc_date], |r| {
+                Ok(DriftSampleRecord {
+                    sample_id: r.get(0)?,
+                    recorded_at_utc: r.get(1)?,
+                    utc_date: r.get(2)?,
+                    venue: r.get(3)?,
+                    order_id: r.get(4)?,
+                    signal_id: r.get(5)?,
+                    symbol: r.get(6)?,
+                    side: r.get(7)?,
+                    paper_price: r.get(8)?,
+                    live_price: r.get(9)?,
+                    paper_fee_amount: r.get(10)?,
+                    live_fee_amount: r.get(11)?,
+                    paper_quantity: r.get(12)?,
+                    live_quantity: r.get(13)?,
+                    price_divergence_bps: r.get(14)?,
+                    fee_divergence_bps: r.get(15)?,
+                    latency_divergence_ms: r.get(16)?,
+                    breached: r.get::<_, i32>(17)? != 0,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     pub fn recover(&self) -> Result<RecoveredState, LedgerError> {
@@ -948,6 +1366,249 @@ impl PaperLedger {
             next_seq,
             fill_count: fill_count as usize,
         })
+    }
+}
+
+/// v5 -> v6: add the `api_costs` reporting table and the daily_stats API cost
+/// column. A future schema version is still refused by `open`.
+fn migrate_v5_to_v6(conn: &Connection) -> Result<(), LedgerError> {
+    conn.execute_batch(
+        "
+        PRAGMA user_version = 6;
+
+        CREATE TABLE IF NOT EXISTS api_costs (
+          utc_date TEXT NOT NULL,
+          account_id TEXT NOT NULL,
+          cost_label TEXT NOT NULL,
+          prompt_tokens INTEGER NOT NULL DEFAULT 0,
+          completion_tokens INTEGER NOT NULL DEFAULT 0,
+          estimated_cost_gbp TEXT NOT NULL,
+          updated_at_utc TEXT NOT NULL,
+          PRIMARY KEY (utc_date, account_id, cost_label)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_api_costs_account_date
+          ON api_costs (account_id, utc_date);
+        ",
+    )?;
+    let has_daily_stats: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'daily_stats'",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_daily_stats > 0 && !column_exists(conn, "daily_stats", "estimated_api_cost_gbp")? {
+        conn.execute(
+            "ALTER TABLE daily_stats ADD COLUMN estimated_api_cost_gbp TEXT NOT NULL DEFAULT '0'",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+/// v6 -> v7: `drift_samples` persists paper-vs-live paired fill divergence
+/// as decimal text for the canary go/no-go drift gate and daily reports.
+fn migrate_v6_to_v7(conn: &Connection) -> Result<(), LedgerError> {
+    conn.execute_batch(
+        "
+        PRAGMA user_version = 7;
+
+        CREATE TABLE IF NOT EXISTS drift_samples (
+          sample_id TEXT PRIMARY KEY,
+          recorded_at_utc TEXT NOT NULL,
+          utc_date TEXT NOT NULL,
+          venue TEXT NOT NULL,
+          order_id TEXT NOT NULL,
+          signal_id TEXT NOT NULL,
+          symbol TEXT NOT NULL,
+          side TEXT NOT NULL CHECK (side IN ('buy', 'sell')),
+          paper_price TEXT NOT NULL,
+          live_price TEXT NOT NULL,
+          paper_fee_amount TEXT NOT NULL,
+          live_fee_amount TEXT NOT NULL,
+          paper_quantity TEXT NOT NULL,
+          live_quantity TEXT NOT NULL,
+          price_divergence_bps TEXT NOT NULL,
+          fee_divergence_bps TEXT NOT NULL,
+          latency_divergence_ms INTEGER NOT NULL,
+          breached INTEGER NOT NULL CHECK (breached IN (0, 1))
+        );
+        CREATE INDEX IF NOT EXISTS idx_drift_samples_venue_date ON drift_samples (venue, utc_date);
+        ",
+    )?;
+    Ok(())
+}
+
+/// v4 -> v5: `setup_features` gains the symbol and the close-time join
+/// columns (`closed_at_utc`, `net_pnl_gbp`) used by the dataset exporter.
+fn migrate_v4_to_v5(conn: &Connection) -> Result<(), LedgerError> {
+    conn.execute_batch(
+        "
+        PRAGMA user_version = 5;
+
+        CREATE TABLE IF NOT EXISTS setup_features (
+          feature_id TEXT PRIMARY KEY,
+          signal_id TEXT NOT NULL,
+          account_id TEXT NOT NULL,
+          recorded_at_utc TEXT NOT NULL,
+          feature_schema_version INTEGER NOT NULL,
+          feature_snapshot_json TEXT NOT NULL,
+          meta_filter_json TEXT,
+          outcome_net_bps TEXT
+        );
+        ",
+    )?;
+    for (column, sql) in [
+        (
+            "symbol",
+            "ALTER TABLE setup_features ADD COLUMN symbol TEXT",
+        ),
+        (
+            "closed_at_utc",
+            "ALTER TABLE setup_features ADD COLUMN closed_at_utc TEXT",
+        ),
+        (
+            "net_pnl_gbp",
+            "ALTER TABLE setup_features ADD COLUMN net_pnl_gbp TEXT",
+        ),
+    ] {
+        if !column_exists(conn, "setup_features", column)? {
+            conn.execute(sql, [])?;
+        }
+    }
+    Ok(())
+}
+
+fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool, LedgerError> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Join the latest open entry snapshot for `(account_id, symbol)` to realized
+/// post-fee PnL derived from the fills of that round trip. Called inside
+/// `record_fill_idempotent`'s transaction when the sell fill flattens the
+/// position.
+fn attach_close_net_pnl(
+    conn: &Connection,
+    account_id: &str,
+    symbol: &str,
+    closed_at_utc: &str,
+    closing_fill_rowid: i64,
+) -> Result<(), LedgerError> {
+    let open: Option<(String, String)> = conn
+        .query_row(
+            "SELECT feature_id, signal_id FROM setup_features
+             WHERE account_id = ?1 AND symbol = ?2 AND net_pnl_gbp IS NULL
+             ORDER BY rowid DESC LIMIT 1",
+            params![account_id, symbol],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((feature_id, signal_id)) = open else {
+        return Ok(());
+    };
+
+    let min_buy_rowid: Option<i64> = conn
+        .query_row(
+            "SELECT MIN(f.rowid) FROM fills f
+             JOIN paper_open_orders p ON p.order_id = f.order_id
+             JOIN orders o ON o.order_id = f.order_id
+             WHERE p.account_id = ?1 AND p.symbol = ?2 AND p.side = 'buy' AND o.signal_id = ?3",
+            params![account_id, symbol, signal_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(min_buy_rowid) = min_buy_rowid else {
+        return Ok(());
+    };
+
+    let mut stmt = conn.prepare(
+        "SELECT p.side, f.price, f.fee_amount, f.fee_asset, f.base_asset, f.quote_asset,
+                f.gbp_value, f.gbp_fx_rate
+         FROM fills f
+         JOIN paper_open_orders p ON p.order_id = f.order_id
+         WHERE p.account_id = ?1 AND p.symbol = ?2 AND f.rowid >= ?3 AND f.rowid <= ?4
+         ORDER BY f.rowid ASC",
+    )?;
+    let mut buy_gbp = Decimal::ZERO;
+    let mut sell_gbp = Decimal::ZERO;
+    let rows = stmt.query_map(
+        params![account_id, symbol, min_buy_rowid, closing_fill_rowid],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+            ))
+        },
+    )?;
+    for row in rows {
+        let (side, price_s, fee_s, fee_asset, base_asset, quote_asset, gbp_value_s, fx_s) = row?;
+        let price =
+            Decimal::from_str(&price_s).map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?;
+        let fee_amount =
+            Decimal::from_str(&fee_s).map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?;
+        let gbp_value = Decimal::from_str(&gbp_value_s)
+            .map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?;
+        let gbp_fx_rate =
+            Decimal::from_str(&fx_s).map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?;
+        let fee_gbp = fill_fee_gbp(
+            fee_amount,
+            &fee_asset,
+            &base_asset,
+            &quote_asset,
+            price,
+            gbp_fx_rate,
+        );
+        match side.as_str() {
+            "buy" => buy_gbp += gbp_value + fee_gbp,
+            "sell" => sell_gbp += gbp_value - fee_gbp,
+            other => {
+                return Err(LedgerError::InvalidSnapshot(format!(
+                    "unknown fill side {other}"
+                )))
+            }
+        }
+    }
+    let net_pnl = crate::indicators::decimal_text(sell_gbp - buy_gbp);
+    conn.execute(
+        "UPDATE setup_features SET closed_at_utc = ?2, net_pnl_gbp = ?3
+         WHERE feature_id = ?1 AND net_pnl_gbp IS NULL",
+        params![feature_id, closed_at_utc, net_pnl],
+    )?;
+    Ok(())
+}
+
+/// Convert a fill fee into GBP using the fill's `fee_asset`, `quote_asset`,
+/// `gbp_fx_rate`, and (for a base-asset fee) its execution price.
+fn fill_fee_gbp(
+    fee_amount: Decimal,
+    fee_asset: &str,
+    base_asset: &str,
+    quote_asset: &str,
+    price: Decimal,
+    gbp_fx_rate: Decimal,
+) -> Decimal {
+    if fee_asset == "GBP" {
+        fee_amount
+    } else if fee_asset == quote_asset {
+        fee_amount * gbp_fx_rate
+    } else if fee_asset == base_asset {
+        fee_amount * price * gbp_fx_rate
+    } else {
+        fee_amount * gbp_fx_rate
     }
 }
 

@@ -40,6 +40,21 @@ jobs:
       - name: Rust tests
         run: cargo test --manifest-path engine/Cargo.toml --all-targets
 
+      - name: Rust format (ballast-tui)
+        run: cargo fmt --manifest-path tui/Cargo.toml --check
+
+      - name: Rust clippy (ballast-tui)
+        run: cargo clippy --manifest-path tui/Cargo.toml --all-targets -- -D warnings
+
+      - name: Cargo deny (ballast-tui)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: tui/Cargo.toml
+          command-arguments: advisories bans licenses sources
+
+      - name: Rust tests (ballast-tui)
+        run: cargo test --manifest-path tui/Cargo.toml --all-targets
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:

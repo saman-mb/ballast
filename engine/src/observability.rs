@@ -1,6 +1,8 @@
 //! Structured JSON observability, localhost-only health endpoint, and optional webhook.
 
 use crate::domain::FeedStatus;
+use crate::regime::Regime;
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -53,6 +55,8 @@ pub struct HealthSnapshot {
     pub kill_switch_reason: String,
     pub feed_status: Option<FeedStatus>,
     pub stuck_orders: usize,
+    pub regimes: BTreeMap<String, Regime>,
+    pub feed_latency_ms: Option<u64>,
 }
 
 /// Shared mutable health state updated by the daemon and read by `/health`.
@@ -87,6 +91,20 @@ impl HealthState {
             .stuck_orders = count;
     }
 
+    pub fn set_regimes(&self, regimes: BTreeMap<String, Regime>) {
+        self.inner
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .regimes = regimes;
+    }
+
+    pub fn set_feed_latency_ms(&self, latency_ms: Option<u64>) {
+        self.inner
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .feed_latency_ms = latency_ms;
+    }
+
     #[must_use]
     pub fn snapshot(&self) -> HealthSnapshot {
         self.inner.read().unwrap_or_else(|e| e.into_inner()).clone()
@@ -96,43 +114,44 @@ impl HealthState {
     #[must_use]
     pub fn render_body(&self) -> String {
         let s = self.snapshot();
-        if s.kill_switch_engaged {
-            return serde_json::json!({
+        let mut body = if s.kill_switch_engaged {
+            serde_json::json!({
                 "status": "halt",
                 "mode": "paper",
                 "reason": s.kill_switch_reason,
                 "kill_switch_engaged": true,
                 "stuck_orders": s.stuck_orders,
             })
-            .to_string();
-        }
-        let stale_reason = match s.feed_status {
-            Some(FeedStatus::Stale) => Some("feed stale"),
-            Some(FeedStatus::Disconnected) => Some("feed disconnected"),
-            Some(FeedStatus::Reconnecting) => Some("feed reconnecting"),
-            _ => None,
+        } else {
+            let stale_reason = match s.feed_status {
+                Some(FeedStatus::Stale) => Some("feed stale"),
+                Some(FeedStatus::Disconnected) => Some("feed disconnected"),
+                Some(FeedStatus::Reconnecting) => Some("feed reconnecting"),
+                _ => None,
+            };
+            if let Some(reason) = stale_reason {
+                serde_json::json!({
+                    "status": "stale",
+                    "mode": "paper",
+                    "reason": reason,
+                    "kill_switch_engaged": false,
+                    "stuck_orders": s.stuck_orders,
+                })
+            } else if s.stuck_orders > 0 {
+                serde_json::json!({
+                    "status": "stuck",
+                    "mode": "paper",
+                    "reason": format!("{} open order(s) stuck", s.stuck_orders),
+                    "kill_switch_engaged": false,
+                    "stuck_orders": s.stuck_orders,
+                })
+            } else {
+                serde_json::json!({"status": "ok", "mode": "paper"})
+            }
         };
-        if let Some(reason) = stale_reason {
-            return serde_json::json!({
-                "status": "stale",
-                "mode": "paper",
-                "reason": reason,
-                "kill_switch_engaged": false,
-                "stuck_orders": s.stuck_orders,
-            })
-            .to_string();
-        }
-        if s.stuck_orders > 0 {
-            return serde_json::json!({
-                "status": "stuck",
-                "mode": "paper",
-                "reason": format!("{} open order(s) stuck", s.stuck_orders),
-                "kill_switch_engaged": false,
-                "stuck_orders": s.stuck_orders,
-            })
-            .to_string();
-        }
-        r#"{"status":"ok","mode":"paper"}"#.to_owned()
+        body["regimes"] = serde_json::json!(s.regimes);
+        body["feed_latency_ms"] = serde_json::json!(s.feed_latency_ms);
+        body.to_string()
     }
 }
 

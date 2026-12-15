@@ -429,3 +429,44 @@ fn round_trip_cost_includes_taker_slippage_and_adverse_selection() {
     };
     assert_eq!(zero_slip.round_trip_cost_bps(), 10);
 }
+
+#[test]
+fn agent_cost_table_defaults_to_explicit_local_zero_and_rejects_unknown_label() {
+    use rust_decimal::Decimal;
+
+    let agent = load_agent_config_yaml(Path::new("../config/agent.example.yaml")).unwrap();
+    assert_eq!(agent.api_cost_label, "local");
+    assert_eq!(agent.api_cost_price_gbp().unwrap(), Decimal::ZERO);
+
+    let dir = tempdir().unwrap();
+    let paid = dir.path().join("paid.yaml");
+    std::fs::write(
+        &paid,
+        "mode: meta_filter\nbase_url: \"http://127.0.0.1:1/v1\"\nmodel: \"m\"\napi_key_env: \"\"\nspool_dir: \"agent/spool\"\nfeature_schema_version: 1\ntimeout_ms: 500\napi_cost_label: hosted_example\napi_cost_table:\n  local: \"0\"\n  hosted_example: \"0.00002\"\n",
+    )
+    .unwrap();
+    let paid_cfg = load_agent_config_yaml(&paid).unwrap();
+    assert_eq!(paid_cfg.api_cost_price_gbp().unwrap(), Decimal::new(2, 5));
+
+    let missing = dir.path().join("missing.yaml");
+    std::fs::write(
+        &missing,
+        "mode: meta_filter\nbase_url: \"http://127.0.0.1:1/v1\"\nmodel: \"m\"\napi_key_env: \"\"\nspool_dir: \"agent/spool\"\nfeature_schema_version: 1\ntimeout_ms: 500\napi_cost_label: unknown\napi_cost_table:\n  local: \"0\"\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        load_agent_config_yaml(&missing),
+        Err(ConfigError::InvalidFile(_))
+    ));
+
+    let negative = dir.path().join("negative.yaml");
+    std::fs::write(
+        &negative,
+        "mode: meta_filter\nbase_url: \"http://127.0.0.1:1/v1\"\nmodel: \"m\"\napi_key_env: \"\"\nspool_dir: \"agent/spool\"\nfeature_schema_version: 1\ntimeout_ms: 500\napi_cost_label: bad\napi_cost_table:\n  bad: \"-0.1\"\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        load_agent_config_yaml(&negative),
+        Err(ConfigError::InvalidFile(_))
+    ));
+}

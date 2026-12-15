@@ -1,6 +1,6 @@
 # Observability and UK CGT records
 
-The audit trail is the operational record and the tax record. `engine/src/audit.rs` holds it in memory. `db/schema.sql` is the SQLite shape a later phase will write. `schemas/audit-event.schema.json` is the document shape.
+The audit trail is the operational record and the tax record. `engine/src/audit.rs` holds it in memory. `db/schema.sql` is the SQLite shape the engine opens and migrates. `schemas/audit-event.schema.json` is the document shape.
 
 Nothing in the scaffold opens the database or sends an alert. Callers can append to `MemoryAuditLog` and read the events back. `run_scaffold` does not append.
 
@@ -13,6 +13,7 @@ Nothing in the scaffold opens the database or sends an alert. Callers can append
 | `orders` | Order id, signal id, UTC time, paper or live mode, venue, symbol, assets, side, type, time in force, quantity, limit price, status. |
 | `fills` | Fill id, order id, UTC time, base and quote assets, quantity, price, fee amount, fee asset, `gbp_value`, `gbp_fx_rate`, optional `gbp_fx_source`. |
 | `kill_switch_events` | Event id, UTC time, engaged flag, reason, and actor. |
+| `setup_features` | Entry snapshot id, signal id, account id, symbol, UTC time, `feature_schema_version`, v1 snapshot JSON, optional meta-filter JSON, close time, and realized post-fee `net_pnl_gbp` decimal text. See [`trade-feature-dataset.md`](trade-feature-dataset.md). |
 
 Quantities, prices, fees, and sterling amounts are `TEXT` decimal strings. Timestamps are UTC ISO-8601. Indexes exist on each event time column. Foreign keys tie rejections and orders to signals, and fills to orders.
 
@@ -33,6 +34,7 @@ Logs from a future launchd job go to `~/Library/Logs/ballast/`, outside the repo
 - Structured JSON logs include a `trace_id` linking market event, intent, risk decision, and paper fill.
 - Localhost-only health endpoint (`/health`, `/metrics`) refuses non-loopback bind addresses.
 - UTC-daily consistency reports are emitted in JSON and Markdown (including both UTC and `Europe/London` civil dates).
+- Per-account report fields include `net_pnl_after_fees_gbp`, `estimated_api_cost_gbp`, and `net_pnl_after_api_cost_gbp` as decimal text; flat days remain counted separately.
 
 ## UK CGT export
 

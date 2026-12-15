@@ -1,29 +1,37 @@
 //! 24/7 paper-only runtime supervisor, recovery, and graceful shutdown.
 
 use crate::adapter::{AdapterRegistry, MarketDataAdapter};
-use crate::agent_client::{FeatureSnapshotV1, MetaFilterAction, OpenAiMetaFilterClient};
-use crate::audit::MemoryAuditLog;
+use crate::agent_client::{
+    estimate_api_cost_gbp, filtered_quantity, FeatureSnapshotV1, OpenAiMetaFilterClient,
+    SignalDocumentV1, SpoolQueue,
+};
+use crate::audit::{AuditEvent, MemoryAuditLog};
 use crate::config::{
     enforce_scaffold_mode, load_agent_config_yaml, load_allowlist_yaml, load_fees_yaml,
     load_gbp_fx_yaml, load_risk_limits_yaml, AgentConfig, AgentMode, ConfigError, TradingMode,
 };
+use crate::dataset::PersistedFeatureSnapshotV1;
 use crate::domain::{CandleInterval, FeedStatus, MarketEvent, Symbol};
 use crate::fx::GbpFxRates;
-use crate::indicators::{atr_bps, spread_bps, OhlcBar};
+use crate::indicators::{atr_bps, decimal_text, feature_indicators_map, spread_bps, OhlcBar};
 use crate::kill_switch::KillSwitch;
-use crate::ledger::{LedgerLease, PaperLedger};
+use crate::ledger::{EntryFeatureRecord, LedgerLease, PaperLedger};
+use crate::live::{
+    engine_preflight, live_routing_disabled_message, startup_kill_switch, LiveVenue,
+};
 use crate::observability::{
     init_json_tracing, send_alert, serve_health_endpoint_with_state, HealthState,
     ObservabilityConfig,
 };
 use crate::paper_broker::{PaperFill, PaperFillBroker};
-use crate::regime::RegimeRouter;
+use crate::regime::{Regime, RegimeRouter};
 use crate::report::{compute_report, render_markdown, DailyDayInput};
 use crate::risk::{Allowlist, DailyControlsConfig, ProfitLockMode, RiskManager, SharedOrderBudget};
 use crate::strategy::range_mean_reversion::RangeMeanReversionStrategy;
 use crate::strategy::trend_breakout::TrendBreakoutStrategy;
 use crate::strategy::{
-    route_intent_to_paper_broker, strategy_configured_event, CandleAggregator, Intent, Strategy,
+    route_intent_to_paper_broker, strategy_configured_event, CandleAggregator, ClosedCandle,
+    Intent, IntentKind, Strategy,
 };
 use crate::transport::{run_public_ws_loop, BackoffPolicy, BookResync, WsTransportConfig};
 use chrono::Utc;
@@ -37,6 +45,19 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch, Mutex};
 use tokio::task::JoinHandle;
+
+/// Shadow paper account ids that mirror Strategy A and Strategy B entries
+/// through the meta filter without sharing control-account state.
+pub const STRATEGY_A_SHADOW_ACCOUNT: &str = "strategy_a_shadow";
+pub const STRATEGY_B_SHADOW_ACCOUNT: &str = "strategy_b_shadow";
+
+fn shadow_account_for(control_account: &str) -> &'static str {
+    if control_account == "strategy_a" {
+        STRATEGY_A_SHADOW_ACCOUNT
+    } else {
+        STRATEGY_B_SHADOW_ACCOUNT
+    }
+}
 
 /// Validate `BALLAST_MODE` from environment; live mode is always refused.
 pub fn validate_env_mode() -> Result<TradingMode, ConfigError> {
@@ -69,6 +90,11 @@ pub struct DaemonConfig {
     pub intervals: Vec<CandleInterval>,
     /// Optional webhook for operational alerts; `None` disables delivery.
     pub alert_webhook_url: Option<String>,
+    /// Explicit `--live` opt-in. Startup runs the live preflight checklist and
+    /// still refuses live routing in this build.
+    pub live: bool,
+    /// Recorded Phase 1 soak go/no-go review checked by live preflight.
+    pub soak_review_path: PathBuf,
 }
 
 impl Default for DaemonConfig {
@@ -88,6 +114,8 @@ impl Default for DaemonConfig {
             symbols: vec![Symbol::parse("BTC/GBP").unwrap()],
             intervals: vec![CandleInterval::M5, CandleInterval::H1],
             alert_webhook_url: None,
+            live: false,
+            soak_review_path: PathBuf::from(crate::live::DEFAULT_SOAK_REVIEW_PATH),
         }
     }
 }
@@ -234,6 +262,7 @@ async fn flush_day_stats(
                 f.fee_amount * rate
             })
             .sum();
+        let estimated_api_cost_gbp = l.load_api_cost_gbp(acct, day).unwrap_or(Decimal::ZERO);
         let day_in = DailyDayInput {
             utc_date: day,
             realized_pnl_gbp: eq - day_open,
@@ -250,6 +279,7 @@ async fn flush_day_stats(
             halt_events: usize::from(rm.daily_loss_halted || rm.manual_or_error_halted),
             profit_lock_events: usize::from(rm.profit_locked),
             regime_seconds: BTreeMap::new(),
+            estimated_api_cost_gbp,
         };
         let _ = l.upsert_daily_stats(acct, &day_in, day_open, eq, rm.day_peak_equity_gbp);
         if let Some(dir) = report_dir {
@@ -360,6 +390,7 @@ fn submit_intent_to_paper(
     open_exposure_gbp: Decimal,
     reference_price: Decimal,
     trace_id: &str,
+    entry_feature: Option<&EntryFeatureRecord>,
 ) -> bool {
     let open_pence = (open_exposure_gbp * Decimal::new(100, 0))
         .to_i64()
@@ -385,29 +416,52 @@ fn submit_intent_to_paper(
         Ok(oid) => {
             rm.record_success();
             tracing::info!(trace_id = trace_id, account = acct, order_id = %oid, "order accepted");
-            let _ = ledger.record_order_accepted_full(
-                &intent.intent_id,
-                &oid,
-                &intent.intent_id,
-                acct,
-                intent.symbol.as_str(),
-                if matches!(intent.kind, crate::strategy::IntentKind::EnterLong) {
-                    "buy"
-                } else {
-                    "sell"
-                },
-                intent.order_type,
-                if intent.order_type == crate::broker::OrderType::Market {
-                    crate::broker::TimeInForce::Ioc
-                } else {
-                    crate::broker::TimeInForce::Gtc
-                },
-                intent.quantity,
-                intent.limit_price,
-                intent.post_only,
-                intent.candle_close_utc,
-                audit,
-            );
+            let side = if matches!(intent.kind, crate::strategy::IntentKind::EnterLong) {
+                "buy"
+            } else {
+                "sell"
+            };
+            let time_in_force = if intent.order_type == crate::broker::OrderType::Market {
+                crate::broker::TimeInForce::Ioc
+            } else {
+                crate::broker::TimeInForce::Gtc
+            };
+            let recorded = match entry_feature {
+                Some(feature) => ledger.record_entry_order_accepted(
+                    &intent.intent_id,
+                    &oid,
+                    &intent.intent_id,
+                    acct,
+                    intent.symbol.as_str(),
+                    side,
+                    intent.order_type,
+                    time_in_force,
+                    intent.quantity,
+                    intent.limit_price,
+                    intent.post_only,
+                    intent.candle_close_utc,
+                    feature,
+                    audit,
+                ),
+                None => ledger.record_order_accepted_full(
+                    &intent.intent_id,
+                    &oid,
+                    &intent.intent_id,
+                    acct,
+                    intent.symbol.as_str(),
+                    side,
+                    intent.order_type,
+                    time_in_force,
+                    intent.quantity,
+                    intent.limit_price,
+                    intent.post_only,
+                    intent.candle_close_utc,
+                    audit,
+                ),
+            };
+            if let Err(err) = recorded {
+                tracing::warn!(trace_id = trace_id, account = acct, error = %err, "order ledger write failed");
+            }
             let _ = ledger.save_risk_state(acct, rm);
             persist_strategy_states(ledger, acct, strat);
             true
@@ -475,6 +529,7 @@ pub fn force_flatten_account(
             Decimal::ZERO,
             Decimal::ONE,
             &format!("flatten-{acct}"),
+            None,
         );
         if ok {
             strat.on_force_exit(sym);
@@ -485,12 +540,281 @@ pub fn force_flatten_account(
     submitted
 }
 
+/// Process one shadow account on a closed candle: keep its own strategy state
+/// and exits isolated, and copy a control entry through the meta filter into
+/// the shadow broker only. Shadow fills never touch control accounts, and a
+/// filter block writes an audited rejection with no shadow order.
+#[allow(clippy::too_many_arguments)]
+async fn process_shadow_candle(
+    account_id: &str,
+    utc_date: chrono::NaiveDate,
+    candle: &ClosedCandle,
+    regime: Regime,
+    shadow_broker: &PaperFillBroker,
+    shadow_brokers: &[&PaperFillBroker],
+    shadow_rm: &mut RiskManager,
+    shadow_strat: &mut dyn Strategy,
+    shadow_local_ks: &mut KillSwitch,
+    control_entry: Option<&(Intent, FeatureSnapshotV1)>,
+    meta_client: Option<&OpenAiMetaFilterClient>,
+    agent_cfg: &AgentConfig,
+    api_cost_price_gbp: Decimal,
+    fee_tier: &str,
+    allowlist: &Allowlist,
+    global_kill_switch: &KillSwitch,
+    ledger: &Arc<Mutex<PaperLedger>>,
+    audit: &mut MemoryAuditLog,
+    fx: &GbpFxRates,
+    last_prices: &HashMap<String, Decimal>,
+    rt_cost_bps: i64,
+    trace_id: &str,
+) {
+    let open_exp = open_exposure_gbp(shadow_broker, last_prices, fx);
+    let equity = shadow_broker.quote_cash() + open_exp;
+    shadow_rm.on_utc_date(candle.close_time.date_naive(), equity);
+    shadow_rm.update_equity(
+        equity,
+        shadow_local_ks,
+        audit,
+        &candle.close_time.to_rfc3339(),
+    );
+    let pos = shadow_broker.position_qty(candle.symbol.as_str());
+    let shadow_self_intent = shadow_strat.on_closed_candle(candle, regime, pos, equity);
+    let will_copy = meta_client.is_some() && control_entry.is_some();
+    let mut submitted_exit = false;
+    if let Some(si) = shadow_self_intent {
+        match si.kind {
+            IntentKind::EnterLong => {
+                // The shadow path never invents entries; only copied control
+                // entry decisions may become shadow orders.
+                if !will_copy {
+                    shadow_strat.on_reject(&si.symbol, si.kind);
+                }
+            }
+            IntentKind::ExitLong | IntentKind::ReduceLong => {
+                let shadow_open_exp = process_open_exposure_gbp(shadow_brokers, last_prices, fx);
+                let l = ledger.lock().await;
+                submit_intent_to_paper(
+                    &si,
+                    account_id,
+                    shadow_strat,
+                    allowlist,
+                    global_kill_switch,
+                    shadow_rm,
+                    shadow_broker,
+                    &l,
+                    audit,
+                    fx,
+                    rt_cost_bps,
+                    shadow_open_exp,
+                    candle.close,
+                    trace_id,
+                    None,
+                );
+                submitted_exit = true;
+            }
+        }
+    }
+
+    if !submitted_exit {
+        if let (Some(client), Some((control_intent, snapshot))) = (meta_client, control_entry) {
+            let mut intent = control_intent.clone();
+            let snap = snapshot.clone();
+            let mut meta_filter_json: Option<String> = None;
+            let mut blocked_detail: Option<String> = None;
+            match client.evaluate_with_usage(&snap).await {
+                Ok(eval) => {
+                    let cost = estimate_api_cost_gbp(eval.usage, api_cost_price_gbp);
+                    {
+                        let l = ledger.lock().await;
+                        if let Err(err) = l.record_api_cost(
+                            account_id,
+                            utc_date,
+                            &agent_cfg.api_cost_label,
+                            eval.usage.prompt_tokens,
+                            eval.usage.completion_tokens,
+                            cost,
+                        ) {
+                            tracing::warn!(
+                                trace_id = trace_id,
+                                account = account_id,
+                                error = %err,
+                                "api cost ledger write failed"
+                            );
+                        }
+                    }
+                    let response_json = serde_json::to_string(&eval.response).unwrap_or_default();
+                    meta_filter_json = Some(response_json);
+                    match filtered_quantity(intent.quantity, &eval.response) {
+                        Ok(Some(qty)) => intent.quantity = qty,
+                        Ok(None) => blocked_detail = Some(eval.response.rationale.clone()),
+                        Err(err) => {
+                            tracing::warn!(
+                                trace_id = trace_id,
+                                account = account_id,
+                                error = %err,
+                                "meta_filter response invalid; flat decision with no entry"
+                            );
+                            blocked_detail = Some(format!("invalid meta_filter response: {err}"));
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        trace_id = trace_id,
+                        account = account_id,
+                        error = %err,
+                        "meta_filter failed; flat decision with no entry"
+                    );
+                    blocked_detail = Some(format!("meta_filter failed: {err}"));
+                }
+            }
+
+            if let Some(detail) = blocked_detail {
+                let l = ledger.lock().await;
+                let _ = l.record_meta_filter_veto(
+                    &intent.intent_id,
+                    intent.symbol.as_str(),
+                    "buy",
+                    account_id,
+                    &detail,
+                );
+                audit.append(AuditEvent::RiskRejection {
+                    signal_id: intent.intent_id.clone(),
+                    rejected_at_utc: intent.candle_close_utc.to_rfc3339(),
+                    code: "meta_filter_veto".to_owned(),
+                });
+                shadow_strat.on_reject(&intent.symbol, intent.kind);
+                let _ = l.save_risk_state(account_id, shadow_rm);
+                persist_strategy_states(&l, account_id, shadow_strat);
+                tracing::info!(
+                    trace_id = trace_id,
+                    account = account_id,
+                    reason = %detail,
+                    "meta_filter blocked entry"
+                );
+            } else {
+                let entry_feature = match PersistedFeatureSnapshotV1::new(snap, fee_tier.to_owned())
+                    .to_json_string()
+                {
+                    Ok(json) => Some(EntryFeatureRecord {
+                        feature_id: uuid::Uuid::new_v4().to_string(),
+                        feature_schema_version: 1,
+                        feature_snapshot_json: json,
+                        meta_filter_json,
+                        recorded_at_utc: intent.candle_close_utc,
+                    }),
+                    Err(err) => {
+                        tracing::warn!(
+                            trace_id = trace_id,
+                            account = account_id,
+                            error = %err,
+                            "shadow feature snapshot serialization failed"
+                        );
+                        None
+                    }
+                };
+                let shadow_open_exp = process_open_exposure_gbp(shadow_brokers, last_prices, fx);
+                let l = ledger.lock().await;
+                submit_intent_to_paper(
+                    &intent,
+                    account_id,
+                    shadow_strat,
+                    allowlist,
+                    global_kill_switch,
+                    shadow_rm,
+                    shadow_broker,
+                    &l,
+                    audit,
+                    fx,
+                    rt_cost_bps,
+                    shadow_open_exp,
+                    candle.close,
+                    trace_id,
+                    entry_feature.as_ref(),
+                );
+            }
+        }
+    }
+
+    let l = ledger.lock().await;
+    persist_strategy_states(&l, account_id, shadow_strat);
+}
+
+/// Intra-bar protective exit handling for one isolated shadow account.
+#[allow(clippy::too_many_arguments)]
+async fn process_shadow_tick(
+    account_id: &str,
+    tick_sym: &Symbol,
+    tick_ts: chrono::DateTime<Utc>,
+    tick_px: Decimal,
+    shadow_broker: &PaperFillBroker,
+    shadow_brokers: &[&PaperFillBroker],
+    shadow_rm: &mut RiskManager,
+    shadow_strat: &mut dyn Strategy,
+    shadow_local_ks: &mut KillSwitch,
+    allowlist: &Allowlist,
+    global_kill_switch: &KillSwitch,
+    ledger: &Arc<Mutex<PaperLedger>>,
+    audit: &mut MemoryAuditLog,
+    fx: &GbpFxRates,
+    last_prices: &HashMap<String, Decimal>,
+    rt_cost_bps: i64,
+    trace_id: &str,
+) {
+    let open_exp = open_exposure_gbp(shadow_broker, last_prices, fx);
+    let equity = shadow_broker.quote_cash() + open_exp;
+    shadow_rm.on_utc_date(tick_ts.date_naive(), equity);
+    shadow_rm.update_equity(equity, shadow_local_ks, audit, &tick_ts.to_rfc3339());
+    let pos = shadow_broker.position_qty(tick_sym.as_str());
+    if let Some(intent) = shadow_strat.on_tick(tick_sym, tick_px, pos, tick_ts) {
+        let shadow_open_exp = process_open_exposure_gbp(shadow_brokers, last_prices, fx);
+        let l = ledger.lock().await;
+        submit_intent_to_paper(
+            &intent,
+            account_id,
+            shadow_strat,
+            allowlist,
+            global_kill_switch,
+            shadow_rm,
+            shadow_broker,
+            &l,
+            audit,
+            fx,
+            rt_cost_bps,
+            shadow_open_exp,
+            tick_px,
+            trace_id,
+            None,
+        );
+    }
+}
+
+/// Evaluate live preflight and refuse live routing. Runs before the ledger
+/// lease, health listener, or any adapter so a refused live startup has no
+/// side effects.
+fn refuse_live_startup(cfg: &DaemonConfig) -> String {
+    let venue = match LiveVenue::parse(&cfg.venue) {
+        Ok(venue) => venue,
+        Err(err) => return format!("live mode refused: {err}"),
+    };
+    let kill_switch = startup_kill_switch(&cfg.db_path);
+    let outcome = engine_preflight(true, venue, &cfg.soak_review_path, kill_switch.as_ref());
+    if !outcome.is_live_ready() {
+        return format!("live mode refused: {}", outcome.report());
+    }
+    live_routing_disabled_message()
+}
+
 /// Run the 24/7 supervised paper daemon until `shutdown_rx` becomes `true`.
 pub async fn run_daemon_until_shutdown(
     cfg: DaemonConfig,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let _ = validate_env_mode().map_err(|e| e.to_string())?;
+    if cfg.live {
+        return Err(refuse_live_startup(&cfg));
+    }
     init_json_tracing();
     let _db_lease = LedgerLease::try_acquire(&cfg.db_path).map_err(|e| e.to_string())?;
 
@@ -568,6 +892,14 @@ pub async fn run_daemon_until_shutdown(
         crate::strategy::range_mean_reversion::RangeMeanReversionConfig::default(),
         fx.clone(),
     );
+    let mut strat_a_shadow = TrendBreakoutStrategy::new_with_fx(
+        crate::strategy::trend_breakout::TrendBreakoutConfig::default(),
+        fx.clone(),
+    );
+    let mut strat_b_shadow = RangeMeanReversionStrategy::new_with_fx(
+        crate::strategy::range_mean_reversion::RangeMeanReversionConfig::default(),
+        fx.clone(),
+    );
 
     let broker_a = Arc::new(PaperFillBroker::new_for_account(
         "strategy_a",
@@ -581,91 +913,140 @@ pub async fn run_daemon_until_shutdown(
         starting_equity,
         fee_schedule.clone(),
     ));
-    broker_a.set_gbp_fx_rates(fx.clone());
-    broker_b.set_gbp_fx_rates(fx.clone());
+    let broker_a_shadow = Arc::new(PaperFillBroker::new_for_account(
+        STRATEGY_A_SHADOW_ACCOUNT,
+        &cfg.venue,
+        starting_equity,
+        fee_schedule.clone(),
+    ));
+    let broker_b_shadow = Arc::new(PaperFillBroker::new_for_account(
+        STRATEGY_B_SHADOW_ACCOUNT,
+        &cfg.venue,
+        starting_equity,
+        fee_schedule.clone(),
+    ));
+    for broker in [&broker_a, &broker_b, &broker_a_shadow, &broker_b_shadow] {
+        broker.set_gbp_fx_rates(fx.clone());
+    }
     for sym in &cfg.symbols {
         let meta = adapter
             .default_instrument_meta(sym)
             .map_err(|e| e.to_string())?;
         broker_a.register_instrument(meta.clone());
-        broker_b.register_instrument(meta);
+        broker_b.register_instrument(meta.clone());
+        broker_a_shadow.register_instrument(meta.clone());
+        broker_b_shadow.register_instrument(meta);
     }
 
     let shared_order_budget = Arc::new(SharedOrderBudget::new());
     let mut rm_a = RiskManager::new(limits, controls, today);
     let mut rm_b = RiskManager::new(limits, controls, today);
+    let mut rm_a_shadow = RiskManager::new(limits, controls, today);
+    let mut rm_b_shadow = RiskManager::new(limits, controls, today);
     rm_a.attach_shared_order_budget(Arc::clone(&shared_order_budget));
     rm_b.attach_shared_order_budget(Arc::clone(&shared_order_budget));
+    let mut shadow_ks_a = KillSwitch::clear("shadow local").map_err(|e| e.to_string())?;
+    let mut shadow_ks_b = KillSwitch::clear("shadow local").map_err(|e| e.to_string())?;
     let mut kill_switch;
 
     {
         let l = ledger.lock().await;
-        l.ensure_account("strategy_a", starting_equity)
-            .map_err(|e| e.to_string())?;
-        l.ensure_account("strategy_b", starting_equity)
-            .map_err(|e| e.to_string())?;
+        for acct in [
+            "strategy_a",
+            "strategy_b",
+            STRATEGY_A_SHADOW_ACCOUNT,
+            STRATEGY_B_SHADOW_ACCOUNT,
+        ] {
+            l.ensure_account(acct, starting_equity)
+                .map_err(|e| e.to_string())?;
+        }
         let rec = l.recover().map_err(|e| e.to_string())?;
         kill_switch = rec.kill_switch;
 
-        let cash_a = rec
-            .accounts
-            .iter()
-            .find(|(id, _)| id == "strategy_a")
-            .map_or(starting_equity, |(_, c)| *c);
-        let cash_b = rec
-            .accounts
-            .iter()
-            .find(|(id, _)| id == "strategy_b")
-            .map_or(starting_equity, |(_, c)| *c);
-        let pos_a: HashMap<String, Decimal> = rec
-            .positions
-            .iter()
-            .filter(|(a, _, _)| a == "strategy_a")
-            .map(|(_, s, q)| (s.clone(), *q))
-            .collect();
-        let pos_b: HashMap<String, Decimal> = rec
-            .positions
-            .iter()
-            .filter(|(a, _, _)| a == "strategy_b")
-            .map(|(_, s, q)| (s.clone(), *q))
-            .collect();
+        let cash_of = |acct: &str| {
+            rec.accounts
+                .iter()
+                .find(|(id, _)| id == acct)
+                .map_or(starting_equity, |(_, c)| *c)
+        };
+        let pos_of = |acct: &str| -> HashMap<String, Decimal> {
+            rec.positions
+                .iter()
+                .filter(|(a, _, _)| a == acct)
+                .map(|(_, s, q)| (s.clone(), *q))
+                .collect()
+        };
+        let open_of = |acct: &str| -> Vec<_> {
+            rec.open_orders
+                .iter()
+                .filter(|o| o.account_id == acct)
+                .cloned()
+                .collect()
+        };
 
-        let open_a: Vec<_> = rec
-            .open_orders
-            .iter()
-            .filter(|o| o.account_id == "strategy_a")
-            .cloned()
-            .collect();
-        let open_b: Vec<_> = rec
-            .open_orders
-            .into_iter()
-            .filter(|o| o.account_id == "strategy_b")
-            .collect();
-
-        broker_a.rehydrate(cash_a, pos_a, open_a, rec.next_seq);
-        broker_b.rehydrate(cash_b, pos_b, open_b, rec.next_seq);
+        broker_a.rehydrate(
+            cash_of("strategy_a"),
+            pos_of("strategy_a"),
+            open_of("strategy_a"),
+            rec.next_seq,
+        );
+        broker_b.rehydrate(
+            cash_of("strategy_b"),
+            pos_of("strategy_b"),
+            open_of("strategy_b"),
+            rec.next_seq,
+        );
+        broker_a_shadow.rehydrate(
+            cash_of(STRATEGY_A_SHADOW_ACCOUNT),
+            pos_of(STRATEGY_A_SHADOW_ACCOUNT),
+            open_of(STRATEGY_A_SHADOW_ACCOUNT),
+            rec.next_seq,
+        );
+        broker_b_shadow.rehydrate(
+            cash_of(STRATEGY_B_SHADOW_ACCOUNT),
+            pos_of(STRATEGY_B_SHADOW_ACCOUNT),
+            open_of(STRATEGY_B_SHADOW_ACCOUNT),
+            rec.next_seq,
+        );
         l.load_risk_state("strategy_a", &mut rm_a)
             .map_err(|e| e.to_string())?;
         l.load_risk_state("strategy_b", &mut rm_b)
             .map_err(|e| e.to_string())?;
-        let seed_date = rm_a.current_utc_date.max(rm_b.current_utc_date);
+        l.load_risk_state(STRATEGY_A_SHADOW_ACCOUNT, &mut rm_a_shadow)
+            .map_err(|e| e.to_string())?;
+        l.load_risk_state(STRATEGY_B_SHADOW_ACCOUNT, &mut rm_b_shadow)
+            .map_err(|e| e.to_string())?;
+        let seed_date = rm_a
+            .current_utc_date
+            .max(rm_b.current_utc_date)
+            .max(rm_a_shadow.current_utc_date)
+            .max(rm_b_shadow.current_utc_date);
         let seeded_orders = rm_a.orders_today.max(rm_b.orders_today);
         shared_order_budget.seed(seed_date, seeded_orders);
         rm_a.orders_today = seeded_orders;
         rm_b.orders_today = seeded_orders;
-        let states_a = l
-            .load_strategy_states("strategy_a")
-            .map_err(|e| e.to_string())?;
-        let states_b = l
-            .load_strategy_states("strategy_b")
-            .map_err(|e| e.to_string())?;
-        strat_a.rehydrate_symbol_states(states_a);
-        strat_b.rehydrate_symbol_states(states_b);
+        for (acct, strat) in [
+            ("strategy_a", &mut strat_a as &mut dyn Strategy),
+            ("strategy_b", &mut strat_b as &mut dyn Strategy),
+            (
+                STRATEGY_A_SHADOW_ACCOUNT,
+                &mut strat_a_shadow as &mut dyn Strategy,
+            ),
+            (
+                STRATEGY_B_SHADOW_ACCOUNT,
+                &mut strat_b_shadow as &mut dyn Strategy,
+            ),
+        ] {
+            let states = l.load_strategy_states(acct).map_err(|e| e.to_string())?;
+            strat.rehydrate_symbol_states(states);
+        }
     }
 
     health.set_kill_switch(kill_switch.is_engaged(), kill_switch.reason().to_owned());
     let initial_stuck = broker_a.stuck_open_orders(Utc::now(), chrono::Duration::minutes(5))
-        + broker_b.stuck_open_orders(Utc::now(), chrono::Duration::minutes(5));
+        + broker_b.stuck_open_orders(Utc::now(), chrono::Duration::minutes(5))
+        + broker_a_shadow.stuck_open_orders(Utc::now(), chrono::Duration::minutes(5))
+        + broker_b_shadow.stuck_open_orders(Utc::now(), chrono::Duration::minutes(5));
     health.set_stuck_orders(initial_stuck);
     if initial_stuck > 0 {
         emit_alert(
@@ -747,8 +1128,20 @@ pub async fn run_daemon_until_shutdown(
         },
     );
 
+    agent_cfg.validate_api_cost().map_err(|e| e.to_string())?;
+    let api_cost_price_gbp = agent_cfg.api_cost_price_gbp().map_err(|e| e.to_string())?;
     let meta_client = if agent_cfg.mode == AgentMode::MetaFilter {
-        OpenAiMetaFilterClient::new(agent_cfg.clone()).ok()
+        Some(OpenAiMetaFilterClient::new(agent_cfg.clone()).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    let shadow_active = meta_client.is_some();
+    let spool_queue = if agent_cfg.mode == AgentMode::Spool {
+        let queue = SpoolQueue::default_dir(agent_cfg.resolved_spool_dir());
+        if let Err(err) = queue.recover() {
+            tracing::warn!(error = %err, "spool recovery failed; continuing fail-open");
+        }
+        Some(queue)
     } else {
         None
     };
@@ -766,6 +1159,8 @@ pub async fn run_daemon_until_shutdown(
         .symbol_states()
         .into_iter()
         .chain(strat_b.symbol_states())
+        .chain(strat_a_shadow.symbol_states())
+        .chain(strat_b_shadow.symbol_states())
     {
         if let Some(entry) = state.entry_price {
             last_prices.entry(sym.as_str().to_owned()).or_insert(entry);
@@ -774,6 +1169,7 @@ pub async fn run_daemon_until_shutdown(
     let mut audit = MemoryAuditLog::new();
     let mut current_day = today;
     let started_at = Instant::now();
+    let mut last_event_at: Option<Instant> = None;
     let mut stale_feed_seconds: u64 = 0;
     let mut stale_alerted = false;
     let mut stuck_alerted = false;
@@ -791,6 +1187,12 @@ pub async fn run_daemon_until_shutdown(
             }
             maybe_ev = ev_rx.recv() => {
                 let Some(ev) = maybe_ev else { break; };
+                let arrived_at = Instant::now();
+                let feed_latency_ms = last_event_at.replace(arrived_at).map_or(0, |previous| {
+                    u64::try_from(arrived_at.duration_since(previous).as_millis())
+                        .unwrap_or(u64::MAX)
+                });
+                health.set_feed_latency_ms(Some(feed_latency_ms));
                 let trace_id = uuid::Uuid::new_v4().to_string();
                 // A kill-switch engage during this event is recorded once and
                 // force-flattens open longs at the end of the event.
@@ -801,13 +1203,33 @@ pub async fn run_daemon_until_shutdown(
                 // day's baseline is captured.
                 if let Some(day) = event_timestamp(&ev).map(|ts| ts.date_naive()) {
                     if day > current_day {
+                        let mut flush_accounts: Vec<(
+                            &str,
+                            &PaperFillBroker,
+                            &RiskManager,
+                            &dyn Strategy,
+                        )> = vec![
+                            ("strategy_a", &broker_a, &rm_a, &strat_a as &dyn Strategy),
+                            ("strategy_b", &broker_b, &rm_b, &strat_b as &dyn Strategy),
+                        ];
+                        if shadow_active {
+                            flush_accounts.push((
+                                STRATEGY_A_SHADOW_ACCOUNT,
+                                &broker_a_shadow,
+                                &rm_a_shadow,
+                                &strat_a_shadow as &dyn Strategy,
+                            ));
+                            flush_accounts.push((
+                                STRATEGY_B_SHADOW_ACCOUNT,
+                                &broker_b_shadow,
+                                &rm_b_shadow,
+                                &strat_b_shadow as &dyn Strategy,
+                            ));
+                        }
                         flush_day_stats(
                             &ledger,
                             cfg.report_dir.as_deref(),
-                            &[
-                                ("strategy_a", &broker_a, &rm_a, &strat_a as &dyn Strategy),
-                                ("strategy_b", &broker_b, &rm_b, &strat_b as &dyn Strategy),
-                            ],
+                            &flush_accounts,
                             &last_prices,
                             &fx,
                             current_day,
@@ -827,6 +1249,8 @@ pub async fn run_daemon_until_shutdown(
                         FeedStatus::Stale => {
                             rm_a.set_feed_stale(120, &mut audit, &now_s);
                             rm_b.set_feed_stale(120, &mut audit, &now_s);
+                            rm_a_shadow.set_feed_stale(120, &mut audit, &now_s);
+                            rm_b_shadow.set_feed_stale(120, &mut audit, &now_s);
                             stale_feed_seconds = stale_feed_seconds.saturating_add(120);
                             if !stale_alerted {
                                 stale_alerted = true;
@@ -841,10 +1265,14 @@ pub async fn run_daemon_until_shutdown(
                         FeedStatus::Disconnected => {
                             rm_a.record_error(&mut kill_switch, &mut audit, &now_s);
                             rm_b.record_error(&mut kill_switch, &mut audit, &now_s);
+                            rm_a_shadow.record_error(&mut shadow_ks_a, &mut audit, &now_s);
+                            rm_b_shadow.record_error(&mut shadow_ks_b, &mut audit, &now_s);
                         }
                         FeedStatus::Connected => {
                             rm_a.record_success();
                             rm_b.record_success();
+                            rm_a_shadow.record_success();
+                            rm_b_shadow.record_success();
                             stale_alerted = false;
                         }
                         FeedStatus::Reconnecting => {}
@@ -855,12 +1283,26 @@ pub async fn run_daemon_until_shutdown(
                     let l = ledger.lock().await;
                     let _ = l.save_risk_state("strategy_a", &rm_a);
                     let _ = l.save_risk_state("strategy_b", &rm_b);
+                    if shadow_active {
+                        let _ = l.save_risk_state(STRATEGY_A_SHADOW_ACCOUNT, &rm_a_shadow);
+                        let _ = l.save_risk_state(STRATEGY_B_SHADOW_ACCOUNT, &rm_b_shadow);
+                    }
                 }
 
                 // Process fills for both independent £1,000 accounts.
                 for (acct, brk, strat) in [
                     ("strategy_a", &broker_a, &mut strat_a as &mut dyn Strategy),
                     ("strategy_b", &broker_b, &mut strat_b as &mut dyn Strategy),
+                    (
+                        STRATEGY_A_SHADOW_ACCOUNT,
+                        &broker_a_shadow,
+                        &mut strat_a_shadow as &mut dyn Strategy,
+                    ),
+                    (
+                        STRATEGY_B_SHADOW_ACCOUNT,
+                        &broker_b_shadow,
+                        &mut strat_b_shadow as &mut dyn Strategy,
+                    ),
                 ] {
                     let fills = brk.on_market_event(&ev);
                     let cancels = brk.take_cancelled_orders();
@@ -987,8 +1429,52 @@ pub async fn run_daemon_until_shutdown(
                                 process_open_exp,
                                 tick_px,
                                 &trace_id,
+                                None,
                             );
                         }
+                    }
+                    if shadow_active {
+                        let shadow_brokers = [broker_a_shadow.as_ref(), broker_b_shadow.as_ref()];
+                        process_shadow_tick(
+                            STRATEGY_A_SHADOW_ACCOUNT,
+                            &tick_sym,
+                            tick_ts,
+                            tick_px,
+                            broker_a_shadow.as_ref(),
+                            &shadow_brokers,
+                            &mut rm_a_shadow,
+                            &mut strat_a_shadow,
+                            &mut shadow_ks_a,
+                            &allowlist,
+                            &kill_switch,
+                            &ledger,
+                            &mut audit,
+                            &fx,
+                            &last_prices,
+                            rt_cost_bps,
+                            &trace_id,
+                        )
+                        .await;
+                        process_shadow_tick(
+                            STRATEGY_B_SHADOW_ACCOUNT,
+                            &tick_sym,
+                            tick_ts,
+                            tick_px,
+                            broker_b_shadow.as_ref(),
+                            &shadow_brokers,
+                            &mut rm_b_shadow,
+                            &mut strat_b_shadow,
+                            &mut shadow_ks_b,
+                            &allowlist,
+                            &kill_switch,
+                            &ledger,
+                            &mut audit,
+                            &fx,
+                            &last_prices,
+                            rt_cost_bps,
+                            &trace_id,
+                        )
+                        .await;
                     }
                 }
 
@@ -999,7 +1485,8 @@ pub async fn run_daemon_until_shutdown(
                         .entry((candle.symbol.clone(), candle.interval))
                         .or_default();
                     crate::indicators::push_capped(iv_bars, candle.as_bar());
-                    let adx_v = crate::indicators::adx(iv_bars, 14).unwrap_or(Decimal::new(20, 0));
+                    let adx_v = crate::indicators::adx(iv_bars, 14)
+                        .unwrap_or(Decimal::new(20, 0));
                     let atr_v = atr_bps(iv_bars, 14)
                         .unwrap_or(Decimal::ZERO); // unknown ATR is warmup, not chaos
                     let spread_v = spreads
@@ -1008,7 +1495,16 @@ pub async fn run_daemon_until_shutdown(
                         .unwrap_or(Decimal::ZERO); // unknown spread is warmup, not illiquid
                     let router = routers.entry(candle.symbol.clone()).or_default();
                     let regime = router.update(adx_v, atr_v, spread_v, feed_stale);
+                    health.set_regimes(
+                        routers
+                            .iter()
+                            .map(|(symbol, router)| (symbol.as_str().to_owned(), router.current()))
+                            .collect(),
+                    );
+                    let feature_indicators = feature_indicators_map(iv_bars);
 
+                    let mut shadow_copies: HashMap<String, (Intent, FeatureSnapshotV1)> =
+                        HashMap::new();
                     for (acct, brk, rm, strat) in [
                         ("strategy_a", &broker_a, &mut rm_a, &mut strat_a as &mut dyn Strategy),
                         ("strategy_b", &broker_b, &mut rm_b, &mut strat_b as &mut dyn Strategy),
@@ -1025,59 +1521,78 @@ pub async fn run_daemon_until_shutdown(
                         let pos = brk.position_qty(candle.symbol.as_str());
                         let day_pnl_bps = day_pnl_bps_from_open(equity, rm.day_open_equity_gbp);
 
-                        if let Some(mut intent) = strat.on_closed_candle(&candle, regime, pos, equity) {
+                        if let Some(intent) =
+                            strat.on_closed_candle(&candle, regime, pos, equity)
+                        {
                             let snap = FeatureSnapshotV1 {
                                 feature_schema_version: 1,
                                 symbol: candle.symbol.as_str().to_owned(),
                                 regime,
                                 strategy_id: strat.id().to_owned(),
                                 candle_close_utc: candle.close_time.to_rfc3339(),
-                                spread_bps: spread_v.to_string(),
+                                spread_bps: decimal_text(spread_v),
                                 expected_move_bps: intent.expected_move_bps,
                                 round_trip_cost_bps: rt_cost_bps,
                                 day_pnl_bps,
                                 open_positions: usize::from(pos > Decimal::ZERO),
-                                indicators: BTreeMap::new(),
+                                indicators: feature_indicators.clone(),
                             };
-                            let snap_json = serde_json::to_string(&snap).unwrap_or_default();
-
-                            let mut vetoed = false;
-                            let mut mf_json: Option<String> = None;
-                            if let Some(client) = &meta_client {
-                                match client.evaluate(&snap).await {
-                                    Ok(resp) => {
-                                        mf_json = serde_json::to_string(&resp).ok();
-                                        match resp.action {
-                                            MetaFilterAction::Veto => vetoed = true,
-                                            MetaFilterAction::Scale => {
-                                                if let Ok(m) = resp.validated_multiplier() {
-                                                    intent.quantity *= m;
-                                                }
-                                            }
-                                            MetaFilterAction::Approve => {}
-                                        }
-                                    }
-                                    Err(err) => {
-                                        tracing::warn!(trace_id = %trace_id, error = %err, "meta_filter failed; continuing fail-safe");
-                                        let now_s = Utc::now().to_rfc3339();
-                                        rm.record_error(&mut kill_switch, &mut audit, &now_s);
+                            if matches!(intent.kind, IntentKind::EnterLong) {
+                                if let Some(queue) = &spool_queue {
+                                    let doc = SignalDocumentV1::from_intent(
+                                        &intent,
+                                        strat.id(),
+                                        None,
+                                    );
+                                    if let Err(err) = queue.enqueue(&doc) {
+                                        tracing::warn!(
+                                            trace_id = %trace_id,
+                                            account = acct,
+                                            error = %err,
+                                            "spool enqueue failed; continuing fail-open"
+                                        );
                                     }
                                 }
-                            }
-
-                            {
-                                let l = ledger.lock().await;
-                                let _ = l.record_setup_feature(
-                                    &uuid::Uuid::new_v4().to_string(),
-                                    &intent.intent_id,
-                                    acct,
-                                    1,
-                                    &snap_json,
-                                    mf_json.as_deref(),
+                                let shadow_acct = shadow_account_for(acct);
+                                let mut shadow_intent = intent.clone();
+                                shadow_intent.intent_id =
+                                    format!("{shadow_acct}-{}", intent.intent_id);
+                                shadow_copies.insert(
+                                    acct.to_owned(),
+                                    (shadow_intent, snap.clone()),
                                 );
                             }
 
-                            if !vetoed && intent.quantity > Decimal::ZERO {
+                            let entry_feature = if matches!(
+                                intent.kind,
+                                IntentKind::EnterLong
+                            ) {
+                                let persisted = PersistedFeatureSnapshotV1::new(
+                                    snap.clone(),
+                                    fee_schedule.fee_tier_text(),
+                                );
+                                match persisted.to_json_string() {
+                                    Ok(json) => Some(EntryFeatureRecord {
+                                        feature_id: uuid::Uuid::new_v4().to_string(),
+                                        feature_schema_version: 1,
+                                        feature_snapshot_json: json,
+                                        meta_filter_json: None,
+                                        recorded_at_utc: intent.candle_close_utc,
+                                    }),
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            trace_id = %trace_id,
+                                            error = %err,
+                                            "feature snapshot serialization failed"
+                                        );
+                                        None
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+
+                            if intent.quantity > Decimal::ZERO {
                                 let process_open_exp = process_open_exposure_gbp(
                                     &[broker_a.as_ref(), broker_b.as_ref()],
                                     &last_prices,
@@ -1099,6 +1614,7 @@ pub async fn run_daemon_until_shutdown(
                                     process_open_exp,
                                     candle.close,
                                     &trace_id,
+                                    entry_feature.as_ref(),
                                 );
                             } else {
                                 strat.on_reject(&intent.symbol, intent.kind);
@@ -1106,6 +1622,62 @@ pub async fn run_daemon_until_shutdown(
                         }
                         let l = ledger.lock().await;
                         persist_strategy_states(&l, acct, &*strat);
+                    }
+
+                    if shadow_active {
+                        let shadow_brokers =
+                            [broker_a_shadow.as_ref(), broker_b_shadow.as_ref()];
+                        let fee_tier = fee_schedule.fee_tier_text();
+                        process_shadow_candle(
+                            STRATEGY_A_SHADOW_ACCOUNT,
+                            current_day,
+                            &candle,
+                            regime,
+                            broker_a_shadow.as_ref(),
+                            &shadow_brokers,
+                            &mut rm_a_shadow,
+                            &mut strat_a_shadow,
+                            &mut shadow_ks_a,
+                            shadow_copies.get("strategy_a"),
+                            meta_client.as_ref(),
+                            &agent_cfg,
+                            api_cost_price_gbp,
+                            &fee_tier,
+                            &allowlist,
+                            &kill_switch,
+                            &ledger,
+                            &mut audit,
+                            &fx,
+                            &last_prices,
+                            rt_cost_bps,
+                            &trace_id,
+                        )
+                        .await;
+                        process_shadow_candle(
+                            STRATEGY_B_SHADOW_ACCOUNT,
+                            current_day,
+                            &candle,
+                            regime,
+                            broker_b_shadow.as_ref(),
+                            &shadow_brokers,
+                            &mut rm_b_shadow,
+                            &mut strat_b_shadow,
+                            &mut shadow_ks_b,
+                            shadow_copies.get("strategy_b"),
+                            meta_client.as_ref(),
+                            &agent_cfg,
+                            api_cost_price_gbp,
+                            &fee_tier,
+                            &allowlist,
+                            &kill_switch,
+                            &ledger,
+                            &mut audit,
+                            &fx,
+                            &last_prices,
+                            rt_cost_bps,
+                            &trace_id,
+                        )
+                        .await;
                     }
                 }
 
@@ -1129,6 +1701,18 @@ pub async fn run_daemon_until_shutdown(
                             &broker_b,
                             &mut rm_b,
                             &mut strat_b as &mut dyn Strategy,
+                        ),
+                        (
+                            STRATEGY_A_SHADOW_ACCOUNT,
+                            &broker_a_shadow,
+                            &mut rm_a_shadow,
+                            &mut strat_a_shadow as &mut dyn Strategy,
+                        ),
+                        (
+                            STRATEGY_B_SHADOW_ACCOUNT,
+                            &broker_b_shadow,
+                            &mut rm_b_shadow,
+                            &mut strat_b_shadow as &mut dyn Strategy,
                         ),
                     ] {
                         let n = force_flatten_account(
@@ -1170,7 +1754,11 @@ pub async fn run_daemon_until_shutdown(
 
                 let now_for_stuck = event_timestamp(&ev).unwrap_or_else(Utc::now);
                 let stuck = broker_a.stuck_open_orders(now_for_stuck, chrono::Duration::minutes(5))
-                    + broker_b.stuck_open_orders(now_for_stuck, chrono::Duration::minutes(5));
+                    + broker_b.stuck_open_orders(now_for_stuck, chrono::Duration::minutes(5))
+                    + broker_a_shadow
+                        .stuck_open_orders(now_for_stuck, chrono::Duration::minutes(5))
+                    + broker_b_shadow
+                        .stuck_open_orders(now_for_stuck, chrono::Duration::minutes(5));
                 health.set_stuck_orders(stuck);
                 if stuck > 0 && !stuck_alerted {
                     stuck_alerted = true;
@@ -1189,13 +1777,28 @@ pub async fn run_daemon_until_shutdown(
 
     // Flush the current UTC day's snapshots, daily_stats, and optional
     // JSON/Markdown report on graceful shutdown.
+    let mut flush_accounts: Vec<(&str, &PaperFillBroker, &RiskManager, &dyn Strategy)> = vec![
+        ("strategy_a", &broker_a, &rm_a, &strat_a as &dyn Strategy),
+        ("strategy_b", &broker_b, &rm_b, &strat_b as &dyn Strategy),
+    ];
+    if shadow_active {
+        flush_accounts.push((
+            STRATEGY_A_SHADOW_ACCOUNT,
+            &broker_a_shadow,
+            &rm_a_shadow,
+            &strat_a_shadow as &dyn Strategy,
+        ));
+        flush_accounts.push((
+            STRATEGY_B_SHADOW_ACCOUNT,
+            &broker_b_shadow,
+            &rm_b_shadow,
+            &strat_b_shadow as &dyn Strategy,
+        ));
+    }
     flush_day_stats(
         &ledger,
         cfg.report_dir.as_deref(),
-        &[
-            ("strategy_a", &broker_a, &rm_a, &strat_a as &dyn Strategy),
-            ("strategy_b", &broker_b, &rm_b, &strat_b as &dyn Strategy),
-        ],
+        &flush_accounts,
         &last_prices,
         &fx,
         current_day,

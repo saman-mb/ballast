@@ -1,7 +1,8 @@
 //! Deterministic execution and risk skeleton.
 //!
-//! This crate does not place orders, open sockets, or read secret material.
-//! Order routing stays unimplemented until a later phase.
+//! This crate does not place live orders or open private exchange sockets.
+//! Live credentials are read only inside the engine's fail-closed preflight
+//! boundary; live order routing stays disabled until a reviewed change.
 
 #![forbid(unsafe_code)]
 
@@ -10,12 +11,16 @@ pub mod agent_client;
 pub mod audit;
 pub mod backtest;
 pub mod broker;
+pub mod canary;
 pub mod config;
+pub mod dataset;
 pub mod domain;
+pub mod drift;
 pub mod fx;
 pub mod indicators;
 pub mod kill_switch;
 pub mod ledger;
+pub mod live;
 pub mod observability;
 pub mod paper_broker;
 pub mod regime;
@@ -37,6 +42,10 @@ pub use domain::{BookLevel, CandleInterval, FeedStatus, InstrumentMeta, MarketEv
 pub use fx::GbpFxRates;
 pub use kill_switch::{KillSwitch, KillSwitchError};
 pub use ledger::{LedgerError, PaperLedger, RecoveredState};
+pub use live::{
+    CredentialLabels, LiveAuthorization, LiveVenue, PreflightFailure, PreflightReport,
+    SecretSource, SecretString, VenueCredentials,
+};
 pub use paper_broker::{CancelledOrder, PaperFill, PaperFillBroker, VenueFeeSchedule};
 pub use risk::{assess, Allowlist, ExposureSnapshot, RiskLimits, RiskReject};
 pub use signal::{validate_exit_signal, validate_signal, Side, Signal, SignalReject, Venue};

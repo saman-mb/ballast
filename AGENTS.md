@@ -34,3 +34,9 @@ These rules apply to every change in this repository, including agent-assisted e
 - Do all work on a branch. Open a pull request into `main`.
 - Do not push directly to `main`. Do not merge your own pull request without review.
 - CI must be green: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --all-targets`, the schema check, and gitleaks.
+
+## Live credential boundary
+
+- Live mode stays behind the `--live` preflight gate in `engine/src/live.rs`: recorded #22 soak pass, fail-closed credentials, trade-only key scope, and the kill switch engaged at process start. A pass does not enable live routing; `enforce_scaffold_mode(TradingMode::Live)` still returns `ConfigError::LiveModeDisabled`, and the kill switch still starts engaged.
+- Broker keys are trade-only with withdrawals disabled, loaded inside the engine only from environment variables or the OS keychain (service `ballast`, accounts `kraken-trade-only` and `coinbase-advanced-trade-only`). Never commit them, put them in `config/.env.example` (labels only), a plist or systemd unit, a log, an audit event, SQLite, or `agent/`.
+- `--live` and preflight never clear the kill switch; only an audited `clear --reason` with a non-empty trimmed reason clears it.
