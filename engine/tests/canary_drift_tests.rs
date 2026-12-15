@@ -1153,3 +1153,73 @@ fn drift_sample_record_roundtrips_decimal_text_through_ledger() {
     assert_eq!(rows[0].side, "buy");
     assert_eq!(rows[0].venue, "kraken");
 }
+
+#[test]
+fn canary_rechecks_saved_divergences_against_current_price_fee_and_latency_thresholds() {
+    let dir = tempdir().unwrap();
+    let soak = write_soak(dir.path(), "soak.yaml", PASSING_SOAK_YAML);
+    let defaults = DriftThresholds::reviewed_defaults();
+    let ledger = clean_ledger(LiveVenue::Kraken, defaults.min_pairs_for_go - 2);
+    let mut audit = MemoryAuditLog::new();
+    let mut ks = KillSwitch::engaged_by_default();
+    let mut monitor = DriftMonitor::new(defaults);
+    for pair in [
+        buy_pair("price", "100", "100.1", "0.4", "0.4"),
+        buy_pair("fee", "100", "100", "0.4", "0.8"),
+    ] {
+        let result = monitor
+            .observe(&pair, &ledger, &mut audit, &mut ks)
+            .unwrap();
+        assert!(!result.metrics.breached);
+    }
+    for (thresholds, expected) in [
+        (
+            DriftThresholds {
+                max_price_divergence_bps: 10.into(),
+                ..defaults
+            },
+            1,
+        ),
+        (
+            DriftThresholds {
+                max_fee_divergence_bps: 4.into(),
+                ..defaults
+            },
+            1,
+        ),
+        (
+            DriftThresholds {
+                max_latency_divergence_ms: 250,
+                ..defaults
+            },
+            defaults.min_pairs_for_go,
+        ),
+    ] {
+        let out = evaluate_canary_go_no_go(&CanaryInput {
+            preflight: PreflightInput {
+                live_requested: true,
+                venue: LiveVenue::Kraken,
+                labels: &CredentialLabels::default(),
+                secret_source: &StubSecretSource::valid(),
+                scope_probe: &StubScopeProbe::trade_only(),
+                soak_review_path: &soak,
+                kill_switch: Some(&ks),
+            },
+            ledger: Some(&ledger),
+            drift_thresholds: &thresholds,
+        });
+        assert_eq!(out.report().drift.as_ref().unwrap().breach_count, expected);
+        assert!(out
+            .report()
+            .failure_codes()
+            .contains(&"drift_threshold_breached"));
+        assert!(!out.report().live_routing_enabled);
+        assert!(out.authorize().is_err());
+    }
+    // Historical observations are an immutable record of the original check.
+    assert!(ledger
+        .load_drift_samples("kraken", None)
+        .unwrap()
+        .iter()
+        .all(|row| !row.breached));
+}

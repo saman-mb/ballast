@@ -33,6 +33,14 @@ pub struct DriftThresholds {
 }
 
 impl DriftThresholds {
+    fn breaches(&self, price: Decimal, fee: Decimal, latency_ms: i64) -> [bool; 3] {
+        [
+            price >= self.max_price_divergence_bps,
+            fee >= self.max_fee_divergence_bps,
+            latency_ms >= self.max_latency_divergence_ms,
+        ]
+    }
+
     /// 15 bps price divergence, 5 bps fee divergence, 500 ms latency
     /// divergence, 3 consecutive breaching fills to trip, 5 clean pairs to go.
     #[must_use]
@@ -378,9 +386,8 @@ pub fn compute_drift(
     let live_fee_bps = live_fee * ten_thousand / live_notional;
     let fee_divergence_bps = (live_fee_bps - paper_fee_bps).round_dp(8);
 
-    let price_breach = adverse_price_bps >= thresholds.max_price_divergence_bps;
-    let fee_breach = fee_divergence_bps >= thresholds.max_fee_divergence_bps;
-    let latency_breach = latency_divergence_ms >= thresholds.max_latency_divergence_ms;
+    let [price_breach, fee_breach, latency_breach] =
+        thresholds.breaches(adverse_price_bps, fee_divergence_bps, latency_divergence_ms);
 
     Ok(DriftMetrics {
         utc_date: decided.date_naive().to_string(),
@@ -416,6 +423,17 @@ pub fn summarize_drift_samples(
     utc_date: Option<&str>,
     samples: &[DriftSampleRecord],
 ) -> Result<DriftSummary, DriftError> {
+    summarize_with_thresholds(venue, utc_date, samples, None)
+}
+
+/// Recorded breach flags describe the historical monitor. A canary evaluation
+/// must apply its own reviewed thresholds to the saved measurements.
+pub(crate) fn summarize_with_thresholds(
+    venue: LiveVenue,
+    utc_date: Option<&str>,
+    samples: &[DriftSampleRecord],
+    thresholds: Option<&DriftThresholds>,
+) -> Result<DriftSummary, DriftError> {
     if let Some(date) = utc_date {
         NaiveDate::parse_from_str(date, "%Y-%m-%d").map_err(|_| DriftError::InvalidUtcDate)?;
     }
@@ -449,9 +467,12 @@ pub fn summarize_drift_samples(
         if sample.latency_divergence_ms > max_latency {
             max_latency = sample.latency_divergence_ms;
         }
-        if sample.breached {
-            breach_count += 1;
-        }
+        let breached = thresholds.map_or(sample.breached, |limits| {
+            limits
+                .breaches(price, fee, sample.latency_divergence_ms)
+                .contains(&true)
+        });
+        breach_count += usize::from(breached);
     }
 
     let pair_count = matching.len();
