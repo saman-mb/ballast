@@ -4,6 +4,7 @@
 
 use ballast_engine::agent_client::OpenAiMetaFilterClient;
 use ballast_engine::config::load_agent_config_yaml;
+use ballast_engine::live::{engine_preflight, startup_kill_switch, LiveVenue};
 use ballast_engine::report::{compute_report, render_markdown};
 use ballast_engine::runtime::{
     cli_clear, cli_halt, cli_status, run_daemon_until_shutdown, DaemonConfig,
@@ -41,6 +42,13 @@ enum Command {
         /// Optional webhook URL for operational alerts (kill switch, stuck orders, stale feed).
         #[arg(long)]
         alert_webhook_url: Option<String>,
+        /// Explicitly request live mode. Startup runs the live preflight gate;
+        /// live routing stays disabled in this build.
+        #[arg(long)]
+        live: bool,
+        /// Recorded Phase 1 soak go/no-go review checked by live preflight.
+        #[arg(long, default_value = "config/soak-review.yaml")]
+        soak_review: PathBuf,
     },
     /// Show mode, kill-switch state, and open paper orders.
     Status {
@@ -82,6 +90,19 @@ enum Command {
         #[arg(long, default_value_t = 30)]
         days: usize,
     },
+    /// Report the live-readiness preflight checklist. Exits non-zero unless
+    /// every check passes; live routing stays disabled in this build.
+    Preflight {
+        /// Explicit live opt-in; preflight fails without it.
+        #[arg(long)]
+        live: bool,
+        #[arg(long, default_value = "kraken")]
+        venue: String,
+        #[arg(long, default_value = "config/soak-review.yaml")]
+        soak_review: PathBuf,
+        #[arg(long, default_value = "data/ballast.sqlite")]
+        db: PathBuf,
+    },
     /// Export closed trade feature snapshots as JSONL (read-only ledger access).
     ExportDataset {
         #[arg(long, default_value = "data/ballast.sqlite")]
@@ -109,6 +130,8 @@ async fn main() {
             venue,
             report_dir,
             alert_webhook_url,
+            live,
+            soak_review,
         } => {
             let (tx, rx) = watch::channel(false);
             tokio::spawn(async move {
@@ -135,6 +158,8 @@ async fn main() {
                 venue,
                 report_dir,
                 alert_webhook_url,
+                live,
+                soak_review_path: soak_review,
                 ..DaemonConfig::default()
             };
             if let Err(err) = run_daemon_until_shutdown(cfg, rx).await {
@@ -211,6 +236,26 @@ async fn main() {
                 println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
             } else {
                 println!("no daily_stats recorded yet for {account}");
+            }
+        }
+        Command::Preflight {
+            live,
+            venue,
+            soak_review,
+            db,
+        } => {
+            let venue = match LiveVenue::parse(&venue) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("preflight error: {err}");
+                    std::process::exit(1);
+                }
+            };
+            let kill_switch = startup_kill_switch(&db);
+            let outcome = engine_preflight(live, venue, &soak_review, kill_switch.as_ref());
+            println!("{}", outcome.report());
+            if !outcome.is_live_ready() {
+                std::process::exit(1);
             }
         }
         Command::ExportDataset { db, out, account } => {

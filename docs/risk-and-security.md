@@ -67,3 +67,21 @@ When a live phase is reviewed, the Kraken and Coinbase Advanced keys used by the
 ## Sub-account ring fence
 
 Live trading, once it exists, uses a dedicated sub-account whose funding cap is at or below the £1000 gross exposure ceiling. The main account is not the trading account. The scaffold refuses live mode in code, so this ring fence is a precondition for the tiny-cap phase rather than a switch that can be flipped here.
+
+## Live credential boundary and preflight gate
+
+`engine/src/live.rs` implements the boundary that the Kraken and Coinbase Advanced live adapters plug into. Live order routing stays disabled: `enforce_scaffold_mode(TradingMode::Live)` still returns `ConfigError::LiveModeDisabled`, paper remains the default, and `KillSwitch::engaged_by_default` remains the process start state.
+
+Credential loading:
+
+- Credentials are read inside the engine process only, at the moment of use, from environment variables (`BALLAST_KRAKEN_API_KEY` / `BALLAST_KRAKEN_API_SECRET` or `BALLAST_COINBASE_API_KEY` / `BALLAST_COINBASE_API_SECRET`) or the OS keychain. macOS uses the `security` CLI under service `ballast` (`BALLAST_KEYCHAIN_SERVICE`) with account labels `kraken-trade-only` and `coinbase-advanced-trade-only`; each label maps to `<label>-key` and `<label>-secret`. Linux uses `secret-tool`; an unavailable secret service fails closed. `config/.env.example` stays labels only.
+- A missing, empty, or unreadable secret refuses live startup. Secrets are `SecretString` values with redacted `Debug` and no `Display` or serde implementation; errors carry only venue, field, and a closed error kind, never values or raw keychain output.
+- Credentials are never logged, written to SQLite or audit events, passed to `agent/`, or read from a config file, a plist `EnvironmentVariables` entry, git, or a fixture. `ops/launchd/dev.ballast.engine.plist` and `ops/systemd/ballast-engine.service` stay paper and secret-free.
+
+Startup preflight (`ballast-engine preflight`, and `run --live`):
+
+- Explicit `--live` is required; without it `LiveModeDisabled` stands.
+- A recorded Phase 1 soak pass (#22) is required at `config/soak-review.yaml`; `config/soak-review.example.yaml` is a non-passing template. A missing, unreadable, invalid, pending, or failing review refuses live mode. A recorded pass alone does not enable live trading.
+- Venue credentials must load non-empty, and the key scope must be queryable and trade-only. Withdrawal or transfer scope fails preflight; an unqueryable scope fails closed until the venue adapter provides the probe (the engine default `UnqueryableScopeProbe` fails closed).
+- The kill switch must be engaged at process start; a persisted non-engaged switch fails preflight. `--live` and preflight never clear the switch, and guarded live `submit` stays refused until an audited `clear --reason` with a non-empty trimmed reason.
+- `Broker` still exposes only `name`, `submit`, `cancel`, and `open_orders`; no withdraw, transfer, or key-export method.

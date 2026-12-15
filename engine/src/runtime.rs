@@ -13,6 +13,9 @@ use crate::fx::GbpFxRates;
 use crate::indicators::{atr_bps, decimal_text, feature_indicators_map, spread_bps, OhlcBar};
 use crate::kill_switch::KillSwitch;
 use crate::ledger::{EntryFeatureRecord, LedgerLease, PaperLedger};
+use crate::live::{
+    engine_preflight, live_routing_disabled_message, startup_kill_switch, LiveVenue,
+};
 use crate::observability::{
     init_json_tracing, send_alert, serve_health_endpoint_with_state, HealthState,
     ObservabilityConfig,
@@ -70,6 +73,11 @@ pub struct DaemonConfig {
     pub intervals: Vec<CandleInterval>,
     /// Optional webhook for operational alerts; `None` disables delivery.
     pub alert_webhook_url: Option<String>,
+    /// Explicit `--live` opt-in. Startup runs the live preflight checklist and
+    /// still refuses live routing in this build.
+    pub live: bool,
+    /// Recorded Phase 1 soak go/no-go review checked by live preflight.
+    pub soak_review_path: PathBuf,
 }
 
 impl Default for DaemonConfig {
@@ -89,6 +97,8 @@ impl Default for DaemonConfig {
             symbols: vec![Symbol::parse("BTC/GBP").unwrap()],
             intervals: vec![CandleInterval::M5, CandleInterval::H1],
             alert_webhook_url: None,
+            live: false,
+            soak_review_path: PathBuf::from(crate::live::DEFAULT_SOAK_REVIEW_PATH),
         }
     }
 }
@@ -511,12 +521,31 @@ pub fn force_flatten_account(
     submitted
 }
 
+/// Evaluate live preflight and refuse live routing. Runs before the ledger
+/// lease, health listener, or any adapter so a refused live startup has no
+/// side effects.
+fn refuse_live_startup(cfg: &DaemonConfig) -> String {
+    let venue = match LiveVenue::parse(&cfg.venue) {
+        Ok(venue) => venue,
+        Err(err) => return format!("live mode refused: {err}"),
+    };
+    let kill_switch = startup_kill_switch(&cfg.db_path);
+    let outcome = engine_preflight(true, venue, &cfg.soak_review_path, kill_switch.as_ref());
+    if !outcome.is_live_ready() {
+        return format!("live mode refused: {}", outcome.report());
+    }
+    live_routing_disabled_message()
+}
+
 /// Run the 24/7 supervised paper daemon until `shutdown_rx` becomes `true`.
 pub async fn run_daemon_until_shutdown(
     cfg: DaemonConfig,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let _ = validate_env_mode().map_err(|e| e.to_string())?;
+    if cfg.live {
+        return Err(refuse_live_startup(&cfg));
+    }
     init_json_tracing();
     let _db_lease = LedgerLease::try_acquire(&cfg.db_path).map_err(|e| e.to_string())?;
 

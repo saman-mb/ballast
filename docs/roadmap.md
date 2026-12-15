@@ -1,6 +1,6 @@
 # Roadmap
 
-Each phase ends with the engine still refusing to do the next phase's job. Live trading is last, and it stays behind a reviewed change to `enforce_scaffold_mode`.
+Each phase ends with the engine still refusing to do the next phase's job. Live trading is last, and it stays behind the reviewed `--live` preflight gate (`engine/src/live.rs`) plus a reviewed change to `enforce_scaffold_mode`.
 
 ## 1. Scaffold
 
@@ -31,9 +31,10 @@ Run the paper engine unattended on the Mac for two to four weeks.
 
 ## 5. Tiny-cap live
 
-A separate change, after the soak review.
+A separate change, after the soak review, and only through the live credential boundary and preflight gate in `engine/src/live.rs`.
 
-- A ring-fenced sub-account funded at or below the £1000 gross exposure cap.
-- Trade-only Kraken or Coinbase Advanced keys, withdrawals disabled at the exchange, stored in the macOS Keychain.
-- The kill switch still starts engaged. An operator clear is logged.
-- `enforce_scaffold_mode` gains a live path only in that reviewed change, with tests that still reject an uncleared switch and an over-cap order.
+- Credentials load fail-closed inside the engine only, from environment variables or the OS keychain (service `ballast`, accounts `kraken-trade-only` and `coinbase-advanced-trade-only`). They are never logged, written to SQLite or audit events, passed to `agent/`, or placed in a config file, plist, or systemd unit.
+- `--live` is explicit. Startup preflight requires a recorded Phase 1 soak pass (#22, `config/soak-review.yaml`), readable non-empty credentials, a trade-only key scope query (unqueryable scope fails closed), and an engaged kill switch at process start. `ballast-engine preflight` reports the same checklist.
+- Paper stays the default. The kill switch still starts engaged; `--live` and preflight never clear it, and live `submit` stays refused until an audited `clear --reason` with a non-empty trimmed reason.
+- `enforce_scaffold_mode` still returns `ConfigError::LiveModeDisabled` for live in this tree; flipping live routing is a separately reviewed change with tests that still reject an uncleared switch and an over-cap order.
+- A ring-fenced sub-account funded at or below the £1000 gross exposure cap, and trade-only Kraken or Coinbase Advanced keys with withdrawals disabled at the exchange, remain preconditions for that reviewed change.
