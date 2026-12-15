@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 const SCHEMA: &str = include_str!("../../../db/schema.sql");
 
-/// Create a fixture ledger with schema v6, one kill-switch event, one filled
+/// Create a fixture ledger with schema v7, one kill-switch event, one filled
 /// order/fill, `open_orders` open or partially-filled paper orders (plus one
 /// filled order that must not be counted), and two paper accounts.
 pub fn create_fixture_db(path: &Path, kill_engaged: bool, kill_reason: &str, open_orders: usize) {

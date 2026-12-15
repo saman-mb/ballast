@@ -112,7 +112,9 @@ impl PaperLedger {
     }
 
     fn init_conn(conn: Connection) -> Result<Self, LedgerError> {
-        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
+        conn.execute_batch(
+            "PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;",
+        )?;
         let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version > CURRENT_SCHEMA_VERSION {
             return Err(LedgerError::UnsupportedSchemaVersion(version));
@@ -135,6 +137,8 @@ impl PaperLedger {
             }
             if version <= 5 {
                 migrate_v5_to_v6(&conn)?;
+            }
+            if version <= 6 {
                 migrate_v6_to_v7(&conn)?;
             }
         }
@@ -162,7 +166,7 @@ impl PaperLedger {
     /// WAL setup, and no writes to the database file.
     pub fn open_read_only(path: &Path) -> Result<Self, LedgerError> {
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        conn.execute_batch("PRAGMA query_only = ON;")?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA query_only = ON;")?;
         let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version > CURRENT_SCHEMA_VERSION {
             return Err(LedgerError::UnsupportedSchemaVersion(version));
@@ -219,6 +223,27 @@ impl PaperLedger {
             engaged: ks.is_engaged(),
             reason: ks.reason().to_owned(),
         });
+        Ok(())
+    }
+
+    pub fn latest_kill_switch(&self) -> Result<KillSwitch, LedgerError> {
+        let (engaged, reason): (i32, String) = self.conn.query_row(
+            "SELECT engaged, reason FROM kill_switch_events ORDER BY rowid DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(if engaged != 0 {
+            KillSwitch::engage(reason).unwrap_or_else(|_| KillSwitch::engaged_by_default())
+        } else {
+            KillSwitch::clear(reason).unwrap_or_else(|_| KillSwitch::engaged_by_default())
+        })
+    }
+
+    pub fn clear_error_halts(&self) -> Result<(), LedgerError> {
+        self.conn.execute(
+            "UPDATE risk_state SET manual_or_error_halted = 0, error_streak = 0, stale_feed_halted = 0",
+            [],
+        )?;
         Ok(())
     }
 
@@ -1343,10 +1368,16 @@ impl PaperLedger {
         let order_count: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM orders", [], |r| r.get(0))?;
-        let mut max_parsed: u64 = 0;
-        let mut id_stmt = self
+        let signal_count: i64 = self
             .conn
-            .prepare("SELECT order_id FROM orders UNION ALL SELECT fill_id FROM fills")?;
+            .query_row("SELECT COUNT(*) FROM signals", [], |r| r.get(0))?;
+        let mut max_parsed: u64 = 0;
+        let mut id_stmt = self.conn.prepare(
+            "SELECT order_id FROM orders
+             UNION ALL SELECT fill_id FROM fills
+             UNION ALL SELECT signal_id FROM signals
+             UNION ALL SELECT client_order_id FROM paper_open_orders",
+        )?;
         let ids = id_stmt
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1355,7 +1386,7 @@ impl PaperLedger {
                 max_parsed = max_parsed.max(seq_num);
             }
         }
-        let next_seq = max_parsed.max((order_count + fill_count).max(0) as u64) + 1;
+        let next_seq = max_parsed.max((order_count + fill_count + signal_count).max(0) as u64) + 1;
 
         Ok(RecoveredState {
             kill_switch,

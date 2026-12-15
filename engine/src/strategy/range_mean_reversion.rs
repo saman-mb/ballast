@@ -168,6 +168,10 @@ impl Strategy for RangeMeanReversionStrategy {
         }
     }
 
+    fn seed_seq(&mut self, next_seq: u64) {
+        self.seq = self.seq.max(next_seq);
+    }
+
     /// Intra-bar hard-stop protection: a tick through the hard stop inside an
     /// open bar emits a marketable exit instead of waiting for the close.
     fn on_tick(

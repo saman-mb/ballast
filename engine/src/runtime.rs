@@ -200,7 +200,8 @@ pub fn cli_clear(db_path: &Path, reason: &str) -> Result<(), String> {
     let mut audit = MemoryAuditLog::new();
     ledger
         .record_kill_switch(&ks, "operator_cli", &mut audit)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    ledger.clear_error_halts().map_err(|e| e.to_string())
 }
 
 /// Event UTC timestamp used for daily rollover and stuck-order age checks.
@@ -504,7 +505,11 @@ pub fn force_flatten_account(
             continue;
         }
         let intent = Intent {
-            intent_id: format!("flatten-{acct}-{}", sym.as_str()),
+            intent_id: format!(
+                "flatten-{acct}-{}-{}",
+                sym.as_str(),
+                now_utc.timestamp_millis()
+            ),
             symbol: sym.clone(),
             kind: crate::strategy::IntentKind::ExitLong,
             order_type: crate::broker::OrderType::Market,
@@ -1039,6 +1044,7 @@ pub async fn run_daemon_until_shutdown(
         ] {
             let states = l.load_strategy_states(acct).map_err(|e| e.to_string())?;
             strat.rehydrate_symbol_states(states);
+            strat.seed_seq(rec.next_seq);
         }
     }
 
@@ -1167,6 +1173,7 @@ pub async fn run_daemon_until_shutdown(
         }
     }
     let mut audit = MemoryAuditLog::new();
+    let mut h1_rollup = crate::strategy::H1Rollup::default();
     let mut current_day = today;
     let started_at = Instant::now();
     let mut last_event_at: Option<Instant> = None;
@@ -1177,12 +1184,88 @@ pub async fn run_daemon_until_shutdown(
     audit.append(strategy_configured_event(&strat_a, start_ts.clone()));
     audit.append(strategy_configured_event(&strat_b, start_ts));
     let rt_cost_bps = fee_schedule.round_trip_cost_bps();
+    let mut ks_poll_tick = tokio::time::interval(Duration::from_secs(1));
+    ks_poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ks_poll_tick.tick().await;
 
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
                     break;
+                }
+            }
+            _ = ks_poll_tick.tick() => {
+                if !kill_switch.is_engaged() {
+                    let db_engaged = {
+                        let l = ledger.lock().await;
+                        match l.latest_kill_switch() {
+                            Ok(db_ks) if db_ks.is_engaged() => {
+                                kill_switch = db_ks;
+                                let now_utc = Utc::now();
+                                for (acct, brk, rm, strat) in [
+                                    (
+                                        "strategy_a",
+                                        &broker_a,
+                                        &mut rm_a,
+                                        &mut strat_a as &mut dyn Strategy,
+                                    ),
+                                    (
+                                        "strategy_b",
+                                        &broker_b,
+                                        &mut rm_b,
+                                        &mut strat_b as &mut dyn Strategy,
+                                    ),
+                                    (
+                                        STRATEGY_A_SHADOW_ACCOUNT,
+                                        &broker_a_shadow,
+                                        &mut rm_a_shadow,
+                                        &mut strat_a_shadow as &mut dyn Strategy,
+                                    ),
+                                    (
+                                        STRATEGY_B_SHADOW_ACCOUNT,
+                                        &broker_b_shadow,
+                                        &mut rm_b_shadow,
+                                        &mut strat_b_shadow as &mut dyn Strategy,
+                                    ),
+                                ] {
+                                    let n = force_flatten_account(
+                                        acct,
+                                        &cfg.symbols,
+                                        &allowlist,
+                                        &kill_switch,
+                                        rm,
+                                        brk.as_ref(),
+                                        strat,
+                                        &l,
+                                        &mut audit,
+                                        now_utc,
+                                        &fx,
+                                        rt_cost_bps,
+                                    );
+                                    if n > 0 {
+                                        tracing::warn!(
+                                            account = acct,
+                                            exits = n,
+                                            "operator kill switch detected; force-flattened open longs"
+                                        );
+                                    }
+                                    persist_strategy_states(&l, acct, &*strat);
+                                }
+                                Some(kill_switch.reason().to_owned())
+                            }
+                            _ => None,
+                        }
+                    };
+                    if let Some(reason) = db_engaged {
+                        health.set_kill_switch(true, reason.clone());
+                        emit_alert(
+                            &obs_cfg,
+                            "kill_switch",
+                            format!("kill switch engaged: {reason}"),
+                        )
+                        .await;
+                    }
                 }
             }
             maybe_ev = ev_rx.recv() => {
@@ -1240,7 +1323,11 @@ pub async fn run_daemon_until_shutdown(
                         .await;
                         current_day = day;
                         stale_feed_seconds = 0;
+                        audit.retain_recent(10_000);
                     }
+                }
+                if audit.events().len() > 20_000 {
+                    audit.retain_recent(10_000);
                 }
 
                 if let MarketEvent::Status { status, .. } = &ev {
@@ -1273,6 +1360,10 @@ pub async fn run_daemon_until_shutdown(
                             rm_b.record_success();
                             rm_a_shadow.record_success();
                             rm_b_shadow.record_success();
+                            rm_a.set_feed_stale(0, &mut audit, &now_s);
+                            rm_b.set_feed_stale(0, &mut audit, &now_s);
+                            rm_a_shadow.set_feed_stale(0, &mut audit, &now_s);
+                            rm_b_shadow.set_feed_stale(0, &mut audit, &now_s);
                             stale_alerted = false;
                         }
                         FeedStatus::Reconnecting => {}
@@ -1478,206 +1569,217 @@ pub async fn run_daemon_until_shutdown(
                     }
                 }
 
-                if let Some(candle) = CandleAggregator::accept(&ev) {
-                    last_prices.insert(candle.symbol.as_str().to_owned(), candle.close);
-                    let c_date = candle.close_time.date_naive();
-                    let iv_bars = bars
-                        .entry((candle.symbol.clone(), candle.interval))
-                        .or_default();
-                    crate::indicators::push_capped(iv_bars, candle.as_bar());
-                    let adx_v = crate::indicators::adx(iv_bars, 14)
-                        .unwrap_or(Decimal::new(20, 0));
-                    let atr_v = atr_bps(iv_bars, 14)
-                        .unwrap_or(Decimal::ZERO); // unknown ATR is warmup, not chaos
-                    let spread_v = spreads
-                        .get(&candle.symbol)
-                        .copied()
-                        .unwrap_or(Decimal::ZERO); // unknown spread is warmup, not illiquid
-                    let router = routers.entry(candle.symbol.clone()).or_default();
-                    let regime = router.update(adx_v, atr_v, spread_v, feed_stale);
-                    health.set_regimes(
-                        routers
-                            .iter()
-                            .map(|(symbol, router)| (symbol.as_str().to_owned(), router.current()))
-                            .collect(),
-                    );
-                    let feature_indicators = feature_indicators_map(iv_bars);
-
-                    let mut shadow_copies: HashMap<String, (Intent, FeatureSnapshotV1)> =
-                        HashMap::new();
-                    for (acct, brk, rm, strat) in [
-                        ("strategy_a", &broker_a, &mut rm_a, &mut strat_a as &mut dyn Strategy),
-                        ("strategy_b", &broker_b, &mut rm_b, &mut strat_b as &mut dyn Strategy),
-                    ] {
-                        let open_exp = open_exposure_gbp(brk.as_ref(), &last_prices, &fx);
-                        let equity = brk.quote_cash() + open_exp;
-                        rm.on_utc_date(c_date, equity);
-                        rm.update_equity(
-                            equity,
-                            &mut kill_switch,
-                            &mut audit,
-                            &candle.close_time.to_rfc3339(),
-                        );
-                        let pos = brk.position_qty(candle.symbol.as_str());
-                        let day_pnl_bps = day_pnl_bps_from_open(equity, rm.day_open_equity_gbp);
-
-                        if let Some(intent) =
-                            strat.on_closed_candle(&candle, regime, pos, equity)
-                        {
-                            let snap = FeatureSnapshotV1 {
-                                feature_schema_version: 1,
-                                symbol: candle.symbol.as_str().to_owned(),
-                                regime,
-                                strategy_id: strat.id().to_owned(),
-                                candle_close_utc: candle.close_time.to_rfc3339(),
-                                spread_bps: decimal_text(spread_v),
-                                expected_move_bps: intent.expected_move_bps,
-                                round_trip_cost_bps: rt_cost_bps,
-                                day_pnl_bps,
-                                open_positions: usize::from(pos > Decimal::ZERO),
-                                indicators: feature_indicators.clone(),
-                            };
-                            if matches!(intent.kind, IntentKind::EnterLong) {
-                                if let Some(queue) = &spool_queue {
-                                    let doc = SignalDocumentV1::from_intent(
-                                        &intent,
-                                        strat.id(),
-                                        None,
-                                    );
-                                    if let Err(err) = queue.enqueue(&doc) {
-                                        tracing::warn!(
-                                            trace_id = %trace_id,
-                                            account = acct,
-                                            error = %err,
-                                            "spool enqueue failed; continuing fail-open"
-                                        );
-                                    }
-                                }
-                                let shadow_acct = shadow_account_for(acct);
-                                let mut shadow_intent = intent.clone();
-                                shadow_intent.intent_id =
-                                    format!("{shadow_acct}-{}", intent.intent_id);
-                                shadow_copies.insert(
-                                    acct.to_owned(),
-                                    (shadow_intent, snap.clone()),
-                                );
-                            }
-
-                            let entry_feature = if matches!(
-                                intent.kind,
-                                IntentKind::EnterLong
-                            ) {
-                                let persisted = PersistedFeatureSnapshotV1::new(
-                                    snap.clone(),
-                                    fee_schedule.fee_tier_text(),
-                                );
-                                match persisted.to_json_string() {
-                                    Ok(json) => Some(EntryFeatureRecord {
-                                        feature_id: uuid::Uuid::new_v4().to_string(),
-                                        feature_schema_version: 1,
-                                        feature_snapshot_json: json,
-                                        meta_filter_json: None,
-                                        recorded_at_utc: intent.candle_close_utc,
-                                    }),
-                                    Err(err) => {
-                                        tracing::warn!(
-                                            trace_id = %trace_id,
-                                            error = %err,
-                                            "feature snapshot serialization failed"
-                                        );
-                                        None
-                                    }
-                                }
-                            } else {
-                                None
-                            };
-
-                            if intent.quantity > Decimal::ZERO {
-                                let process_open_exp = process_open_exposure_gbp(
-                                    &[broker_a.as_ref(), broker_b.as_ref()],
-                                    &last_prices,
-                                    &fx,
-                                );
-                                let l = ledger.lock().await;
-                                submit_intent_to_paper(
-                                    &intent,
-                                    acct,
-                                    strat,
-                                    &allowlist,
-                                    &kill_switch,
-                                    rm,
-                                    brk.as_ref(),
-                                    &l,
-                                    &mut audit,
-                                    &fx,
-                                    rt_cost_bps,
-                                    process_open_exp,
-                                    candle.close,
-                                    &trace_id,
-                                    entry_feature.as_ref(),
-                                );
-                            } else {
-                                strat.on_reject(&intent.symbol, intent.kind);
-                            }
+                if let Some(first_candle) = CandleAggregator::accept(&ev) {
+                    let mut closed_candles = vec![first_candle.clone()];
+                    if (cfg.venue == "kraken" || cfg.venue == "coinbase_advanced")
+                        && cfg.intervals.contains(&CandleInterval::H1)
+                        && first_candle.interval == CandleInterval::M5
+                    {
+                        if let Some(h1) = h1_rollup.push_m5(&first_candle) {
+                            closed_candles.push(h1);
                         }
-                        let l = ledger.lock().await;
-                        persist_strategy_states(&l, acct, &*strat);
                     }
+                    for candle in closed_candles {
+                        last_prices.insert(candle.symbol.as_str().to_owned(), candle.close);
+                        let c_date = candle.close_time.date_naive();
+                        let iv_bars = bars
+                            .entry((candle.symbol.clone(), candle.interval))
+                            .or_default();
+                        crate::indicators::push_capped(iv_bars, candle.as_bar());
+                        let adx_v =
+                            crate::indicators::adx(iv_bars, 14).unwrap_or(Decimal::new(20, 0));
+                        let atr_v = atr_bps(iv_bars, 14).unwrap_or(Decimal::ZERO); // unknown ATR is warmup, not chaos
+                        let spread_v = spreads
+                            .get(&candle.symbol)
+                            .copied()
+                            .unwrap_or(Decimal::ZERO); // unknown spread is warmup, not illiquid
+                        let router = routers.entry(candle.symbol.clone()).or_default();
+                        let regime = router.update(adx_v, atr_v, spread_v, feed_stale);
+                        health.set_regimes(
+                            routers
+                                .iter()
+                                .map(|(symbol, router)| (symbol.as_str().to_owned(), router.current()))
+                                .collect(),
+                        );
+                        let feature_indicators = feature_indicators_map(iv_bars);
 
-                    if shadow_active {
-                        let shadow_brokers =
-                            [broker_a_shadow.as_ref(), broker_b_shadow.as_ref()];
-                        let fee_tier = fee_schedule.fee_tier_text();
-                        process_shadow_candle(
-                            STRATEGY_A_SHADOW_ACCOUNT,
-                            current_day,
-                            &candle,
-                            regime,
-                            broker_a_shadow.as_ref(),
-                            &shadow_brokers,
-                            &mut rm_a_shadow,
-                            &mut strat_a_shadow,
-                            &mut shadow_ks_a,
-                            shadow_copies.get("strategy_a"),
-                            meta_client.as_ref(),
-                            &agent_cfg,
-                            api_cost_price_gbp,
-                            &fee_tier,
-                            &allowlist,
-                            &kill_switch,
-                            &ledger,
-                            &mut audit,
-                            &fx,
-                            &last_prices,
-                            rt_cost_bps,
-                            &trace_id,
-                        )
-                        .await;
-                        process_shadow_candle(
-                            STRATEGY_B_SHADOW_ACCOUNT,
-                            current_day,
-                            &candle,
-                            regime,
-                            broker_b_shadow.as_ref(),
-                            &shadow_brokers,
-                            &mut rm_b_shadow,
-                            &mut strat_b_shadow,
-                            &mut shadow_ks_b,
-                            shadow_copies.get("strategy_b"),
-                            meta_client.as_ref(),
-                            &agent_cfg,
-                            api_cost_price_gbp,
-                            &fee_tier,
-                            &allowlist,
-                            &kill_switch,
-                            &ledger,
-                            &mut audit,
-                            &fx,
-                            &last_prices,
-                            rt_cost_bps,
-                            &trace_id,
-                        )
-                        .await;
+                        let mut shadow_copies: HashMap<String, (Intent, FeatureSnapshotV1)> =
+                            HashMap::new();
+                        for (acct, brk, rm, strat) in [
+                            ("strategy_a", &broker_a, &mut rm_a, &mut strat_a as &mut dyn Strategy),
+                            ("strategy_b", &broker_b, &mut rm_b, &mut strat_b as &mut dyn Strategy),
+                        ] {
+                            let open_exp = open_exposure_gbp(brk.as_ref(), &last_prices, &fx);
+                            let equity = brk.quote_cash() + open_exp;
+                            rm.on_utc_date(c_date, equity);
+                            rm.update_equity(
+                                equity,
+                                &mut kill_switch,
+                                &mut audit,
+                                &candle.close_time.to_rfc3339(),
+                            );
+                            let pos = brk.position_qty(candle.symbol.as_str());
+                            let day_pnl_bps =
+                                day_pnl_bps_from_open(equity, rm.day_open_equity_gbp);
+
+                            if let Some(intent) =
+                                strat.on_closed_candle(&candle, regime, pos, equity)
+                            {
+                                let snap = FeatureSnapshotV1 {
+                                    feature_schema_version: 1,
+                                    symbol: candle.symbol.as_str().to_owned(),
+                                    regime,
+                                    strategy_id: strat.id().to_owned(),
+                                    candle_close_utc: candle.close_time.to_rfc3339(),
+                                    spread_bps: decimal_text(spread_v),
+                                    expected_move_bps: intent.expected_move_bps,
+                                    round_trip_cost_bps: rt_cost_bps,
+                                    day_pnl_bps,
+                                    open_positions: usize::from(pos > Decimal::ZERO),
+                                    indicators: feature_indicators.clone(),
+                                };
+                                if matches!(intent.kind, IntentKind::EnterLong) {
+                                    if let Some(queue) = &spool_queue {
+                                        let doc = SignalDocumentV1::from_intent(
+                                            &intent,
+                                            strat.id(),
+                                            None,
+                                        );
+                                        if let Err(err) = queue.enqueue(&doc) {
+                                            tracing::warn!(
+                                                trace_id = %trace_id,
+                                                account = acct,
+                                                error = %err,
+                                                "spool enqueue failed; continuing fail-open"
+                                            );
+                                        }
+                                    }
+                                    let shadow_acct = shadow_account_for(acct);
+                                    let mut shadow_intent = intent.clone();
+                                    shadow_intent.intent_id =
+                                        format!("{shadow_acct}-{}", intent.intent_id);
+                                    shadow_copies.insert(
+                                        acct.to_owned(),
+                                        (shadow_intent, snap.clone()),
+                                    );
+                                }
+
+                                let entry_feature = if matches!(
+                                    intent.kind,
+                                    IntentKind::EnterLong
+                                ) {
+                                    let persisted = PersistedFeatureSnapshotV1::new(
+                                        snap.clone(),
+                                        fee_schedule.fee_tier_text(),
+                                    );
+                                    match persisted.to_json_string() {
+                                        Ok(json) => Some(EntryFeatureRecord {
+                                            feature_id: uuid::Uuid::new_v4().to_string(),
+                                            feature_schema_version: 1,
+                                            feature_snapshot_json: json,
+                                            meta_filter_json: None,
+                                            recorded_at_utc: intent.candle_close_utc,
+                                        }),
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                trace_id = %trace_id,
+                                                error = %err,
+                                                "feature snapshot serialization failed"
+                                            );
+                                            None
+                                        }
+                                    }
+                                } else {
+                                    None
+                                };
+
+                                if intent.quantity > Decimal::ZERO {
+                                    let process_open_exp = process_open_exposure_gbp(
+                                        &[broker_a.as_ref(), broker_b.as_ref()],
+                                        &last_prices,
+                                        &fx,
+                                    );
+                                    let l = ledger.lock().await;
+                                    submit_intent_to_paper(
+                                        &intent,
+                                        acct,
+                                        strat,
+                                        &allowlist,
+                                        &kill_switch,
+                                        rm,
+                                        brk.as_ref(),
+                                        &l,
+                                        &mut audit,
+                                        &fx,
+                                        rt_cost_bps,
+                                        process_open_exp,
+                                        candle.close,
+                                        &trace_id,
+                                        entry_feature.as_ref(),
+                                    );
+                                } else {
+                                    strat.on_reject(&intent.symbol, intent.kind);
+                                }
+                            }
+                            let l = ledger.lock().await;
+                            persist_strategy_states(&l, acct, &*strat);
+                        }
+
+                        if shadow_active {
+                            let shadow_brokers =
+                                [broker_a_shadow.as_ref(), broker_b_shadow.as_ref()];
+                            let fee_tier = fee_schedule.fee_tier_text();
+                            process_shadow_candle(
+                                STRATEGY_A_SHADOW_ACCOUNT,
+                                current_day,
+                                &candle,
+                                regime,
+                                broker_a_shadow.as_ref(),
+                                &shadow_brokers,
+                                &mut rm_a_shadow,
+                                &mut strat_a_shadow,
+                                &mut shadow_ks_a,
+                                shadow_copies.get("strategy_a"),
+                                meta_client.as_ref(),
+                                &agent_cfg,
+                                api_cost_price_gbp,
+                                &fee_tier,
+                                &allowlist,
+                                &kill_switch,
+                                &ledger,
+                                &mut audit,
+                                &fx,
+                                &last_prices,
+                                rt_cost_bps,
+                                &trace_id,
+                            )
+                            .await;
+                            process_shadow_candle(
+                                STRATEGY_B_SHADOW_ACCOUNT,
+                                current_day,
+                                &candle,
+                                regime,
+                                broker_b_shadow.as_ref(),
+                                &shadow_brokers,
+                                &mut rm_b_shadow,
+                                &mut strat_b_shadow,
+                                &mut shadow_ks_b,
+                                shadow_copies.get("strategy_b"),
+                                meta_client.as_ref(),
+                                &agent_cfg,
+                                api_cost_price_gbp,
+                                &fee_tier,
+                                &allowlist,
+                                &kill_switch,
+                                &ledger,
+                                &mut audit,
+                                &fx,
+                                &last_prices,
+                                rt_cost_bps,
+                                &trace_id,
+                            )
+                            .await;
+                        }
                     }
                 }
 

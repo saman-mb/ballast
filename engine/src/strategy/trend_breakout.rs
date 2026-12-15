@@ -172,6 +172,10 @@ impl Strategy for TrendBreakoutStrategy {
         }
     }
 
+    fn seed_seq(&mut self, next_seq: u64) {
+        self.seq = self.seq.max(next_seq);
+    }
+
     /// Intra-bar protection: evaluate the hard stop and the cached trailing
     /// ATR stop on the last traded price, so a crash between candle closes
     /// still exits with a marketable order.

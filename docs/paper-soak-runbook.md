@@ -9,5 +9,13 @@
 
 ## Pre-Flight
 1. Verify `BALLAST_MODE=paper` and zero live keys in environment or plist/systemd unit.
-2. Start `ballast-engine run --db data/ballast.sqlite`.
-3. Clear the engaged kill switch explicitly: `ballast-engine clear --db data/ballast.sqlite --reason "phase 1 kraken paper soak"`.
+2. Ensure the ledger directory exists (`mkdir -p data`).
+3. Clear the engaged kill switch **before** starting the daemon (the daemon holds an exclusive `LedgerLease` while running, so `clear` must run while stopped):
+   `ballast-engine clear --db data/ballast.sqlite --reason "phase 1 kraken paper soak"`
+4. Start the daemon:
+   `ballast-engine run --db data/ballast.sqlite --venue kraken --symbols BTC/GBP`
+5. Live `halt` (`ballast-engine halt --db data/ballast.sqlite --reason "..."` or `ballast-tui`) takes effect on the running daemon within 1 second. To resume after any halt, stop the daemon, run `ballast-engine clear --db data/ballast.sqlite --reason "..."`, and restart.
+
+## Mac mini Unattended 24/7 Notes
+- Disable system sleep (`sudo pmset -a sleep 0 disablesleep 1` or System Settings → Energy) so the WebSocket loop and health endpoint are not suspended.
+- If using `ops/launchd/dev.ballast.engine.plist`, copy it outside the repo, replace the `__BALLAST_*__` placeholders, and set `RunAtLoad` to `true` only on your local installed copy (`KeepAlive` remains `true`, `BALLAST_MODE=paper`, no secrets).

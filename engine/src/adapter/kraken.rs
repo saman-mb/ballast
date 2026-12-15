@@ -32,10 +32,22 @@ struct LocalKrakenBook {
     bids: BTreeMap<Reverse<Decimal>, (String, String)>,
 }
 
+#[derive(Debug, Clone)]
+struct PendingKrakenCandle {
+    open_time: DateTime<Utc>,
+    close_time: DateTime<Utc>,
+    open: Decimal,
+    high: Decimal,
+    low: Decimal,
+    close: Decimal,
+    volume: Decimal,
+}
+
 #[derive(Debug)]
 pub struct KrakenAdapter {
     pub book_depth: KrakenBookDepth,
     books: Mutex<HashMap<String, LocalKrakenBook>>,
+    pending_candles: Mutex<HashMap<(String, CandleInterval), PendingKrakenCandle>>,
 }
 
 impl Clone for KrakenAdapter {
@@ -43,6 +55,7 @@ impl Clone for KrakenAdapter {
         Self {
             book_depth: self.book_depth,
             books: Mutex::new(HashMap::new()),
+            pending_candles: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -59,7 +72,13 @@ impl KrakenAdapter {
         Self {
             book_depth,
             books: Mutex::new(HashMap::new()),
+            pending_candles: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Canonical symbol format required by Kraken WebSocket v2 (`BTC/GBP`, `BTC/USD`).
+    fn ws_v2_symbol(symbol: &Symbol) -> String {
+        symbol.as_str().to_owned()
     }
 
     #[must_use]
@@ -137,6 +156,7 @@ fn parse_ts(raw: &str) -> Result<DateTime<Utc>, AdapterError> {
 
 fn parse_dec(raw: &str) -> Result<Decimal, AdapterError> {
     Decimal::from_str(raw)
+        .or_else(|_| Decimal::from_scientific(raw))
         .map_err(|e| AdapterError::Transient(format!("invalid kraken decimal {raw}: {e}")))
 }
 
@@ -146,7 +166,29 @@ struct KrakenWsEnvelope {
     #[serde(rename = "type")]
     msg_type: Option<String>,
     method: Option<String>,
+    success: Option<bool>,
+    error: Option<String>,
     data: Option<Vec<serde_json::Value>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct KrakenRawBookEnvelope {
+    data: Option<Vec<KrakenRawBookItem>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct KrakenRawBookItem {
+    symbol: Option<String>,
+    timestamp: Option<String>,
+    bids: Option<Vec<KrakenRawBookLevel>>,
+    asks: Option<Vec<KrakenRawBookLevel>>,
+    checksum: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct KrakenRawBookLevel {
+    price: Box<serde_json::value::RawValue>,
+    qty: Box<serde_json::value::RawValue>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -216,10 +258,7 @@ impl MarketDataAdapter for KrakenAdapter {
         symbols: &[Symbol],
         intervals: &[CandleInterval],
     ) -> Result<Vec<String>, AdapterError> {
-        let pairs: Vec<String> = symbols
-            .iter()
-            .map(|s| self.to_native_symbol(s))
-            .collect::<Result<_, _>>()?;
+        let pairs: Vec<String> = symbols.iter().map(Self::ws_v2_symbol).collect();
         let mut msgs = vec![
             serde_json::json!({
                 "method": "subscribe",
@@ -237,7 +276,7 @@ impl MarketDataAdapter for KrakenAdapter {
             })
             .to_string(),
         ];
-        for iv in intervals {
+        if let Some(iv) = intervals.iter().min_by_key(|iv| iv.seconds()) {
             msgs.push(
                 serde_json::json!({
                     "method": "subscribe",
@@ -253,6 +292,13 @@ impl MarketDataAdapter for KrakenAdapter {
         let env: KrakenWsEnvelope = serde_json::from_str(raw)
             .map_err(|e| AdapterError::Transient(format!("invalid kraken json: {e}")))?;
 
+        if env.success == Some(false) || env.error.is_some() {
+            return Err(AdapterError::Transient(format!(
+                "kraken ws error: {}",
+                env.error.unwrap_or_else(|| "request rejected".to_owned())
+            )));
+        }
+
         if env.method.as_deref() == Some("pong") || env.channel.as_deref() == Some("heartbeat") {
             return Ok(vec![MarketEvent::Heartbeat {
                 timestamp: Utc::now(),
@@ -262,6 +308,101 @@ impl MarketDataAdapter for KrakenAdapter {
         let Some(channel) = env.channel.as_deref() else {
             return Ok(Vec::new());
         };
+        if channel == "book" {
+            let book_env: KrakenRawBookEnvelope = serde_json::from_str(raw)
+                .map_err(|e| AdapterError::Transient(format!("invalid kraken book json: {e}")))?;
+            let mut out = Vec::new();
+            let is_snap = env.msg_type.as_deref() == Some("snapshot");
+            let depth = self.book_depth as usize;
+            for item in book_env.data.unwrap_or_default() {
+                let sym_str = item.symbol.as_deref().unwrap_or_default();
+                let symbol = self.from_native_symbol(sym_str)?;
+                let ts = item
+                    .timestamp
+                    .as_deref()
+                    .map(parse_ts)
+                    .transpose()?
+                    .unwrap_or_else(Utc::now);
+                let raw_bids = parse_raw_book_levels(item.bids.as_deref())?;
+                let raw_asks = parse_raw_book_levels(item.asks.as_deref())?;
+
+                {
+                    let mut books = self.books.lock().unwrap_or_else(|e| e.into_inner());
+                    let book = books.entry(symbol.as_str().to_owned()).or_default();
+                    if is_snap {
+                        book.asks.clear();
+                        book.bids.clear();
+                    }
+                    for (p, p_s, q, q_s) in &raw_asks {
+                        if *q <= Decimal::ZERO {
+                            book.asks.remove(p);
+                        } else {
+                            book.asks.insert(*p, (p_s.clone(), q_s.clone()));
+                        }
+                    }
+                    for (p, p_s, q, q_s) in &raw_bids {
+                        if *q <= Decimal::ZERO {
+                            book.bids.remove(&Reverse(*p));
+                        } else {
+                            book.bids.insert(Reverse(*p), (p_s.clone(), q_s.clone()));
+                        }
+                    }
+                    while book.asks.len() > depth {
+                        if let Some(k) = book.asks.keys().next_back().copied() {
+                            book.asks.remove(&k);
+                        }
+                    }
+                    while book.bids.len() > depth {
+                        if let Some(k) = book.bids.keys().next_back().copied() {
+                            book.bids.remove(&k);
+                        }
+                    }
+                    if let Some(cs) = item.checksum {
+                        let ask_refs: Vec<(&str, &str)> = book
+                            .asks
+                            .values()
+                            .take(10)
+                            .map(|(p, q)| (p.as_str(), q.as_str()))
+                            .collect();
+                        let bid_refs: Vec<(&str, &str)> = book
+                            .bids
+                            .values()
+                            .take(10)
+                            .map(|(p, q)| (p.as_str(), q.as_str()))
+                            .collect();
+                        Self::verify_book_checksum(&ask_refs, &bid_refs, cs as u32)?;
+                    }
+                }
+
+                let bids: Vec<BookLevel> = raw_bids
+                    .into_iter()
+                    .map(|(price, _, quantity, _)| BookLevel { price, quantity })
+                    .collect();
+                let asks: Vec<BookLevel> = raw_asks
+                    .into_iter()
+                    .map(|(price, _, quantity, _)| BookLevel { price, quantity })
+                    .collect();
+                if is_snap {
+                    out.push(MarketEvent::BookSnapshot {
+                        symbol,
+                        timestamp: ts,
+                        bids,
+                        asks,
+                        sequence: 0,
+                    });
+                } else {
+                    out.push(MarketEvent::BookDelta {
+                        symbol,
+                        timestamp: ts,
+                        bids,
+                        asks,
+                        sequence: 0,
+                    });
+                }
+            }
+            return Ok(out);
+        }
+
         let data = env.data.unwrap_or_default();
         let mut out = Vec::new();
 
@@ -301,98 +442,10 @@ impl MarketDataAdapter for KrakenAdapter {
                         is_buyer_maker,
                     });
                 }
-                "book" => {
-                    let sym_str = item["symbol"].as_str().unwrap_or_default();
-                    let symbol = self.from_native_symbol(sym_str)?;
-                    let ts = item["timestamp"]
-                        .as_str()
-                        .map(parse_ts)
-                        .transpose()?
-                        .unwrap_or_else(Utc::now);
-                    let raw_bids = parse_raw_book_levels(item["bids"].as_array())?;
-                    let raw_asks = parse_raw_book_levels(item["asks"].as_array())?;
-                    let is_snap = env.msg_type.as_deref() == Some("snapshot");
-                    let depth = self.book_depth as usize;
-
-                    {
-                        let mut books = self.books.lock().unwrap_or_else(|e| e.into_inner());
-                        let book = books.entry(symbol.as_str().to_owned()).or_default();
-                        if is_snap {
-                            book.asks.clear();
-                            book.bids.clear();
-                        }
-                        for (p, p_s, q, q_s) in &raw_asks {
-                            if *q <= Decimal::ZERO {
-                                book.asks.remove(p);
-                            } else {
-                                book.asks.insert(*p, (p_s.clone(), q_s.clone()));
-                            }
-                        }
-                        for (p, p_s, q, q_s) in &raw_bids {
-                            if *q <= Decimal::ZERO {
-                                book.bids.remove(&Reverse(*p));
-                            } else {
-                                book.bids.insert(Reverse(*p), (p_s.clone(), q_s.clone()));
-                            }
-                        }
-                        while book.asks.len() > depth {
-                            if let Some(k) = book.asks.keys().next_back().copied() {
-                                book.asks.remove(&k);
-                            }
-                        }
-                        while book.bids.len() > depth {
-                            if let Some(k) = book.bids.keys().next_back().copied() {
-                                book.bids.remove(&k);
-                            }
-                        }
-                        if let Some(cs) = item["checksum"].as_u64() {
-                            let ask_refs: Vec<(&str, &str)> = book
-                                .asks
-                                .values()
-                                .take(10)
-                                .map(|(p, q)| (p.as_str(), q.as_str()))
-                                .collect();
-                            let bid_refs: Vec<(&str, &str)> = book
-                                .bids
-                                .values()
-                                .take(10)
-                                .map(|(p, q)| (p.as_str(), q.as_str()))
-                                .collect();
-                            Self::verify_book_checksum(&ask_refs, &bid_refs, cs as u32)?;
-                        }
-                    }
-
-                    let bids: Vec<BookLevel> = raw_bids
-                        .into_iter()
-                        .map(|(price, _, quantity, _)| BookLevel { price, quantity })
-                        .collect();
-                    let asks: Vec<BookLevel> = raw_asks
-                        .into_iter()
-                        .map(|(price, _, quantity, _)| BookLevel { price, quantity })
-                        .collect();
-                    if is_snap {
-                        out.push(MarketEvent::BookSnapshot {
-                            symbol,
-                            timestamp: ts,
-                            bids,
-                            asks,
-                            sequence: 0,
-                        });
-                    } else {
-                        out.push(MarketEvent::BookDelta {
-                            symbol,
-                            timestamp: ts,
-                            bids,
-                            asks,
-                            sequence: 0,
-                        });
-                    }
-                }
                 "ohlc" => {
                     let sym_str = item["symbol"].as_str().unwrap_or_default();
                     let symbol = self.from_native_symbol(sym_str)?;
                     let open_time = parse_ts(item["interval_begin"].as_str().unwrap_or_default())?;
-                    let close_time = parse_ts(item["timestamp"].as_str().unwrap_or_default())?;
                     let interval = match item["interval"].as_u64().unwrap_or(5) {
                         1 => CandleInterval::M1,
                         5 => CandleInterval::M5,
@@ -402,18 +455,81 @@ impl MarketDataAdapter for KrakenAdapter {
                         1440 => CandleInterval::D1,
                         _ => CandleInterval::M5,
                     };
-                    out.push(MarketEvent::Candle {
-                        symbol,
-                        interval,
-                        open_time,
-                        close_time,
-                        open: parse_dec(item["open"].to_string().trim_matches('"'))?,
-                        high: parse_dec(item["high"].to_string().trim_matches('"'))?,
-                        low: parse_dec(item["low"].to_string().trim_matches('"'))?,
-                        close: parse_dec(item["close"].to_string().trim_matches('"'))?,
-                        volume: parse_dec(item["volume"].to_string().trim_matches('"'))?,
-                        closed: item["closed"].as_bool().unwrap_or(false),
-                    });
+                    let close_time = match item["timestamp"].as_str() {
+                        Some(ts) if !ts.is_empty() => parse_ts(ts)?,
+                        _ => open_time + chrono::Duration::seconds(interval.seconds()),
+                    };
+                    let open = parse_dec(item["open"].to_string().trim_matches('"'))?;
+                    let high = parse_dec(item["high"].to_string().trim_matches('"'))?;
+                    let low = parse_dec(item["low"].to_string().trim_matches('"'))?;
+                    let close = parse_dec(item["close"].to_string().trim_matches('"'))?;
+                    let volume = parse_dec(item["volume"].to_string().trim_matches('"'))?;
+                    let explicit_closed = item["closed"].as_bool() == Some(true);
+                    let key = (symbol.as_str().to_owned(), interval);
+
+                    if explicit_closed {
+                        self.pending_candles
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&key);
+                        out.push(MarketEvent::Candle {
+                            symbol,
+                            interval,
+                            open_time,
+                            close_time,
+                            open,
+                            high,
+                            low,
+                            close,
+                            volume,
+                            closed: true,
+                        });
+                    } else {
+                        let mut pending = self
+                            .pending_candles
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if let Some(prev) = pending.get(&key) {
+                            if open_time > prev.open_time {
+                                out.push(MarketEvent::Candle {
+                                    symbol: symbol.clone(),
+                                    interval,
+                                    open_time: prev.open_time,
+                                    close_time: prev.close_time,
+                                    open: prev.open,
+                                    high: prev.high,
+                                    low: prev.low,
+                                    close: prev.close,
+                                    volume: prev.volume,
+                                    closed: true,
+                                });
+                            }
+                        }
+                        pending.insert(
+                            key,
+                            PendingKrakenCandle {
+                                open_time,
+                                close_time,
+                                open,
+                                high,
+                                low,
+                                close,
+                                volume,
+                            },
+                        );
+                        out.push(MarketEvent::Candle {
+                            symbol,
+                            interval,
+                            open_time,
+                            close_time,
+                            open,
+                            high,
+                            low,
+                            close,
+                            volume,
+                            closed: false,
+                        });
+                    }
                 }
                 _ => {}
             }
@@ -480,18 +596,29 @@ impl MarketDataAdapter for KrakenAdapter {
     }
 }
 
+fn parse_raw_book_token(
+    raw: &serde_json::value::RawValue,
+) -> Result<(Decimal, String), AdapterError> {
+    let token = raw.get().trim().trim_matches('"');
+    let dec = parse_dec(token)?;
+    let text = if token.contains('e') || token.contains('E') {
+        dec.to_string()
+    } else {
+        token.to_owned()
+    };
+    Ok((dec, text))
+}
+
 fn parse_raw_book_levels(
-    arr: Option<&Vec<serde_json::Value>>,
+    arr: Option<&[KrakenRawBookLevel]>,
 ) -> Result<Vec<(Decimal, String, Decimal, String)>, AdapterError> {
     let Some(items) = arr else {
         return Ok(Vec::new());
     };
     let mut levels = Vec::with_capacity(items.len());
     for item in items {
-        let p_s = item["price"].to_string().trim_matches('"').to_owned();
-        let q_s = item["qty"].to_string().trim_matches('"').to_owned();
-        let price = parse_dec(&p_s)?;
-        let quantity = parse_dec(&q_s)?;
+        let (price, p_s) = parse_raw_book_token(&item.price)?;
+        let (quantity, q_s) = parse_raw_book_token(&item.qty)?;
         levels.push((price, p_s, quantity, q_s));
     }
     Ok(levels)

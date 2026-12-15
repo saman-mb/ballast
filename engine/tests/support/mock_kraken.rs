@@ -59,6 +59,7 @@ impl MockKrakenHttpServer {
             while !stop_server.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
                         if let Some(request) = read_request(&stream) {
                             requests_server
                                 .lock()

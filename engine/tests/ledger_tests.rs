@@ -1074,3 +1074,63 @@ fn api_cost_accumulates_decimal_text_per_account_day_and_label() {
     assert_eq!(cost_text.parse::<Decimal>().unwrap(), Decimal::new(21, 3));
     assert_eq!(CURRENT_SCHEMA_VERSION, 7);
 }
+
+#[test]
+fn v6_database_migrates_to_v7_with_drift_samples() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("v6.sqlite");
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "PRAGMA user_version = 6;
+             CREATE TABLE kill_switch_events (
+               event_id TEXT PRIMARY KEY,
+               occurred_at_utc TEXT NOT NULL,
+               engaged INTEGER NOT NULL,
+               reason TEXT NOT NULL,
+               actor TEXT NOT NULL
+             );
+             CREATE TABLE signals (signal_id TEXT PRIMARY KEY);
+             CREATE TABLE orders (order_id TEXT PRIMARY KEY);
+             CREATE TABLE fills (fill_id TEXT PRIMARY KEY);
+             CREATE TABLE paper_accounts (
+               account_id TEXT PRIMARY KEY,
+               strategy_id TEXT NOT NULL,
+               starting_equity_gbp TEXT NOT NULL,
+               cash_gbp TEXT NOT NULL,
+               updated_at_utc TEXT NOT NULL
+             );
+             CREATE TABLE paper_positions (
+               account_id TEXT NOT NULL,
+               symbol TEXT NOT NULL,
+               quantity TEXT NOT NULL,
+               avg_entry_price TEXT NOT NULL,
+               updated_at_utc TEXT NOT NULL,
+               PRIMARY KEY (account_id, symbol)
+             );
+             CREATE TABLE paper_open_orders (
+               order_id TEXT PRIMARY KEY,
+               client_order_id TEXT NOT NULL UNIQUE,
+               account_id TEXT NOT NULL,
+               symbol TEXT NOT NULL,
+               side TEXT NOT NULL,
+               order_type TEXT NOT NULL,
+               time_in_force TEXT NOT NULL,
+               quantity TEXT NOT NULL,
+               filled_quantity TEXT NOT NULL,
+               limit_price TEXT,
+               post_only INTEGER NOT NULL,
+               created_at_utc TEXT NOT NULL,
+               status TEXT NOT NULL,
+               updated_at_utc TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+    }
+    let ledger = PaperLedger::open(&db).unwrap();
+    assert_eq!(ledger.schema_version().unwrap(), 7);
+    assert!(ledger
+        .load_drift_samples("kraken", None)
+        .unwrap()
+        .is_empty());
+}

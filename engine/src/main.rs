@@ -5,6 +5,7 @@
 use ballast_engine::agent_client::OpenAiMetaFilterClient;
 use ballast_engine::canary::{evaluate_canary_go_no_go, CanaryInput};
 use ballast_engine::config::{load_agent_config_yaml, load_canary_config_yaml};
+use ballast_engine::domain::Symbol;
 use ballast_engine::drift::summarize_drift_samples;
 use ballast_engine::live::{
     engine_preflight, startup_kill_switch, CredentialLabels, EngineSecretSource, LiveVenue,
@@ -42,6 +43,9 @@ enum Command {
         agent_config: PathBuf,
         #[arg(long, default_value = "kraken")]
         venue: String,
+        /// Comma-separated trading pairs (e.g. BTC/GBP,ETH/GBP).
+        #[arg(long, default_value = "BTC/GBP")]
+        symbols: String,
         #[arg(long)]
         report_dir: Option<PathBuf>,
         /// Optional webhook URL for operational alerts (kill switch, stuck orders, stale feed).
@@ -160,11 +164,27 @@ async fn main() {
             fees_config,
             agent_config,
             venue,
+            symbols,
             report_dir,
             alert_webhook_url,
             live,
             soak_review,
         } => {
+            let parsed_symbols: Vec<Symbol> = symbols
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    Symbol::parse(s).unwrap_or_else(|e| {
+                        eprintln!("invalid symbol {s:?}: {e}");
+                        std::process::exit(1);
+                    })
+                })
+                .collect();
+            if parsed_symbols.is_empty() {
+                eprintln!("--symbols must specify at least one pair");
+                std::process::exit(1);
+            }
             let (tx, rx) = watch::channel(false);
             tokio::spawn(async move {
                 #[cfg(unix)]
@@ -188,6 +208,7 @@ async fn main() {
                 fees_config_path: fees_config,
                 agent_config_path: agent_config,
                 venue,
+                symbols: parsed_symbols,
                 report_dir,
                 alert_webhook_url,
                 live,

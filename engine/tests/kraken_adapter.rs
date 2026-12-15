@@ -335,3 +335,84 @@ async fn kraken_require_book_resync_drops_deltas_after_checksum_desync_until_sna
         "deltas before the post-desync snapshot must be dropped"
     );
 }
+
+#[test]
+fn kraken_ws_v2_subscriptions_use_btc_and_surface_errors_and_numeric_book_and_ohlc_rollover() {
+    let adapter = KrakenAdapter::new(KrakenBookDepth::D10);
+
+    // 1. WS v2 subscribe_messages must send BTC/GBP and BTC/USD (not XBT/...).
+    let subs = adapter
+        .subscribe_messages(
+            &[
+                Symbol::parse("BTC/GBP").unwrap(),
+                Symbol::parse("BTC/USD").unwrap(),
+            ],
+            &[CandleInterval::M5, CandleInterval::H1],
+        )
+        .unwrap();
+    assert!(subs.iter().all(|m| !m.contains("XBT")));
+    assert!(subs.iter().any(|m| m.contains("BTC/GBP")));
+    assert!(subs.iter().any(|m| m.contains("BTC/USD")));
+    let ohlc_subs: Vec<&String> = subs
+        .iter()
+        .filter(|m| m.contains(r#""channel":"ohlc""#))
+        .collect();
+    assert_eq!(
+        ohlc_subs.len(),
+        1,
+        "Kraken allows one ohlc interval per symbol"
+    );
+    assert!(ohlc_subs[0].contains(r#""interval":5"#));
+
+    // 2. Subscribe rejection error envelope must surface as AdapterError::Transient.
+    let err = adapter
+        .parse_ws_message(
+            r#"{"method":"subscribe","success":false,"error":"Currency pair not supported"}"#,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, AdapterError::Transient(msg) if msg.contains("Currency pair not supported"))
+    );
+
+    // 3. Real Kraken WS v2 unquoted numeric book JSON with trailing zeros + scientific notation.
+    let c_snap = kraken_checksum_for(&[("95001.00", "0.10000")], &[("95000.00", "0.00001")]);
+    let snap = format!(
+        r#"{{"channel":"book","type":"snapshot","data":[{{"symbol":"BTC/GBP","bids":[{{"price":95000.00,"qty":1e-5}}],"asks":[{{"price":95001.00,"qty":0.10000}}],"checksum":{c_snap},"timestamp":"2026-12-12T18:00:00Z"}}]}}"#
+    );
+    let snap_events = adapter.parse_ws_message(&snap).unwrap();
+    assert!(matches!(
+        &snap_events[0],
+        MarketEvent::BookSnapshot { symbol, .. } if symbol.as_str() == "BTC/GBP"
+    ));
+
+    let c_delta = kraken_checksum_for(&[("95001.00", "0.20000")], &[("95000.00", "0.00001")]);
+    let delta = format!(
+        r#"{{"channel":"book","type":"update","data":[{{"symbol":"BTC/GBP","bids":[],"asks":[{{"price":95001.00,"qty":0.20000}}],"checksum":{c_delta},"timestamp":"2026-12-12T18:00:01Z"}}]}}"#
+    );
+    assert!(adapter.parse_ws_message(&delta).is_ok());
+
+    // 4. Real Kraken WS v2 OHLC without "closed" or "timestamp" emits closed: true on rollover.
+    let bar1_a = r#"{"channel":"ohlc","type":"update","data":[{"symbol":"BTC/GBP","interval":5,"interval_begin":"2026-12-12T18:00:00Z","open":95000,"high":95100,"low":94900,"close":95050,"volume":1.5}]}"#;
+    let bar1_b = r#"{"channel":"ohlc","type":"update","data":[{"symbol":"BTC/GBP","interval":5,"interval_begin":"2026-12-12T18:00:00Z","open":95000,"high":95120,"low":94900,"close":95080,"volume":2.0}]}"#;
+    let bar2 = r#"{"channel":"ohlc","type":"update","data":[{"symbol":"BTC/GBP","interval":5,"interval_begin":"2026-12-12T18:05:00Z","open":95080,"high":95090,"low":95070,"close":95085,"volume":0.5}]}"#;
+
+    let ev1 = adapter.parse_ws_message(bar1_a).unwrap();
+    assert_eq!(ev1.len(), 1);
+    assert!(matches!(ev1[0], MarketEvent::Candle { closed: false, .. }));
+
+    let ev1b = adapter.parse_ws_message(bar1_b).unwrap();
+    assert_eq!(ev1b.len(), 1);
+    assert!(matches!(ev1b[0], MarketEvent::Candle { closed: false, .. }));
+
+    let ev2 = adapter.parse_ws_message(bar2).unwrap();
+    assert_eq!(ev2.len(), 2);
+    assert!(matches!(
+        ev2[0],
+        MarketEvent::Candle {
+            closed: true,
+            close,
+            ..
+        } if close == Decimal::from_str("95080").unwrap()
+    ));
+    assert!(matches!(ev2[1], MarketEvent::Candle { closed: false, .. }));
+}
