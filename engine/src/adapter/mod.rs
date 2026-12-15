@@ -5,6 +5,8 @@
 
 pub mod binance;
 pub mod coinbase;
+pub(crate) mod integrity;
+pub use integrity::MarketIntegrity;
 pub mod kraken;
 pub mod mock;
 
