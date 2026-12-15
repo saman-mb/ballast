@@ -1,15 +1,18 @@
 //! TUI frame rendering and the plain-text status dump.
 
+use crate::chart::{render_candlestick_lines, render_equity_chart_lines};
 use crate::dashboard::{self, sparkline_glyphs};
 use crate::operator::{OperatorPrompt, OperatorUi};
 use crate::regime::RegimeState;
-use crate::state::ViewState;
-use crate::theme::{Theme, Tone};
+use crate::state::{ChartTimeframe, ViewState};
+use crate::theme::{ColorDepth, Theme, Tone};
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
+use rust_decimal::Decimal;
+use std::str::FromStr;
 
 const TWO_COLUMN_MIN_WIDTH: u16 = 120;
 const MAX_POSITION_ROWS: usize = 4;
@@ -19,7 +22,7 @@ const MAX_ORDER_ROWS: usize = 4;
 const MAX_AUDIT_ROWS: usize = 6;
 
 struct Panel {
-    title: &'static str,
+    title: String,
     lines: Vec<Line<'static>>,
 }
 
@@ -38,7 +41,11 @@ pub fn render_ui(frame: &mut Frame, state: &ViewState, theme: &Theme) {
         return;
     }
 
-    let header_height = 1u16.min(area.height);
+    // Paint the deep abyssal navy canvas across the full viewport.
+    frame.render_widget(Block::default().style(theme.canvas()), area);
+
+    let use_badge_header = area.height >= 24 && area.width >= 90;
+    let header_height = if use_badge_header { 3 } else { 1 }.min(area.height);
     let remaining = area.height.saturating_sub(header_height);
     let footer_height = remaining.min(2);
     let body_height = remaining.saturating_sub(footer_height);
@@ -96,22 +103,68 @@ fn display_width(panel_width: u16) -> usize {
 }
 
 fn build_left_panels(state: &ViewState, theme: &Theme, width: usize) -> Vec<Panel> {
+    let market_panel = if state.telemetry.is_some() {
+        markets_panel(state, theme, width)
+    } else {
+        regimes_panel(state, theme)
+    };
     vec![
         status_panel(state, theme, width),
         kill_switch_panel(state, theme, width),
+        market_panel,
         accounts_panel(state, theme, width),
-        regimes_panel(state, theme),
     ]
 }
 
 fn build_right_panels(state: &ViewState, theme: &Theme, width: usize) -> Vec<Panel> {
-    vec![
-        positions_panel(state, theme, width),
-        working_orders_panel(state, theme, width),
-        fills_panel(state, theme, width),
-        recent_orders_panel(state, theme, width),
-        audit_panel(state, theme, width),
-    ]
+    let mut panels = Vec::new();
+    if state.telemetry.is_some() {
+        panels.push(chart_panel(state, theme, width));
+    }
+    panels.push(positions_panel(state, theme, width));
+    panels.push(working_orders_panel(state, theme, width));
+    panels.push(fills_panel(state, theme, width));
+    panels.push(recent_orders_panel(state, theme, width));
+    panels.push(audit_panel(state, theme, width));
+    panels
+}
+
+/// 6x11 pixel-art Ballast emblem echoing `docs/assets/readme-header.jpg`:
+/// compass star, brass ship hull, weighted ballast keel, and slate waves.
+const BALLAST_EMBLEM_PIXELS: [&str; 6] = [
+    "....S......",
+    "...SBS.....",
+    ".BBBBBBBB..",
+    "..HHHHHHH..",
+    "WWWWKKWWWWW",
+    "wwwwKKwwwww",
+];
+
+fn pixel_badge_lines(theme: &Theme) -> Vec<Line<'static>> {
+    let mut out = Vec::with_capacity(3);
+    for [top, bot] in BALLAST_EMBLEM_PIXELS.as_chunks::<2>().0 {
+        let mut spans = Vec::with_capacity(top.len());
+        for (t, b) in top.chars().zip(bot.chars()) {
+            if theme.depth() == ColorDepth::Mono {
+                let ch = match (t != '.', b != '.') {
+                    (true, true) => '█',
+                    (true, false) => '▀',
+                    (false, true) => '▄',
+                    (false, false) => ' ',
+                };
+                spans.push(Span::raw(ch.to_string()));
+            } else {
+                spans.push(Span::styled(
+                    "▀",
+                    Style::default()
+                        .fg(theme.pixel_color(t))
+                        .bg(theme.pixel_color(b)),
+                ));
+            }
+        }
+        out.push(Line::from(spans));
+    }
+    out
 }
 
 fn render_header(frame: &mut Frame, area: Rect, state: &ViewState, theme: &Theme) {
@@ -119,12 +172,79 @@ fn render_header(frame: &mut Frame, area: Rect, state: &ViewState, theme: &Theme
         .selected_account
         .clone()
         .unwrap_or_else(|| "all accounts".to_owned());
-    let line = Line::from(vec![
-        Span::styled("Ballast", theme.bold(Tone::Accent)),
-        Span::styled(" - paper operator shell", theme.style(Tone::Text)),
-        Span::styled(format!("  account: {scope}"), theme.style(Tone::Muted)),
-    ]);
-    frame.render_widget(Paragraph::new(line), area);
+    if area.height < 3 || area.width < 90 {
+        let mut spans = vec![
+            Span::styled("ballast", theme.bold(Tone::Accent)),
+            Span::styled("  paper operator shell", theme.style(Tone::Text)),
+            Span::styled(format!("  account: {scope}"), theme.style(Tone::Muted)),
+        ];
+        if let Some(t) = &state.telemetry {
+            spans.push(Span::styled(
+                format!("  {}  {} pairs in scope", t.venue, t.markets.len()),
+                theme.style(Tone::Accent),
+            ));
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)), area);
+        return;
+    }
+
+    let badge = pixel_badge_lines(theme);
+    let badge_width = 11u16;
+    let gap = 2u16;
+    let text_x = area.x.saturating_add(badge_width + gap);
+    let text_w = area.width.saturating_sub(badge_width + gap);
+
+    frame.render_widget(
+        Paragraph::new(badge),
+        Rect::new(area.x, area.y, badge_width, 3),
+    );
+
+    let mut row0 = vec![
+        Span::styled("ballast", theme.bold(Tone::Text)),
+        Span::styled("  paper operator shell", theme.style(Tone::Muted)),
+    ];
+    if let Some(t) = &state.telemetry {
+        row0.push(Span::raw("  "));
+        row0.push(Span::styled(
+            format!(" {}  {} pairs in scope ", t.venue, t.markets.len()),
+            theme.pill(Tone::Accent),
+        ));
+    }
+
+    let ks_tone = if state.kill_switch_engaged {
+        Tone::Danger
+    } else {
+        Tone::Ok
+    };
+    let feed_tone = match state.feed {
+        crate::state::FeedState::Fresh => Tone::Ok,
+        crate::state::FeedState::Stale(_) => Tone::Danger,
+        crate::state::FeedState::Unknown(_) => Tone::Warn,
+    };
+    let row1 = vec![
+        Span::styled(format!("account: {scope}"), theme.style(Tone::Muted)),
+        Span::raw("  "),
+        Span::styled(
+            format!(" Feed: {} ", state.feed.label()),
+            theme.pill(feed_tone),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            format!(" Kill switch: {} ", state.kill_switch_label()),
+            theme.pill(ks_tone),
+        ),
+    ];
+
+    let rule = "─".repeat(usize::from(text_w));
+    let header_lines = vec![
+        Line::from(row0),
+        Line::from(row1),
+        Line::from(Span::styled(rule, theme.border_style())),
+    ];
+    frame.render_widget(
+        Paragraph::new(header_lines),
+        Rect::new(text_x, area.y, text_w, 3),
+    );
 }
 
 fn render_column(frame: &mut Frame, area: Rect, panels: &[Panel], theme: &Theme) {
@@ -141,7 +261,7 @@ fn render_column(frame: &mut Frame, area: Rect, panels: &[Panel], theme: &Theme)
         let height = panel.desired_height().min(remaining);
         let rect = Rect::new(area.x, y, area.width, height);
         frame.render_widget(
-            Paragraph::new(panel.lines.clone()).block(panel_block(panel.title, theme)),
+            Paragraph::new(panel.lines.clone()).block(panel_block(&panel.title, theme)),
             rect,
         );
         y = y.saturating_add(height);
@@ -155,7 +275,7 @@ fn panel_block<'a>(title: &'a str, theme: &Theme) -> Block<'a> {
             theme.bold(Tone::Accent),
         )))
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.color(Tone::Muted)))
+        .border_style(theme.border_style())
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, operator: &OperatorUi, theme: &Theme) {
@@ -196,7 +316,7 @@ fn render_footer(frame: &mut Frame, area: Rect, operator: &OperatorUi, theme: &T
     }
     if lines.is_empty() || !operator.is_prompting() {
         lines.push(Line::from(Span::styled(
-            "q quit | Left/Right account | h halt | c clear",
+            "Up/Down pair | t 5m/1h | Left/Right account | h halt | c clear | q quit",
             theme.style(Tone::Muted),
         )));
     }
@@ -294,7 +414,7 @@ fn status_panel(state: &ViewState, theme: &Theme, width: usize) -> Panel {
         theme,
     );
     Panel {
-        title: "status",
+        title: "status".to_owned(),
         lines,
     }
 }
@@ -326,7 +446,7 @@ fn kill_switch_panel(state: &ViewState, theme: &Theme, width: usize) -> Panel {
         }
     }
     Panel {
-        title: "kill switch",
+        title: "kill switch".to_owned(),
         lines,
     }
 }
@@ -368,18 +488,28 @@ fn accounts_panel(state: &ViewState, theme: &Theme, width: usize) -> Panel {
             Span::styled("Equity curve: ", theme.style(Tone::Muted)),
             Span::styled("none", theme.style(Tone::Text)),
         ])),
-        Ok(curve) => lines.push(Line::from(vec![
-            Span::styled("Equity curve: ", theme.style(Tone::Muted)),
-            Span::styled(curve.glyphs, theme.bold(Tone::Accent)),
-            Span::styled(
-                format!(
-                    " min={} max={} (GBP)",
-                    curve.min_gbp.unwrap_or_else(|| "n/a".to_owned()),
-                    curve.max_gbp.unwrap_or_else(|| "n/a".to_owned())
+        Ok(curve) => {
+            lines.push(Line::from(vec![
+                Span::styled("Equity curve: ", theme.style(Tone::Muted)),
+                Span::styled(curve.glyphs.clone(), theme.bold(Tone::Accent)),
+                Span::styled(
+                    format!(
+                        " min={} max={} (GBP)",
+                        curve.min_gbp.unwrap_or_else(|| "n/a".to_owned()),
+                        curve.max_gbp.unwrap_or_else(|| "n/a".to_owned())
+                    ),
+                    theme.style(Tone::Text),
                 ),
-                theme.style(Tone::Text),
-            ),
-        ])),
+            ]));
+            let dec_points: Vec<Decimal> = curve
+                .points_gbp
+                .iter()
+                .filter_map(|p| Decimal::from_str(p.trim()).ok())
+                .collect();
+            if dec_points.len() >= 2 && state.telemetry.is_some() {
+                lines.extend(render_equity_chart_lines(&dec_points, width, 3, theme));
+            }
+        }
         Err(err) => lines.push(Line::from(Span::styled(
             format!("Equity curve error: {err}"),
             theme.style(Tone::Danger),
@@ -428,7 +558,111 @@ fn accounts_panel(state: &ViewState, theme: &Theme, width: usize) -> Panel {
         );
     }
     Panel {
-        title: "accounts & pnl",
+        title: "accounts & pnl".to_owned(),
+        lines,
+    }
+}
+
+fn markets_panel(state: &ViewState, theme: &Theme, width: usize) -> Panel {
+    let mut lines = Vec::new();
+    let Some(t) = &state.telemetry else {
+        return regimes_panel(state, theme);
+    };
+    if t.markets.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "No pairs configured",
+            theme.style(Tone::Muted),
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  {:<8} {:>10} {:>7} {:<8} {:>6} {:>5} {:>6}",
+                "Pair", "Last", "Spread", "Regime", "ADX", "RSI", "M5/H1"
+            ),
+            theme.style(Tone::Muted),
+        )));
+        for (idx, m) in t.markets.iter().enumerate() {
+            let selected = idx == state.selected_symbol_idx;
+            let marker = if selected { "> " } else { "  " };
+            let last = m.last.as_deref().unwrap_or("-");
+            let spread = m
+                .spread_bps
+                .as_deref()
+                .map(|s| format!("{s}bp"))
+                .unwrap_or_else(|| "-".to_owned());
+            let regime_str = m.regime.as_deref().unwrap_or("-");
+            let regime_tone = m
+                .regime
+                .as_deref()
+                .and_then(|r| RegimeState::parse(r).ok())
+                .map_or(Tone::Muted, regime_tone);
+            let adx = m.adx.as_deref().unwrap_or("-");
+            let rsi = m.rsi.as_deref().unwrap_or("-");
+            let bars = format!("{}/{}", m.m5_bars, m.h1_bars);
+            let row_style = if selected {
+                theme.surface_highlight()
+            } else {
+                theme.style(Tone::Text)
+            };
+            let _ = width;
+            lines.push(Line::from(vec![
+                Span::styled(marker, theme.bold(Tone::Accent)),
+                Span::styled(format!("{:<8} ", m.symbol), row_style),
+                Span::styled(format!("{:>10} ", last), row_style),
+                Span::styled(format!("{:>7} ", spread), theme.style(Tone::Muted)),
+                Span::styled(format!("{:<8} ", regime_str), theme.bold(regime_tone)),
+                Span::styled(format!("{:>6} ", adx), row_style),
+                Span::styled(format!("{:>5} ", rsi), row_style),
+                Span::styled(format!("{:>6}", bars), theme.style(Tone::Muted)),
+            ]));
+        }
+    }
+    Panel {
+        title: "markets in scope".to_owned(),
+        lines,
+    }
+}
+
+fn chart_panel(state: &ViewState, theme: &Theme, width: usize) -> Panel {
+    let Some(market) = state.selected_market() else {
+        return Panel {
+            title: "candles".to_owned(),
+            lines: vec![Line::from(Span::styled(
+                "Waiting for candle telemetry from engine",
+                theme.style(Tone::Muted),
+            ))],
+        };
+    };
+    let candles = match state.chart_timeframe {
+        ChartTimeframe::M5 => &market.candles_m5,
+        ChartTimeframe::H1 => &market.candles_h1,
+    };
+    let mut lines = Vec::new();
+    let quote_line = format!(
+        "Bid {}  Ask {}  Spread {}bp  ADX {}  ATR {}bp  RSI {}",
+        market.bid.as_deref().unwrap_or("-"),
+        market.ask.as_deref().unwrap_or("-"),
+        market.spread_bps.as_deref().unwrap_or("-"),
+        market.adx.as_deref().unwrap_or("-"),
+        market.atr_bps.as_deref().unwrap_or("-"),
+        market.rsi.as_deref().unwrap_or("-"),
+    );
+    push_wrapped(&mut lines, &quote_line, width, Tone::Muted, theme);
+    if let Some(last_c) = candles.last() {
+        let ohlc_line = format!(
+            "O {}  H {}  L {}  C {}  Vol {}",
+            last_c.open, last_c.high, last_c.low, last_c.close, last_c.volume
+        );
+        push_wrapped(&mut lines, &ohlc_line, width, Tone::Text, theme);
+    }
+    lines.extend(render_candlestick_lines(candles, width, 11, theme));
+    Panel {
+        title: format!(
+            "{} {} ({} bars)",
+            market.symbol,
+            state.chart_timeframe.label(),
+            candles.len()
+        ),
         lines,
     }
 }
@@ -450,7 +684,7 @@ fn regimes_panel(state: &ViewState, theme: &Theme) -> Panel {
         }
     }
     Panel {
-        title: "regimes",
+        title: "regimes".to_owned(),
         lines,
     }
 }
@@ -488,7 +722,7 @@ fn positions_panel(state: &ViewState, theme: &Theme, width: usize) -> Panel {
         }
     }
     Panel {
-        title: "open positions",
+        title: "open positions".to_owned(),
         lines,
     }
 }
@@ -533,7 +767,7 @@ fn working_orders_panel(state: &ViewState, theme: &Theme, width: usize) -> Panel
         }
     }
     Panel {
-        title: "open orders",
+        title: "open orders".to_owned(),
         lines,
     }
 }
@@ -590,7 +824,7 @@ fn fills_panel(state: &ViewState, theme: &Theme, width: usize) -> Panel {
         }
     }
     Panel {
-        title: "fills (UTC, GBP)",
+        title: "fills (UTC, GBP)".to_owned(),
         lines,
     }
 }
@@ -634,7 +868,7 @@ fn recent_orders_panel(state: &ViewState, theme: &Theme, width: usize) -> Panel 
         }
     }
     Panel {
-        title: "recent orders",
+        title: "recent orders".to_owned(),
         lines,
     }
 }
@@ -675,7 +909,7 @@ fn audit_panel(state: &ViewState, theme: &Theme, width: usize) -> Panel {
         }
     }
     Panel {
-        title: "audit log",
+        title: "audit log".to_owned(),
         lines,
     }
 }

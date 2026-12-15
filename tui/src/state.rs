@@ -1,6 +1,6 @@
 //! View state for the operator shell.
 
-use crate::health::{HealthReport, HealthStatus};
+use crate::health::{HealthReport, HealthStatus, MarketTelemetryView, TelemetryReport};
 use crate::ledger::{
     AccountView, AuditEntry, DailyStatView, EquitySnapshotView, FillView, LedgerSnapshot,
     OrderView, PositionView, RecentOrderView,
@@ -45,6 +45,22 @@ pub struct PollOutcome {
     pub health: Result<HealthReport, String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChartTimeframe {
+    M5,
+    H1,
+}
+
+impl ChartTimeframe {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::M5 => "5m",
+            Self::H1 => "1h",
+        }
+    }
+}
+
 /// Everything the shell renders. Initial state is fail-safe: mode paper and
 /// the kill switch engaged until the ledger or health endpoint says otherwise.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +93,9 @@ pub struct ViewState {
     pub operator: OperatorUi,
     pub health_ledger_mismatch: Option<String>,
     pub viewport: (u16, u16),
+    pub telemetry: Option<TelemetryReport>,
+    pub selected_symbol_idx: usize,
+    pub chart_timeframe: ChartTimeframe,
 }
 
 impl Default for ViewState {
@@ -117,7 +136,47 @@ impl ViewState {
             operator: OperatorUi::new(),
             health_ledger_mismatch: None,
             viewport: (0, 0),
+            telemetry: None,
+            selected_symbol_idx: 0,
+            chart_timeframe: ChartTimeframe::M5,
         }
+    }
+
+    pub fn apply_telemetry(&mut self, telemetry: Option<TelemetryReport>) {
+        if let Some(t) = telemetry {
+            if !t.markets.is_empty() && self.selected_symbol_idx >= t.markets.len() {
+                self.selected_symbol_idx = 0;
+            }
+            self.telemetry = Some(t);
+        }
+    }
+
+    pub fn cycle_symbol(&mut self, forward: bool) {
+        let len = self.telemetry.as_ref().map_or(0, |t| t.markets.len());
+        if len == 0 {
+            self.selected_symbol_idx = 0;
+            return;
+        }
+        if forward {
+            self.selected_symbol_idx = (self.selected_symbol_idx + 1) % len;
+        } else {
+            self.selected_symbol_idx = (self.selected_symbol_idx + len - 1) % len;
+        }
+    }
+
+    pub fn toggle_timeframe(&mut self) {
+        self.chart_timeframe = match self.chart_timeframe {
+            ChartTimeframe::M5 => ChartTimeframe::H1,
+            ChartTimeframe::H1 => ChartTimeframe::M5,
+        };
+    }
+
+    #[must_use]
+    pub fn selected_market(&self) -> Option<&MarketTelemetryView> {
+        let t = self.telemetry.as_ref()?;
+        t.markets
+            .get(self.selected_symbol_idx)
+            .or_else(|| t.markets.first())
     }
 
     /// Apply one poll result, keeping ledger facts authoritative for the kill
@@ -560,6 +619,7 @@ mod tests {
             .into_iter()
             .collect(),
             feed_latency_ms: Some(42),
+            telemetry: false,
         };
         state.apply_health(&Ok(report));
         let regimes = state.effective_regimes();

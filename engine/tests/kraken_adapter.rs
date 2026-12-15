@@ -447,4 +447,24 @@ fn kraken_ws_v2_subscriptions_use_btc_and_surface_errors_and_numeric_book_and_oh
     let fixed_adapter = KrakenAdapter::new(KrakenBookDepth::D10);
     let fixed_frame = r#"{"channel":"book","type":"snapshot","data":[{"symbol":"BTC/GBP","bids":[{"price":95000.00,"qty":1.00000}],"asks":[{"price":95001.00,"qty":0.10000}],"checksum":1888041301,"timestamp":"2026-12-12T18:00:00Z"}]}"#;
     assert!(fixed_adapter.parse_ws_message(fixed_frame).is_ok());
+
+    // 7. REST OHLC backfill parser drops still-open future bar and returns closed bars in order.
+    let now_secs = chrono::Utc::now().timestamp();
+    let t1 = now_secs - 900;
+    let t2 = now_secs - 600;
+    let t_open = now_secs - 60;
+    let ohlc_rest = format!(
+        r#"{{"error":[],"result":{{"XXBTZGBP":[[{t1},"37040.5","37050.0","37030.0","37045.0","37042.0","0.50",3],[{t2},"37045.0","37069.3","37040.0","37063.0","37055.0","0.25",2],[{t_open},"37063.0","37070.0","37060.0","37065.0","37064.0","0.10",1]],"last":{t2}}}}}"#
+    );
+    let closed = adapter
+        .parse_ohlc_rest_json(
+            &Symbol::parse("BTC/GBP").unwrap(),
+            CandleInterval::M5,
+            &ohlc_rest,
+            60,
+        )
+        .unwrap();
+    assert_eq!(closed.len(), 2);
+    assert_eq!(closed[0].close, Decimal::from_str("37045.0").unwrap());
+    assert_eq!(closed[1].close, Decimal::from_str("37063.0").unwrap());
 }

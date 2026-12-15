@@ -143,6 +143,10 @@ pub trait Strategy: Send + Sync {
     /// Seed the intent sequence counter after a restart to avoid colliding
     /// with prior `client_order_id`s in `paper_open_orders`.
     fn seed_seq(&mut self, _next_seq: u64) {}
+
+    /// Warm up internal indicator history from a historical closed candle
+    /// without emitting any trading intent or mutating position state.
+    fn warmup_candle(&mut self, _candle: &ClosedCandle) {}
 }
 
 /// Build the `AuditEvent::StrategyConfigured` record emitted when a strategy

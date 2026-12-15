@@ -631,3 +631,72 @@ fn daily_report_subtracts_estimated_api_cost_and_serializes_decimal_text() {
         local_rep.net_pnl_after_fees_gbp
     );
 }
+
+#[tokio::test]
+async fn health_advertises_telemetry_and_serves_telemetry_json_on_loopback() {
+    use ballast_engine::observability::{
+        serve_health_endpoint_with_state, HealthState, MarketTelemetry, ObservabilityConfig,
+        TelemetryCandle, TelemetrySnapshot,
+    };
+
+    let health = HealthState::new();
+    health.set_telemetry(TelemetrySnapshot {
+        venue: "kraken".to_owned(),
+        symbols: vec!["BTC/GBP".to_owned()],
+        updated_at_utc: "2026-12-15T13:00:00Z".to_owned(),
+        markets: vec![MarketTelemetry {
+            symbol: "BTC/GBP".to_owned(),
+            last: Some("64185.0".to_owned()),
+            bid: Some("64180.0".to_owned()),
+            ask: Some("64190.0".to_owned()),
+            spread_bps: Some("1.55".to_owned()),
+            regime: Some(ballast_engine::regime::Regime::Trend),
+            adx: Some("28.4".to_owned()),
+            atr_bps: Some("14.2".to_owned()),
+            rsi: Some("54.1".to_owned()),
+            m5_bars: 60,
+            h1_bars: 60,
+            candles_m5: vec![TelemetryCandle {
+                open_time_utc: "2026-12-15T12:55:00Z".to_owned(),
+                open: "64100.0".to_owned(),
+                high: "64200.0".to_owned(),
+                low: "64050.0".to_owned(),
+                close: "64185.0".to_owned(),
+                volume: "1.25".to_owned(),
+            }],
+            candles_h1: Vec::new(),
+        }],
+    });
+
+    let cfg = ObservabilityConfig {
+        health_bind: "127.0.0.1:0".parse().unwrap(),
+        alert_webhook_url: None,
+    };
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let addr = serve_health_endpoint_with_state(cfg, rx, health)
+        .await
+        .unwrap();
+
+    let h_body = reqwest::get(format!("http://{addr}/health"))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let h_json: serde_json::Value = serde_json::from_str(&h_body).unwrap();
+    assert_eq!(h_json["telemetry"], true);
+
+    let t_body = reqwest::get(format!("http://{addr}/telemetry"))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let t_json: serde_json::Value = serde_json::from_str(&t_body).unwrap();
+    assert_eq!(t_json["venue"], "kraken");
+    assert_eq!(t_json["markets"][0]["symbol"], "BTC/GBP");
+    assert_eq!(t_json["markets"][0]["m5_bars"], 60);
+    assert_eq!(t_json["markets"][0]["candles_m5"][0]["close"], "64185.0");
+
+    let _ = tx.send(true);
+}

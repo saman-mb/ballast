@@ -10,7 +10,7 @@ use url::{Host, Url};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 const IO_TIMEOUT: Duration = Duration::from_millis(750);
-const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 
 /// A validated loopback HTTP endpoint for the engine `/health` JSON document.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,6 +105,17 @@ impl HealthUrl {
 
     /// Perform one HTTP GET against the configured loopback endpoint.
     pub fn fetch(&self) -> Result<HealthReport, String> {
+        let body = self.get_path(&self.path)?;
+        parse_health_json(&body)
+    }
+
+    /// Perform one HTTP GET against `/telemetry` on the same loopback address.
+    pub fn fetch_telemetry(&self) -> Result<TelemetryReport, String> {
+        let body = self.get_path("/telemetry")?;
+        parse_telemetry_json(&body)
+    }
+
+    fn get_path(&self, path: &str) -> Result<String, String> {
         let mut stream = TcpStream::connect_timeout(&self.addr, CONNECT_TIMEOUT)
             .map_err(|e| format!("health endpoint {} unreachable: {e}", self.raw))?;
         stream
@@ -115,7 +126,7 @@ impl HealthUrl {
             .map_err(|e| format!("health endpoint write timeout setup failed: {e}"))?;
         let request = format!(
             "GET {} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
-            self.path, self.host_header
+            path, self.host_header
         );
         stream
             .write_all(request.as_bytes())
@@ -136,7 +147,7 @@ impl HealthUrl {
                 Err(e) => return Err(format!("health endpoint read failed: {e}")),
             }
         }
-        parse_http_response(&bytes)
+        extract_http_body(&bytes)
     }
 }
 
@@ -182,6 +193,62 @@ pub struct HealthReport {
     pub regimes: BTreeMap<String, RegimeState>,
     /// Optional adapter feed latency in milliseconds.
     pub feed_latency_ms: Option<u64>,
+    /// True when `/telemetry` is served on the same loopback listener.
+    pub telemetry: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct TelemetryCandleView {
+    pub open_time_utc: String,
+    pub open: String,
+    pub high: String,
+    pub low: String,
+    pub close: String,
+    pub volume: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct MarketTelemetryView {
+    pub symbol: String,
+    #[serde(default)]
+    pub last: Option<String>,
+    #[serde(default)]
+    pub bid: Option<String>,
+    #[serde(default)]
+    pub ask: Option<String>,
+    #[serde(default)]
+    pub spread_bps: Option<String>,
+    #[serde(default)]
+    pub regime: Option<String>,
+    #[serde(default)]
+    pub adx: Option<String>,
+    #[serde(default)]
+    pub atr_bps: Option<String>,
+    #[serde(default)]
+    pub rsi: Option<String>,
+    #[serde(default)]
+    pub m5_bars: usize,
+    #[serde(default)]
+    pub h1_bars: usize,
+    #[serde(default)]
+    pub candles_m5: Vec<TelemetryCandleView>,
+    #[serde(default)]
+    pub candles_h1: Vec<TelemetryCandleView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct TelemetryReport {
+    pub venue: String,
+    #[serde(default)]
+    pub symbols: Vec<String>,
+    #[serde(default)]
+    pub updated_at_utc: String,
+    #[serde(default)]
+    pub markets: Vec<MarketTelemetryView>,
+}
+
+pub fn parse_telemetry_json(body: &str) -> Result<TelemetryReport, String> {
+    serde_json::from_str(body).map_err(|e| format!("invalid telemetry JSON: {e}"))
 }
 
 #[derive(Debug, Deserialize)]
@@ -198,6 +265,8 @@ struct RawHealthPayload {
     regimes: BTreeMap<String, String>,
     #[serde(default)]
     feed_latency_ms: Option<u64>,
+    #[serde(default)]
+    telemetry: bool,
 }
 
 /// Parse the `/health` JSON body and refuse anything other than paper mode.
@@ -233,10 +302,11 @@ pub fn parse_health_json(body: &str) -> Result<HealthReport, String> {
         stuck_orders: raw.stuck_orders.unwrap_or(0),
         regimes,
         feed_latency_ms: raw.feed_latency_ms,
+        telemetry: raw.telemetry,
     })
 }
 
-fn parse_http_response(bytes: &[u8]) -> Result<HealthReport, String> {
+fn extract_http_body(bytes: &[u8]) -> Result<String, String> {
     let (header_end, separator_len) = bytes
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -274,7 +344,7 @@ fn parse_http_response(bytes: &[u8]) -> Result<HealthReport, String> {
     }
     let text =
         std::str::from_utf8(body).map_err(|_| "health response body is not UTF-8".to_owned())?;
-    parse_health_json(text)
+    Ok(text.to_owned())
 }
 
 #[cfg(test)]

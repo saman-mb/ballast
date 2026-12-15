@@ -20,8 +20,8 @@ use crate::live::{
     engine_preflight, live_routing_disabled_message, startup_kill_switch, LiveVenue,
 };
 use crate::observability::{
-    init_json_tracing, send_alert, serve_health_endpoint_with_state, HealthState,
-    ObservabilityConfig,
+    init_json_tracing, send_alert, serve_health_endpoint_with_state, HealthState, MarketTelemetry,
+    ObservabilityConfig, TelemetryCandle, TelemetrySnapshot,
 };
 use crate::paper_broker::{PaperFill, PaperFillBroker};
 use crate::regime::{Regime, RegimeRouter};
@@ -202,6 +202,107 @@ pub fn cli_clear(db_path: &Path, reason: &str) -> Result<(), String> {
         .record_kill_switch(&ks, "operator_cli", &mut audit)
         .map_err(|e| e.to_string())?;
     ledger.clear_error_halts().map_err(|e| e.to_string())
+}
+
+fn push_telemetry_candle(
+    hist: &mut HashMap<(Symbol, CandleInterval), Vec<ClosedCandle>>,
+    candle: &ClosedCandle,
+) {
+    const MAX_TELEMETRY_CANDLES: usize = 60;
+    let list = hist
+        .entry((candle.symbol.clone(), candle.interval))
+        .or_default();
+    if list.last().is_some_and(|c| c.open_time >= candle.open_time) {
+        return;
+    }
+    list.push(candle.clone());
+    if list.len() > MAX_TELEMETRY_CANDLES {
+        let drop_n = list.len() - MAX_TELEMETRY_CANDLES;
+        list.drain(..drop_n);
+    }
+}
+
+fn to_telemetry_candles(candles: &[ClosedCandle]) -> Vec<TelemetryCandle> {
+    candles
+        .iter()
+        .map(|c| TelemetryCandle {
+            open_time_utc: c.open_time.to_rfc3339(),
+            open: decimal_text(c.open),
+            high: decimal_text(c.high),
+            low: decimal_text(c.low),
+            close: decimal_text(c.close),
+            volume: decimal_text(c.volume),
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_telemetry_snapshot(
+    venue: &str,
+    symbols: &[Symbol],
+    last_prices: &HashMap<String, Decimal>,
+    best_quotes: &HashMap<String, (Decimal, Decimal)>,
+    spreads: &HashMap<Symbol, Decimal>,
+    routers: &HashMap<Symbol, RegimeRouter>,
+    bars: &HashMap<(Symbol, CandleInterval), Vec<OhlcBar>>,
+    candle_history: &HashMap<(Symbol, CandleInterval), Vec<ClosedCandle>>,
+) -> TelemetrySnapshot {
+    let markets = symbols
+        .iter()
+        .map(|sym| {
+            let key_str = sym.as_str();
+            let last = last_prices.get(key_str).copied().map(decimal_text);
+            let (bid, ask) = best_quotes
+                .get(key_str)
+                .map(|(b, a)| (Some(decimal_text(*b)), Some(decimal_text(*a))))
+                .unwrap_or((None, None));
+            let spread_bps_val = spreads.get(sym).copied().map(decimal_text);
+            let regime = routers.get(sym).map(RegimeRouter::current);
+            let m5_ohlc = bars.get(&(sym.clone(), CandleInterval::M5));
+            let h1_ohlc = bars.get(&(sym.clone(), CandleInterval::H1));
+            let adx = h1_ohlc
+                .and_then(|b| crate::indicators::adx(b, 14))
+                .or_else(|| m5_ohlc.and_then(|b| crate::indicators::adx(b, 14)))
+                .map(decimal_text);
+            let atr_val = m5_ohlc
+                .and_then(|b| atr_bps(b, 14))
+                .or_else(|| h1_ohlc.and_then(|b| atr_bps(b, 14)))
+                .map(decimal_text);
+            let rsi = m5_ohlc.and_then(|b| {
+                let closes: Vec<Decimal> = b.iter().map(|bar| bar.close).collect();
+                crate::indicators::rsi(&closes, 14).map(decimal_text)
+            });
+            let m5_hist = candle_history
+                .get(&(sym.clone(), CandleInterval::M5))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let h1_hist = candle_history
+                .get(&(sym.clone(), CandleInterval::H1))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            MarketTelemetry {
+                symbol: key_str.to_owned(),
+                last,
+                bid,
+                ask,
+                spread_bps: spread_bps_val,
+                regime,
+                adx,
+                atr_bps: atr_val,
+                rsi,
+                m5_bars: m5_hist.len(),
+                h1_bars: h1_hist.len(),
+                candles_m5: to_telemetry_candles(m5_hist),
+                candles_h1: to_telemetry_candles(h1_hist),
+            }
+        })
+        .collect();
+    TelemetrySnapshot {
+        venue: venue.to_owned(),
+        symbols: symbols.iter().map(|s| s.as_str().to_owned()).collect(),
+        updated_at_utc: Utc::now().to_rfc3339(),
+        markets,
+    }
 }
 
 /// Event UTC timestamp used for daily rollover and stuck-order age checks.
@@ -1202,8 +1303,10 @@ pub async fn run_daemon_until_shutdown(
     // Regime is judged per symbol: one router and one spread sample each.
     let mut routers: HashMap<Symbol, RegimeRouter> = HashMap::new();
     let mut spreads: HashMap<Symbol, Decimal> = HashMap::new();
+    let mut best_quotes: HashMap<String, (Decimal, Decimal)> = HashMap::new();
     let mut feed_stale = false;
     let mut bars: HashMap<(Symbol, CandleInterval), Vec<OhlcBar>> = HashMap::new();
+    let mut candle_history: HashMap<(Symbol, CandleInterval), Vec<ClosedCandle>> = HashMap::new();
     let mut last_prices: HashMap<String, Decimal> = HashMap::new();
     // Seed marks for rehydrated open positions from the persisted fill price
     // so an unrelated symbol's first event cannot mark a position at zero and
@@ -1219,11 +1322,61 @@ pub async fn run_daemon_until_shutdown(
             last_prices.entry(sym.as_str().to_owned()).or_insert(entry);
         }
     }
+
+    // Warm up historical closed candles from Kraken public REST when running live
+    // public market data so strategies and TUI charts start warm immediately.
+    if cfg.venue == "kraken" && cfg.ws_url_override.is_none() {
+        if let Ok(http) = crate::transport::PublicHttpClient::new(5) {
+            let kraken_rest = crate::adapter::kraken::KrakenAdapter::default();
+            for sym in &cfg.symbols {
+                for iv in [CandleInterval::M5, CandleInterval::H1] {
+                    match kraken_rest.fetch_ohlc_backfill(&http, sym, iv, 60).await {
+                        Ok(candles) => {
+                            for c in candles {
+                                last_prices.insert(c.symbol.as_str().to_owned(), c.close);
+                                let iv_bars =
+                                    bars.entry((c.symbol.clone(), c.interval)).or_default();
+                                crate::indicators::push_capped(iv_bars, c.as_bar());
+                                push_telemetry_candle(&mut candle_history, &c);
+                                if iv == CandleInterval::M5 {
+                                    let adx_v = crate::indicators::adx(iv_bars, 14)
+                                        .unwrap_or(Decimal::new(20, 0));
+                                    let atr_v = atr_bps(iv_bars, 14).unwrap_or(Decimal::ZERO);
+                                    let router = routers.entry(c.symbol.clone()).or_default();
+                                    let _ = router.update(adx_v, atr_v, Decimal::ZERO, false);
+                                }
+                                strat_a.warmup_candle(&c);
+                                strat_b.warmup_candle(&c);
+                                strat_a_shadow.warmup_candle(&c);
+                                strat_b_shadow.warmup_candle(&c);
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                symbol = sym.as_str(),
+                                interval = ?iv,
+                                error = %err,
+                                "startup kraken ohlc backfill failed; continuing cold"
+                            );
+                        }
+                    }
+                }
+            }
+            health.set_regimes(
+                routers
+                    .iter()
+                    .map(|(symbol, router)| (symbol.as_str().to_owned(), router.current()))
+                    .collect(),
+            );
+        }
+    }
+
     let mut audit = MemoryAuditLog::new();
     let mut h1_rollup = crate::strategy::H1Rollup::default();
     let mut current_day = today;
     let started_at = Instant::now();
     let mut last_event_at: Option<Instant> = None;
+    let mut last_telemetry_at = Instant::now();
     let mut stale_feed_seconds: u64 = 0;
     let mut stale_alerted = false;
     let mut stuck_alerted = false;
@@ -1231,6 +1384,52 @@ pub async fn run_daemon_until_shutdown(
     audit.append(strategy_configured_event(&strat_a, start_ts.clone()));
     audit.append(strategy_configured_event(&strat_b, start_ts));
     let rt_cost_bps = fee_schedule.round_trip_cost_bps();
+
+    // Persist an initial equity snapshot + daily_stats row and publish initial
+    // telemetry so ballast-tui displays live equity and warmed charts immediately.
+    {
+        let mut init_accounts: Vec<(&str, &PaperFillBroker, &RiskManager, &dyn Strategy)> = vec![
+            ("strategy_a", &broker_a, &rm_a, &strat_a as &dyn Strategy),
+            ("strategy_b", &broker_b, &rm_b, &strat_b as &dyn Strategy),
+        ];
+        if shadow_active {
+            init_accounts.push((
+                STRATEGY_A_SHADOW_ACCOUNT,
+                &broker_a_shadow,
+                &rm_a_shadow,
+                &strat_a_shadow as &dyn Strategy,
+            ));
+            init_accounts.push((
+                STRATEGY_B_SHADOW_ACCOUNT,
+                &broker_b_shadow,
+                &rm_b_shadow,
+                &strat_b_shadow as &dyn Strategy,
+            ));
+        }
+        flush_day_stats(
+            &ledger,
+            None,
+            &init_accounts,
+            &last_prices,
+            &fx,
+            current_day,
+            starting_equity,
+            stale_feed_seconds,
+            0,
+        )
+        .await;
+    }
+    health.set_telemetry(build_telemetry_snapshot(
+        &cfg.venue,
+        &cfg.symbols,
+        &last_prices,
+        &best_quotes,
+        &spreads,
+        &routers,
+        &bars,
+        &candle_history,
+    ));
+
     let mut ks_poll_tick = tokio::time::interval(Duration::from_secs(1));
     ks_poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     ks_poll_tick.tick().await;
@@ -1428,6 +1627,7 @@ pub async fn run_daemon_until_shutdown(
                 }
 
                 // Process fills for both independent £1,000 accounts.
+                let mut had_fill = false;
                 for (acct, brk, strat) in [
                     ("strategy_a", &broker_a, &mut strat_a as &mut dyn Strategy),
                     ("strategy_b", &broker_b, &mut strat_b as &mut dyn Strategy),
@@ -1446,6 +1646,9 @@ pub async fn run_daemon_until_shutdown(
                     let cancels = brk.take_cancelled_orders();
                     if fills.is_empty() && cancels.is_empty() {
                         continue;
+                    }
+                    if !fills.is_empty() {
+                        had_fill = true;
                     }
                     let l = ledger.lock().await;
                     for f in fills {
@@ -1478,6 +1681,7 @@ pub async fn run_daemon_until_shutdown(
                         ..
                     } => {
                         last_prices.insert(symbol.as_str().to_owned(), *last);
+                        best_quotes.insert(symbol.as_str().to_owned(), (*bid, *ask));
                         if let Some(sp) = spread_bps(*bid, *ask) {
                             spreads.insert(symbol.clone(), sp);
                         }
@@ -1492,6 +1696,10 @@ pub async fn run_daemon_until_shutdown(
                         symbol, bids, asks, ..
                     } => {
                         if let (Some(best_bid), Some(best_ask)) = (bids.first(), asks.first()) {
+                            best_quotes.insert(
+                                symbol.as_str().to_owned(),
+                                (best_bid.price, best_ask.price),
+                            );
                             if let Some(sp) = spread_bps(best_bid.price, best_ask.price) {
                                 spreads.insert(symbol.clone(), sp);
                             }
@@ -1626,8 +1834,11 @@ pub async fn run_daemon_until_shutdown(
                             closed_candles.push(h1);
                         }
                     }
+                    let mut had_closed_candle = false;
                     for candle in closed_candles {
+                        had_closed_candle = true;
                         last_prices.insert(candle.symbol.as_str().to_owned(), candle.close);
+                        push_telemetry_candle(&mut candle_history, &candle);
                         let c_date = candle.close_time.date_naive();
                         let iv_bars = bars
                             .entry((candle.symbol.clone(), candle.interval))
@@ -1828,6 +2039,104 @@ pub async fn run_daemon_until_shutdown(
                             .await;
                         }
                     }
+                    if had_closed_candle {
+                        let mut live_accounts: Vec<(
+                            &str,
+                            &PaperFillBroker,
+                            &RiskManager,
+                            &dyn Strategy,
+                        )> = vec![
+                            ("strategy_a", &broker_a, &rm_a, &strat_a as &dyn Strategy),
+                            ("strategy_b", &broker_b, &rm_b, &strat_b as &dyn Strategy),
+                        ];
+                        if shadow_active {
+                            live_accounts.push((
+                                STRATEGY_A_SHADOW_ACCOUNT,
+                                &broker_a_shadow,
+                                &rm_a_shadow,
+                                &strat_a_shadow as &dyn Strategy,
+                            ));
+                            live_accounts.push((
+                                STRATEGY_B_SHADOW_ACCOUNT,
+                                &broker_b_shadow,
+                                &rm_b_shadow,
+                                &strat_b_shadow as &dyn Strategy,
+                            ));
+                        }
+                        flush_day_stats(
+                            &ledger,
+                            None,
+                            &live_accounts,
+                            &last_prices,
+                            &fx,
+                            current_day,
+                            starting_equity,
+                            stale_feed_seconds,
+                            started_at.elapsed().as_secs().min(86_400),
+                        )
+                        .await;
+                        health.set_telemetry(build_telemetry_snapshot(
+                            &cfg.venue,
+                            &cfg.symbols,
+                            &last_prices,
+                            &best_quotes,
+                            &spreads,
+                            &routers,
+                            &bars,
+                            &candle_history,
+                        ));
+                        last_telemetry_at = Instant::now();
+                    }
+                } else if had_fill {
+                    let mut live_accounts: Vec<(
+                        &str,
+                        &PaperFillBroker,
+                        &RiskManager,
+                        &dyn Strategy,
+                    )> = vec![
+                        ("strategy_a", &broker_a, &rm_a, &strat_a as &dyn Strategy),
+                        ("strategy_b", &broker_b, &rm_b, &strat_b as &dyn Strategy),
+                    ];
+                    if shadow_active {
+                        live_accounts.push((
+                            STRATEGY_A_SHADOW_ACCOUNT,
+                            &broker_a_shadow,
+                            &rm_a_shadow,
+                            &strat_a_shadow as &dyn Strategy,
+                        ));
+                        live_accounts.push((
+                            STRATEGY_B_SHADOW_ACCOUNT,
+                            &broker_b_shadow,
+                            &rm_b_shadow,
+                            &strat_b_shadow as &dyn Strategy,
+                        ));
+                    }
+                    flush_day_stats(
+                        &ledger,
+                        None,
+                        &live_accounts,
+                        &last_prices,
+                        &fx,
+                        current_day,
+                        starting_equity,
+                        stale_feed_seconds,
+                        started_at.elapsed().as_secs().min(86_400),
+                    )
+                    .await;
+                }
+
+                if last_telemetry_at.elapsed() >= Duration::from_secs(1) {
+                    health.set_telemetry(build_telemetry_snapshot(
+                        &cfg.venue,
+                        &cfg.symbols,
+                        &last_prices,
+                        &best_quotes,
+                        &spreads,
+                        &routers,
+                        &bars,
+                        &candle_history,
+                    ));
+                    last_telemetry_at = Instant::now();
                 }
 
                 // A kill-switch engage during this event (daily loss, intraday

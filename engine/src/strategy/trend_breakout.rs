@@ -176,6 +176,16 @@ impl Strategy for TrendBreakoutStrategy {
         self.seq = self.seq.max(next_seq);
     }
 
+    fn warmup_candle(&mut self, candle: &ClosedCandle) {
+        if matches!(candle.interval, CandleInterval::H1 | CandleInterval::H4) {
+            let history = self
+                .histories
+                .entry((candle.symbol.clone(), candle.interval))
+                .or_default();
+            push_capped(history, candle.as_bar());
+        }
+    }
+
     /// Intra-bar protection: evaluate the hard stop and the cached trailing
     /// ATR stop on the last traded price, so a crash between candle closes
     /// still exits with a marketable order.

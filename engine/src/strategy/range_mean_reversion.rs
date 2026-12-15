@@ -172,6 +172,16 @@ impl Strategy for RangeMeanReversionStrategy {
         self.seq = self.seq.max(next_seq);
     }
 
+    fn warmup_candle(&mut self, candle: &ClosedCandle) {
+        if matches!(candle.interval, CandleInterval::M5 | CandleInterval::M15) {
+            let closes = self
+                .closes
+                .entry((candle.symbol.clone(), candle.interval))
+                .or_default();
+            push_capped(closes, candle.close);
+        }
+    }
+
     /// Intra-bar hard-stop protection: a tick through the hard stop inside an
     /// open bar emits a marketable exit instead of waiting for the close.
     fn on_tick(

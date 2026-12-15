@@ -365,3 +365,105 @@ fn dashboard_fixture_decimals_stay_exact_text_and_integer_sparkline() {
     assert!(curve.scaled.iter().all(|level| *level <= 8));
     assert_eq!(curve.scaled, vec![0, 0, 8]);
 }
+
+#[test]
+fn telemetry_populates_markets_table_candlestick_chart_and_navigation() {
+    use ballast_tui::health::parse_telemetry_json;
+
+    let (mut state, _dir, _db) = fixture_state();
+    let telemetry_json = r#"{
+        "venue": "kraken",
+        "symbols": ["BTC/GBP", "ETH/GBP"],
+        "updated_at_utc": "2026-12-15T13:00:00Z",
+        "markets": [
+            {
+                "symbol": "BTC/GBP",
+                "last": "64185.0",
+                "bid": "64180.0",
+                "ask": "64190.0",
+                "spread_bps": "1.55",
+                "regime": "trend",
+                "adx": "28.4",
+                "atr_bps": "14.2",
+                "rsi": "54.1",
+                "m5_bars": 2,
+                "h1_bars": 1,
+                "candles_m5": [
+                    {"open_time_utc": "2026-12-15T12:50:00Z", "open": "64100", "high": "64200", "low": "64050", "close": "64150", "volume": "1.0"},
+                    {"open_time_utc": "2026-12-15T12:55:00Z", "open": "64150", "high": "64210", "low": "64120", "close": "64185", "volume": "2.0"}
+                ],
+                "candles_h1": [
+                    {"open_time_utc": "2026-12-15T12:00:00Z", "open": "64000", "high": "64210", "low": "63950", "close": "64185", "volume": "12.0"}
+                ]
+            },
+            {
+                "symbol": "ETH/GBP",
+                "last": "2850.5",
+                "bid": "2850.0",
+                "ask": "2851.0",
+                "spread_bps": "3.50",
+                "regime": "range",
+                "adx": "16.2",
+                "atr_bps": "18.0",
+                "rsi": "42.0",
+                "m5_bars": 1,
+                "h1_bars": 1,
+                "candles_m5": [
+                    {"open_time_utc": "2026-12-15T12:55:00Z", "open": "2860", "high": "2865", "low": "2845", "close": "2850.5", "volume": "5.0"}
+                ],
+                "candles_h1": []
+            }
+        ]
+    }"#;
+    state.apply_telemetry(Some(parse_telemetry_json(telemetry_json).unwrap()));
+
+    let mut app = App::new(state, Duration::from_millis(1000));
+    let screen1 = render_text(&app.state, 180, 50);
+    for expected in [
+        "kraken  2 pairs in scope",
+        "markets in scope",
+        "BTC/GBP",
+        "ETH/GBP",
+        "64185.0",
+        "2850.5",
+        "BTC/GBP 5m (2 bars)",
+        "Bid 64180.0 Ask 64190.0",
+    ] {
+        assert!(
+            screen1.contains(expected),
+            "TUI v2 missing {expected:?}:\n{screen1}"
+        );
+    }
+
+    // Down switches active pair to ETH/GBP; t toggles 5m -> 1h.
+    app.handle_key(KeyCode::Down, KeyModifiers::NONE);
+    let screen2 = render_text(&app.state, 180, 50);
+    assert!(
+        screen2.contains("ETH/GBP 5m (1 bars)"),
+        "Down must switch chart to ETH/GBP:\n{screen2}"
+    );
+    app.handle_key(KeyCode::Char('t'), KeyModifiers::NONE);
+    let screen3 = render_text(&app.state, 180, 50);
+    assert!(
+        screen3.contains("ETH/GBP 1h (0 bars)"),
+        "t must toggle timeframe to 1h:\n{screen3}"
+    );
+}
+
+#[test]
+fn pixel_art_ballast_badge_renders_across_all_color_depths() {
+    let (state, _dir, _db) = fixture_state();
+    for depth in [ColorDepth::TrueColor, ColorDepth::Ansi256, ColorDepth::Mono] {
+        let theme = Theme::from_depth(depth);
+        let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        terminal
+            .draw(|frame| render_ui(frame, &state, &theme))
+            .unwrap();
+        let text = buffer_text(&terminal);
+        assert!(text.contains("ballast"), "missing wordmark for {depth:?}");
+        assert!(
+            text.contains('▀') || text.contains('█'),
+            "missing pixel-art emblem for {depth:?}"
+        );
+    }
+}

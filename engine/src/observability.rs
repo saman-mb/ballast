@@ -2,6 +2,7 @@
 
 use crate::domain::FeedStatus;
 use crate::regime::Regime;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
@@ -48,6 +49,44 @@ impl ObservabilityConfig {
     }
 }
 
+/// One closed OHLCV bar rendered as decimal text for loopback `/telemetry`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelemetryCandle {
+    pub open_time_utc: String,
+    pub open: String,
+    pub high: String,
+    pub low: String,
+    pub close: String,
+    pub volume: String,
+}
+
+/// Live market-data, indicator, and candle snapshot for one symbol in scope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarketTelemetry {
+    pub symbol: String,
+    pub last: Option<String>,
+    pub bid: Option<String>,
+    pub ask: Option<String>,
+    pub spread_bps: Option<String>,
+    pub regime: Option<Regime>,
+    pub adx: Option<String>,
+    pub atr_bps: Option<String>,
+    pub rsi: Option<String>,
+    pub m5_bars: usize,
+    pub h1_bars: usize,
+    pub candles_m5: Vec<TelemetryCandle>,
+    pub candles_h1: Vec<TelemetryCandle>,
+}
+
+/// Read-only loopback telemetry snapshot served on `GET /telemetry`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelemetrySnapshot {
+    pub venue: String,
+    pub symbols: Vec<String>,
+    pub updated_at_utc: String,
+    pub markets: Vec<MarketTelemetry>,
+}
+
 /// Snapshot of daemon runtime state served by `/health`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HealthSnapshot {
@@ -57,6 +96,7 @@ pub struct HealthSnapshot {
     pub stuck_orders: usize,
     pub regimes: BTreeMap<String, Regime>,
     pub feed_latency_ms: Option<u64>,
+    pub telemetry: Option<TelemetrySnapshot>,
 }
 
 /// Shared mutable health state updated by the daemon and read by `/health`.
@@ -105,6 +145,28 @@ impl HealthState {
             .feed_latency_ms = latency_ms;
     }
 
+    pub fn set_telemetry(&self, snapshot: TelemetrySnapshot) {
+        self.inner
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .telemetry = Some(snapshot);
+    }
+
+    #[must_use]
+    pub fn render_telemetry_body(&self) -> String {
+        let s = self.snapshot();
+        match s.telemetry {
+            Some(ref t) => serde_json::to_string(t).unwrap_or_else(|_| "{}".to_owned()),
+            None => serde_json::json!({
+                "venue": "",
+                "symbols": [],
+                "updated_at_utc": "",
+                "markets": []
+            })
+            .to_string(),
+        }
+    }
+
     #[must_use]
     pub fn snapshot(&self) -> HealthSnapshot {
         self.inner.read().unwrap_or_else(|e| e.into_inner()).clone()
@@ -151,6 +213,9 @@ impl HealthState {
         };
         body["regimes"] = serde_json::json!(s.regimes);
         body["feed_latency_ms"] = serde_json::json!(s.feed_latency_ms);
+        if s.telemetry.is_some() {
+            body["telemetry"] = serde_json::json!(true);
+        }
         body.to_string()
     }
 }
@@ -188,8 +253,18 @@ pub async fn serve_health_endpoint_with_state(
                         let health = health.clone();
                         tokio::spawn(async move {
                             let mut buf = [0u8; 512];
-                            let _ = stream.read(&mut buf).await;
-                            let body = health.render_body();
+                            let n = stream.read(&mut buf).await.unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let path = req
+                                .lines()
+                                .next()
+                                .and_then(|line| line.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            let body = if path == "/telemetry" || path.starts_with("/telemetry?") {
+                                health.render_telemetry_body()
+                            } else {
+                                health.render_body()
+                            };
                             let resp = format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
                                 body.len(),

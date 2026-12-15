@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use ballast_tui::app::{poll_once, run_tui, use_plain_mode, App};
+use ballast_tui::app::{poll_once, poll_telemetry, run_tui, use_plain_mode, App};
 use ballast_tui::{render_plain, CliOperator, HealthUrl, ViewState};
 use clap::Parser;
 use std::io::{IsTerminal, Write};
@@ -58,6 +58,7 @@ async fn run() -> i32 {
     let ledger_ok = outcome.ledger.is_ok();
     let mut state = ViewState::new();
     state.apply_poll(&outcome);
+    state.apply_telemetry(poll_telemetry(&health_url, &outcome.health));
     if let Some(account) = &cli.account {
         state.select_account(Some(account.clone()));
     }

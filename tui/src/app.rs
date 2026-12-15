@@ -1,6 +1,6 @@
 //! Application loop, terminal lifecycle, and event handling.
 
-use crate::health::HealthUrl;
+use crate::health::{HealthReport, HealthUrl, TelemetryReport};
 use crate::ledger::ReadOnlyLedger;
 use crate::operator::{OperatorPrompt, OperatorRequest, OperatorRunner};
 use crate::render::render_ui;
@@ -27,6 +27,18 @@ pub fn poll_once(db: &Path, url: &HealthUrl) -> PollOutcome {
         .and_then(|ledger| ledger.load_snapshot())
         .map_err(|e| e.to_string());
     PollOutcome { ledger, health }
+}
+
+/// Poll `/telemetry` only when `/health` advertises `"telemetry": true`.
+#[must_use]
+pub fn poll_telemetry(
+    url: &HealthUrl,
+    health: &Result<HealthReport, String>,
+) -> Option<TelemetryReport> {
+    match health {
+        Ok(report) if report.telemetry => url.fetch_telemetry().ok(),
+        _ => None,
+    }
 }
 
 /// Choose the plain-text dump when requested, when stdout is not a TTY, or
@@ -161,6 +173,9 @@ impl App {
             KeyCode::Char('c') => self.state.operator.arm_clear(),
             KeyCode::Left => self.state.cycle_account(false),
             KeyCode::Right => self.state.cycle_account(true),
+            KeyCode::Up | KeyCode::Char('k') => self.state.cycle_symbol(false),
+            KeyCode::Down | KeyCode::Char('j') => self.state.cycle_symbol(true),
+            KeyCode::Char('t') => self.state.toggle_timeframe(),
             _ => {}
         }
     }
@@ -231,7 +246,7 @@ pub async fn run_tui(mut app: App, db_path: PathBuf, health_url: HealthUrl) -> R
         let start = tokio::time::Instant::now() + interval;
         let mut tick = tokio::time::interval_at(start, interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let (poll_tx, mut poll_rx) = mpsc::channel::<PollOutcome>(4);
+        let (poll_tx, mut poll_rx) = mpsc::channel::<(PollOutcome, Option<TelemetryReport>)>(4);
         let mut poll_in_flight = false;
 
         loop {
@@ -249,19 +264,27 @@ pub async fn run_tui(mut app: App, db_path: PathBuf, health_url: HealthUrl) -> R
                         let url = health_url.clone();
                         let tx = poll_tx.clone();
                         tokio::spawn(async move {
-                            let outcome = tokio::task::spawn_blocking(move || poll_once(&db, &url))
+                            let res = tokio::task::spawn_blocking(move || {
+                                let outcome = poll_once(&db, &url);
+                                let telemetry = poll_telemetry(&url, &outcome.health);
+                                (outcome, telemetry)
+                            })
                                 .await
-                                .unwrap_or_else(|e| PollOutcome {
-                                    ledger: Err(format!("ledger poll task failed: {e}")),
-                                    health: Err(format!("health poll task failed: {e}")),
-                                });
-                            let _ = tx.send(outcome).await;
+                                .unwrap_or_else(|e| (
+                                    PollOutcome {
+                                        ledger: Err(format!("ledger poll task failed: {e}")),
+                                        health: Err(format!("health poll task failed: {e}")),
+                                    },
+                                    None,
+                                ));
+                            let _ = tx.send(res).await;
                         });
                     }
                 }
-                Some(outcome) = poll_rx.recv() => {
+                Some((outcome, telemetry)) = poll_rx.recv() => {
                     poll_in_flight = false;
                     app.state.apply_poll(&outcome);
+                    app.state.apply_telemetry(telemetry);
                 }
                 maybe_event = events.next() => {
                     match maybe_event {
