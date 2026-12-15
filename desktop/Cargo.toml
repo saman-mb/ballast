@@ -1,0 +1,37 @@
+[package]
+name = "ballast-desktop"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+license = "UNLICENSED"
+
+[dependencies]
+ballast-engine = { path = "../engine" }
+ballast-client = { path = "../ballast-client" }
+neap = "0.2.9"
+serde_yaml = "0.9"
+chrono-tz = "0.10"
+eframe = { version = "=0.32.3", default-features = false, features = ["wgpu", "accesskit", "default_fonts", "x11", "wayland", "persistence"] }
+egui = "=0.32.3"
+wgpu = "25.0.2"
+serde = {version="1", features=["derive"]}
+serde_json = "1"
+chrono = "0.4"
+rust_decimal = {version="1",features=["serde-with-str"]}
+rusqlite = {version="0.41", features=["bundled"]}
+reqwest = {version="0.12",default-features=false, features=["blocking","json","rustls-tls"]}
+directories = "6"
+png = "0.17"
+clap = {version="4",features=["derive"]}
+sha2 = "0.10"
+tray-icon = { version = "0.21.3", default-features = false }
+notify-rust = { version = "=4.11.7", default-features = false, features = ["d"] }
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
+winit = {version="0.30",default-features=false,features=["x11"]}
+[target.'cfg(target_os = "windows")'.dependencies]
+winreg = "0.55"
+
+[dev-dependencies]
+tempfile = "3"

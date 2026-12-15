@@ -189,6 +189,12 @@ async fn candles_endpoint_serves_cached_or_snapshot_bars_and_rejects_bad_params(
     assert!(ok_resp.starts_with("HTTP/1.1 200 OK"), "{ok_resp}");
     assert!(ok_resp.contains("\"close\":\"64000\""), "{ok_resp}");
 
+    for iv in ["1m", "15m", "4h", "1d"] {
+        let path = format!("/candles?symbol=BTC%2FGBP&interval={iv}");
+        let missing = http_get(addr, &path).await;
+        assert!(missing.contains("\"candles\":[]"), "{missing}");
+    }
+
     let bad_resp = http_get(addr, "/candles?symbol=BTC%2FGBP&interval=99m").await;
     assert!(
         bad_resp.starts_with("HTTP/1.1 400 Bad Request"),

@@ -14,7 +14,7 @@ use ballast_engine::live::{
 use ballast_engine::report::{daily_report, render_markdown, weekly_report};
 use ballast_engine::runtime::{
     cli_clear, cli_halt, cli_list_strategies, cli_set_autonomy, cli_set_strategy, cli_status,
-    run_daemon_until_shutdown, DaemonConfig,
+    run_daemon_until_shutdown, run_desktop_daemon, DaemonConfig,
 };
 use ballast_engine::PaperLedger;
 use clap::{Parser, Subcommand};
@@ -47,6 +47,9 @@ enum Command {
         /// Loopback health endpoint. Port zero requests an ephemeral port.
         #[arg(long, default_value = "127.0.0.1:9100")]
         health_bind: std::net::SocketAddr,
+        /// Publish a private desktop session for this paper daemon only.
+        #[arg(long, conflicts_with = "live")]
+        desktop_dir: Option<PathBuf>,
         #[arg(long, default_value = "kraken")]
         venue: String,
         /// Comma-separated trading pairs (e.g. BTC/GBP,ETH/GBP).
@@ -216,6 +219,7 @@ async fn main() {
             agent_config,
             fx_config,
             health_bind,
+            desktop_dir,
             venue,
             symbols,
             report_dir,
@@ -239,6 +243,7 @@ async fn main() {
                 std::process::exit(1);
             }
             let (tx, rx) = watch::channel(false);
+            let desktop = desktop_dir.map(|dir| (dir, tx.clone()));
             tokio::spawn(async move {
                 #[cfg(unix)]
                 {
@@ -270,7 +275,11 @@ async fn main() {
                 soak_review_path: soak_review,
                 ..DaemonConfig::default()
             };
-            if let Err(err) = run_daemon_until_shutdown(cfg, rx).await {
+            let result = match desktop {
+                Some((dir, tx)) => run_desktop_daemon(cfg, &dir, tx).await,
+                None => run_daemon_until_shutdown(cfg, rx).await,
+            };
+            if let Err(err) = result {
                 eprintln!("daemon error: {err}");
                 std::process::exit(1);
             }
