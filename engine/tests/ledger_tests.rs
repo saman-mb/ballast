@@ -12,7 +12,7 @@ fn fresh_db_starts_with_engaged_kill_switch_and_current_schema() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("ballast.sqlite");
     let ledger = PaperLedger::open(&db_path).unwrap();
-    assert_eq!(ledger.schema_version().unwrap(), 5);
+    assert_eq!(ledger.schema_version().unwrap(), 6);
 
     let recovered = ledger.recover().unwrap();
     assert!(recovered.kill_switch.is_engaged());
@@ -34,7 +34,7 @@ fn v1_database_migrates_to_current_schema_and_future_version_fails_closed() {
         .unwrap();
     }
     let migrated = PaperLedger::open(&v1_path).unwrap();
-    assert_eq!(migrated.schema_version().unwrap(), 5);
+    assert_eq!(migrated.schema_version().unwrap(), 6);
 
     let future_path = dir.path().join("future.sqlite");
     {
@@ -99,7 +99,7 @@ fn v2_database_migrates_to_current_schema_and_day_open_equity_roundtrips() {
         .unwrap();
     }
     let ledger = PaperLedger::open(&v2_path).unwrap();
-    assert_eq!(ledger.schema_version().unwrap(), 5);
+    assert_eq!(ledger.schema_version().unwrap(), 6);
     ledger
         .ensure_account("strategy_a", Decimal::new(1000, 0))
         .unwrap();
@@ -462,7 +462,7 @@ fn strategy_state_roundtrips_per_account_and_migrates_v3_to_v4() {
         .unwrap();
     }
     let ledger = PaperLedger::open(&v3_path).unwrap();
-    assert_eq!(ledger.schema_version().unwrap(), 5);
+    assert_eq!(ledger.schema_version().unwrap(), 6);
 
     let btc = Symbol::parse("BTC/GBP").unwrap();
     let state_a = SymbolTradeState {
@@ -687,7 +687,7 @@ fn v4_database_migrates_to_v5_with_close_join_columns() {
         .unwrap();
     }
     let ledger = PaperLedger::open(&v4_path).unwrap();
-    assert_eq!(ledger.schema_version().unwrap(), 5);
+    assert_eq!(ledger.schema_version().unwrap(), 6);
     let conn = Connection::open(&v4_path).unwrap();
     let mut stmt = conn.prepare("PRAGMA table_info(setup_features)").unwrap();
     let cols: Vec<String> = stmt

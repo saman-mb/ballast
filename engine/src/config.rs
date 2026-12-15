@@ -3,6 +3,7 @@
 //! Live mode is strictly refused (`ConfigError::LiveModeDisabled`).
 
 use crate::domain::Symbol;
+use crate::drift::DriftThresholds;
 use crate::fx::GbpFxRates;
 use crate::paper_broker::VenueFeeSchedule;
 use crate::risk::{Allowlist, RiskLimits};
@@ -167,6 +168,26 @@ struct GbpFxYaml {
     gbp_fx: BTreeMap<String, String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CanaryYaml {
+    max_position_notional_gbp: String,
+    max_gross_exposure_gbp: String,
+    max_daily_drawdown_bps: i64,
+    drift_max_price_divergence_bps: String,
+    drift_max_fee_divergence_bps: String,
+    drift_max_latency_divergence_ms: i64,
+    drift_sustained_window: u32,
+    drift_min_pairs_for_go: usize,
+}
+
+/// Reviewed micro-capital canary profile and drift thresholds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanaryConfig {
+    pub limits: RiskLimits,
+    pub drift: DriftThresholds,
+}
+
 /// Fail-closed loader for `config/risk.example.yaml`.
 pub fn load_risk_limits_yaml(path: &Path) -> Result<(RiskLimits, String), ConfigError> {
     let raw = std::fs::read_to_string(path)
@@ -274,6 +295,118 @@ pub fn load_gbp_fx_yaml(path: &Path) -> Result<GbpFxRates, ConfigError> {
         rates.set(sym, rate);
     }
     Ok(rates)
+}
+
+/// Fail-closed loader for `config/canary.example.yaml`.
+///
+/// Canary ceilings must stay at or below `RiskLimits::canary_defaults` (which
+/// are themselves strictly tighter than the paper scaffold defaults), and
+/// drift thresholds must not be looser than `DriftThresholds::reviewed_defaults`.
+/// Tighter values are accepted; any loosening or unknown field is refused.
+pub fn load_canary_config_yaml(path: &Path) -> Result<CanaryConfig, ConfigError> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| ConfigError::InvalidFile(format!("{}: {e}", path.display())))?;
+    let parsed: CanaryYaml = serde_yaml::from_str(&raw)
+        .map_err(|e| ConfigError::InvalidFile(format!("{}: {e}", path.display())))?;
+
+    let parse_pence = |label: &str, value: &str| -> Result<i64, ConfigError> {
+        let gbp = Decimal::from_str(value)
+            .map_err(|e| ConfigError::InvalidFile(format!("{label}: {e}")))?;
+        if gbp <= Decimal::ZERO {
+            return Err(ConfigError::InvalidFile(format!(
+                "{label} must be positive"
+            )));
+        }
+        let scaled = gbp * Decimal::new(100, 0);
+        if !scaled.fract().is_zero() {
+            return Err(ConfigError::InvalidFile(format!(
+                "{label} must be whole pence"
+            )));
+        }
+        scaled
+            .to_i64()
+            .ok_or_else(|| ConfigError::InvalidFile(format!("invalid pence for {label}")))
+    };
+    let parse_bps = |label: &str, value: &str| -> Result<Decimal, ConfigError> {
+        let bps = Decimal::from_str(value)
+            .map_err(|e| ConfigError::InvalidFile(format!("{label}: {e}")))?;
+        if bps <= Decimal::ZERO {
+            return Err(ConfigError::InvalidFile(format!(
+                "{label} must be positive"
+            )));
+        }
+        Ok(bps)
+    };
+
+    let pos_pence = parse_pence(
+        "max_position_notional_gbp",
+        &parsed.max_position_notional_gbp,
+    )?;
+    let gross_pence = parse_pence("max_gross_exposure_gbp", &parsed.max_gross_exposure_gbp)?;
+    if parsed.max_daily_drawdown_bps <= 0 {
+        return Err(ConfigError::InvalidFile(
+            "max_daily_drawdown_bps must be positive".to_owned(),
+        ));
+    }
+    let price_bps = parse_bps(
+        "drift_max_price_divergence_bps",
+        &parsed.drift_max_price_divergence_bps,
+    )?;
+    let fee_bps = parse_bps(
+        "drift_max_fee_divergence_bps",
+        &parsed.drift_max_fee_divergence_bps,
+    )?;
+    if parsed.drift_max_latency_divergence_ms <= 0 {
+        return Err(ConfigError::InvalidFile(
+            "drift_max_latency_divergence_ms must be positive".to_owned(),
+        ));
+    }
+    if parsed.drift_sustained_window == 0 {
+        return Err(ConfigError::InvalidFile(
+            "drift_sustained_window must be positive".to_owned(),
+        ));
+    }
+    if parsed.drift_min_pairs_for_go == 0 {
+        return Err(ConfigError::InvalidFile(
+            "drift_min_pairs_for_go must be positive".to_owned(),
+        ));
+    }
+
+    let canary_defaults = RiskLimits::canary_defaults();
+    if pos_pence > canary_defaults.max_position_notional_gbp_pence
+        || gross_pence > canary_defaults.max_gross_exposure_gbp_pence
+        || parsed.max_daily_drawdown_bps > canary_defaults.max_daily_drawdown_bps
+    {
+        return Err(ConfigError::LoosenedLimits(
+            "configured canary ceilings exceed canary_defaults".to_owned(),
+        ));
+    }
+    let drift_defaults = DriftThresholds::reviewed_defaults();
+    if price_bps > drift_defaults.max_price_divergence_bps
+        || fee_bps > drift_defaults.max_fee_divergence_bps
+        || parsed.drift_max_latency_divergence_ms > drift_defaults.max_latency_divergence_ms
+        || parsed.drift_sustained_window > drift_defaults.sustained_window
+        || parsed.drift_min_pairs_for_go < drift_defaults.min_pairs_for_go
+    {
+        return Err(ConfigError::LoosenedLimits(
+            "configured drift thresholds exceed reviewed_defaults".to_owned(),
+        ));
+    }
+
+    Ok(CanaryConfig {
+        limits: RiskLimits {
+            max_position_notional_gbp_pence: pos_pence,
+            max_gross_exposure_gbp_pence: gross_pence,
+            max_daily_drawdown_bps: parsed.max_daily_drawdown_bps,
+        },
+        drift: DriftThresholds {
+            max_price_divergence_bps: price_bps,
+            max_fee_divergence_bps: fee_bps,
+            max_latency_divergence_ms: parsed.drift_max_latency_divergence_ms,
+            sustained_window: parsed.drift_sustained_window,
+            min_pairs_for_go: parsed.drift_min_pairs_for_go,
+        },
+    })
 }
 
 /// Load `config/agent.example.yaml`.

@@ -1,4 +1,4 @@
-//! SQLite paper ledger, v1 -> v2 schema migration, and idempotent restart recovery.
+//! SQLite paper ledger, schema migrations, and idempotent restart recovery.
 //!
 //! All monetary amounts are stored as `TEXT` decimal strings, timestamps as UTC
 //! ISO-8601, and fills require `gbp_value`, `gbp_fx_rate`, and `gbp_fx_source`.
@@ -6,6 +6,7 @@
 
 use crate::audit::{AuditEvent, MemoryAuditLog};
 use crate::broker::{OrderStatus, OrderType, TimeInForce};
+use crate::drift::DriftSampleRecord;
 use crate::kill_switch::KillSwitch;
 use crate::paper_broker::{PaperFill, RehydratedOrder};
 use crate::report::DailyDayInput;
@@ -21,7 +22,7 @@ use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 5;
+pub const CURRENT_SCHEMA_VERSION: u32 = 6;
 
 #[derive(Debug)]
 pub enum LedgerError {
@@ -131,6 +132,9 @@ impl PaperLedger {
             }
             if version <= 4 {
                 migrate_v4_to_v5(&conn)?;
+            }
+            if version <= 5 {
+                migrate_v5_to_v6(&conn)?;
             }
         }
 
@@ -987,6 +991,106 @@ impl PaperLedger {
         Ok(out)
     }
 
+    /// Persist one paper-vs-live drift sample. Decimal text is validated
+    /// fail-closed before insert; nothing is stored for malformed input.
+    pub fn record_drift_sample(&self, sample: &DriftSampleRecord) -> Result<(), LedgerError> {
+        for (label, value) in [
+            ("paper_price", sample.paper_price.as_str()),
+            ("live_price", sample.live_price.as_str()),
+            ("paper_fee_amount", sample.paper_fee_amount.as_str()),
+            ("live_fee_amount", sample.live_fee_amount.as_str()),
+            ("paper_quantity", sample.paper_quantity.as_str()),
+            ("live_quantity", sample.live_quantity.as_str()),
+            ("price_divergence_bps", sample.price_divergence_bps.as_str()),
+            ("fee_divergence_bps", sample.fee_divergence_bps.as_str()),
+        ] {
+            Decimal::from_str(value)
+                .map_err(|e| LedgerError::InvalidDecimal(format!("{label}: {e}")))?;
+        }
+        if !matches!(sample.side.as_str(), "buy" | "sell") {
+            return Err(LedgerError::InvalidSnapshot(format!(
+                "unknown drift side {}",
+                sample.side
+            )));
+        }
+        self.conn.execute(
+            "INSERT INTO drift_samples (
+                sample_id, recorded_at_utc, utc_date, venue, order_id, signal_id, symbol, side,
+                paper_price, live_price, paper_fee_amount, live_fee_amount,
+                paper_quantity, live_quantity, price_divergence_bps, fee_divergence_bps,
+                latency_divergence_ms, breached
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+            params![
+                sample.sample_id,
+                sample.recorded_at_utc,
+                sample.utc_date,
+                sample.venue,
+                sample.order_id,
+                sample.signal_id,
+                sample.symbol,
+                sample.side,
+                sample.paper_price,
+                sample.live_price,
+                sample.paper_fee_amount,
+                sample.live_fee_amount,
+                sample.paper_quantity,
+                sample.live_quantity,
+                sample.price_divergence_bps,
+                sample.fee_divergence_bps,
+                sample.latency_divergence_ms,
+                i32::from(sample.breached),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Load recorded drift samples for one venue, optionally filtered to a UTC
+    /// day (`YYYY-MM-DD`).
+    pub fn load_drift_samples(
+        &self,
+        venue: &str,
+        utc_date: Option<&str>,
+    ) -> Result<Vec<DriftSampleRecord>, LedgerError> {
+        if let Some(date) = utc_date {
+            NaiveDate::parse_from_str(date, "%Y-%m-%d")
+                .map_err(|e| LedgerError::InvalidSnapshot(format!("invalid drift date: {e}")))?;
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT sample_id, recorded_at_utc, utc_date, venue, order_id, signal_id, symbol,
+                    side, paper_price, live_price, paper_fee_amount, live_fee_amount,
+                    paper_quantity, live_quantity, price_divergence_bps, fee_divergence_bps,
+                    latency_divergence_ms, breached
+             FROM drift_samples
+             WHERE venue = ?1 AND (?2 IS NULL OR utc_date = ?2)
+             ORDER BY rowid ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![venue, utc_date], |r| {
+                Ok(DriftSampleRecord {
+                    sample_id: r.get(0)?,
+                    recorded_at_utc: r.get(1)?,
+                    utc_date: r.get(2)?,
+                    venue: r.get(3)?,
+                    order_id: r.get(4)?,
+                    signal_id: r.get(5)?,
+                    symbol: r.get(6)?,
+                    side: r.get(7)?,
+                    paper_price: r.get(8)?,
+                    live_price: r.get(9)?,
+                    paper_fee_amount: r.get(10)?,
+                    live_fee_amount: r.get(11)?,
+                    paper_quantity: r.get(12)?,
+                    live_quantity: r.get(13)?,
+                    price_divergence_bps: r.get(14)?,
+                    fee_divergence_bps: r.get(15)?,
+                    latency_divergence_ms: r.get(16)?,
+                    breached: r.get::<_, i32>(17)? != 0,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     pub fn recover(&self) -> Result<RecoveredState, LedgerError> {
         let (engaged, reason): (i32, String) = self.conn.query_row(
             "SELECT engaged, reason FROM kill_switch_events ORDER BY rowid DESC LIMIT 1",
@@ -1143,6 +1247,39 @@ impl PaperLedger {
             fill_count: fill_count as usize,
         })
     }
+}
+
+/// v5 -> v6: `drift_samples` persists paper-vs-live paired fill divergence
+/// as decimal text for the canary go/no-go drift gate and daily reports.
+fn migrate_v5_to_v6(conn: &Connection) -> Result<(), LedgerError> {
+    conn.execute_batch(
+        "
+        PRAGMA user_version = 6;
+
+        CREATE TABLE IF NOT EXISTS drift_samples (
+          sample_id TEXT PRIMARY KEY,
+          recorded_at_utc TEXT NOT NULL,
+          utc_date TEXT NOT NULL,
+          venue TEXT NOT NULL,
+          order_id TEXT NOT NULL,
+          signal_id TEXT NOT NULL,
+          symbol TEXT NOT NULL,
+          side TEXT NOT NULL CHECK (side IN ('buy', 'sell')),
+          paper_price TEXT NOT NULL,
+          live_price TEXT NOT NULL,
+          paper_fee_amount TEXT NOT NULL,
+          live_fee_amount TEXT NOT NULL,
+          paper_quantity TEXT NOT NULL,
+          live_quantity TEXT NOT NULL,
+          price_divergence_bps TEXT NOT NULL,
+          fee_divergence_bps TEXT NOT NULL,
+          latency_divergence_ms INTEGER NOT NULL,
+          breached INTEGER NOT NULL CHECK (breached IN (0, 1))
+        );
+        CREATE INDEX IF NOT EXISTS idx_drift_samples_venue_date ON drift_samples (venue, utc_date);
+        ",
+    )?;
+    Ok(())
 }
 
 /// v4 -> v5: `setup_features` gains the symbol and the close-time join

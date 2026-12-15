@@ -3,8 +3,13 @@
 #![forbid(unsafe_code)]
 
 use ballast_engine::agent_client::OpenAiMetaFilterClient;
-use ballast_engine::config::load_agent_config_yaml;
-use ballast_engine::live::{engine_preflight, startup_kill_switch, LiveVenue};
+use ballast_engine::canary::{evaluate_canary_go_no_go, CanaryInput};
+use ballast_engine::config::{load_agent_config_yaml, load_canary_config_yaml};
+use ballast_engine::drift::summarize_drift_samples;
+use ballast_engine::live::{
+    engine_preflight, startup_kill_switch, CredentialLabels, EngineSecretSource, LiveVenue,
+    PreflightInput, UnqueryableScopeProbe,
+};
 use ballast_engine::report::{compute_report, render_markdown};
 use ballast_engine::runtime::{
     cli_clear, cli_halt, cli_status, run_daemon_until_shutdown, DaemonConfig,
@@ -112,6 +117,30 @@ enum Command {
         /// Optional strategy account id filter.
         #[arg(long)]
         account: Option<String>,
+    },
+    /// Report persisted paper-vs-live drift samples (read-only ledger access).
+    Drift {
+        #[arg(long, default_value = "data/ballast.sqlite")]
+        db: PathBuf,
+        #[arg(long, default_value = "kraken")]
+        venue: String,
+        /// UTC day (YYYY-MM-DD). Omit to summarize every recorded sample.
+        #[arg(long)]
+        date: Option<String>,
+    },
+    /// Evaluate the micro-capital canary go/no-go gate. Live routing stays
+    /// refused in this build even when the decision is GO.
+    CanaryCheck {
+        #[arg(long)]
+        live: bool,
+        #[arg(long, default_value = "kraken")]
+        venue: String,
+        #[arg(long, default_value = "config/soak-review.yaml")]
+        soak_review: PathBuf,
+        #[arg(long, default_value = "config/canary.example.yaml")]
+        canary_config: PathBuf,
+        #[arg(long, default_value = "data/ballast.sqlite")]
+        db: PathBuf,
     },
 }
 
@@ -265,6 +294,95 @@ async fn main() {
                     eprintln!("export error: {err}");
                     std::process::exit(1);
                 }
+            }
+        }
+        Command::Drift { db, venue, date } => {
+            let venue = match LiveVenue::parse(&venue) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("drift error: {err}");
+                    std::process::exit(1);
+                }
+            };
+            let ledger = match PaperLedger::open_read_only(&db) {
+                Ok(l) => l,
+                Err(err) => {
+                    eprintln!("drift error: {err}");
+                    std::process::exit(1);
+                }
+            };
+            let rows = match ledger.load_drift_samples(venue.as_str(), date.as_deref()) {
+                Ok(rows) => rows,
+                Err(err) => {
+                    eprintln!("drift error: {err}");
+                    std::process::exit(1);
+                }
+            };
+            let summary = match summarize_drift_samples(venue, date.as_deref(), &rows) {
+                Ok(summary) => summary,
+                Err(err) => {
+                    eprintln!("drift error: {err}");
+                    std::process::exit(1);
+                }
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&summary).unwrap_or_default()
+            );
+            if summary.breach_count > 0 {
+                std::process::exit(1);
+            }
+        }
+        Command::CanaryCheck {
+            live,
+            venue,
+            soak_review,
+            canary_config,
+            db,
+        } => {
+            let venue = match LiveVenue::parse(&venue) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("canary error: {err}");
+                    std::process::exit(1);
+                }
+            };
+            let canary = match load_canary_config_yaml(&canary_config) {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!("canary error: {err}");
+                    std::process::exit(1);
+                }
+            };
+            let labels = CredentialLabels::from_env();
+            let kill_switch = startup_kill_switch(&db);
+            let ledger = if db.exists() {
+                match PaperLedger::open_read_only(&db) {
+                    Ok(l) => Some(l),
+                    Err(err) => {
+                        eprintln!("canary error: {err}");
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                None
+            };
+            let outcome = evaluate_canary_go_no_go(&CanaryInput {
+                preflight: PreflightInput {
+                    live_requested: live,
+                    venue,
+                    labels: &labels,
+                    secret_source: &EngineSecretSource,
+                    scope_probe: &UnqueryableScopeProbe,
+                    soak_review_path: &soak_review,
+                    kill_switch: kill_switch.as_ref(),
+                },
+                ledger: ledger.as_ref(),
+                drift_thresholds: &canary.drift,
+            });
+            println!("{}", outcome.render());
+            if !outcome.is_go() {
+                std::process::exit(1);
             }
         }
     }

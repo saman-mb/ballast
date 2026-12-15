@@ -1,0 +1,12 @@
+# Micro-capital canary profile and paper-vs-live drift thresholds.
+# Every ceiling is strictly tighter than RiskLimits::scaffold_defaults and is
+# enforced fail-closed by load_canary_config_yaml in engine/src/config.rs.
+# 50.00 GBP = 5000 pence. 100.00 GBP = 10000 pence. 100 bps = 1%.
+max_position_notional_gbp: "50.00"
+max_gross_exposure_gbp: "100.00"
+max_daily_drawdown_bps: 100
+drift_max_price_divergence_bps: "15"
+drift_max_fee_divergence_bps: "5"
+drift_max_latency_divergence_ms: 500
+drift_sustained_window: 3
+drift_min_pairs_for_go: 5
