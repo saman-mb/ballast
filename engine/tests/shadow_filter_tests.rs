@@ -351,7 +351,10 @@ async fn run_fixture(db: &Path, agent: PathBuf, report_dir: Option<PathBuf>, ws:
         report_dir,
         venue: "mock".to_owned(),
         ws_url_override: Some(format!("ws://{ws}")),
-        symbols: vec![Symbol::parse("BTC/GBP").unwrap()],
+        symbols: vec![
+            Symbol::parse("BTC/GBP").unwrap(),
+            Symbol::parse("ETH/GBP").unwrap(),
+        ],
         intervals: vec![
             ballast_engine::CandleInterval::M5,
             ballast_engine::CandleInterval::H1,
@@ -586,7 +589,11 @@ async fn filter_scale_keeps_control_identical_scales_shadow_down_and_nets_api_co
     let control_fill_qty: Decimal = control_fill_qty.parse().unwrap();
     let shadow_qty: Decimal = shadow_qty.parse().unwrap();
     let shadow_fill_qty: Decimal = shadow_fill_qty.parse().unwrap();
-    assert_eq!(shadow_qty, control_qty * Decimal::new(5, 1));
+    assert_eq!(
+        shadow_qty,
+        (control_qty * Decimal::new(5, 1))
+            .round_dp_with_strategy(6, rust_decimal::RoundingStrategy::ToZero)
+    );
     assert!(
         shadow_qty < control_qty,
         "scale-down must never increase quantity"
@@ -707,8 +714,8 @@ async fn approved_shadow_entry_exceeding_risk_limits_is_rejected_without_touchin
     let db = dir.path().join("risk_reject.sqlite");
     cli_clear(&db, "risk reject fixture").unwrap();
 
-    // Seed the shadow account with a £600 position so its own gross exposure
-    // plus an approved ~£500 entry exceeds RiskLimits, while the control
+    // Seed the shadow account with a £800 ETH position so its own gross exposure
+    // plus an approved ~£333 entry exceeds RiskLimits, while the control
     // account is flat and may still enter (primary caps ignore shadow stock).
     {
         let ledger = PaperLedger::open(&db).unwrap();
@@ -717,14 +724,14 @@ async fn approved_shadow_entry_exceeding_risk_limits_is_rejected_without_touchin
             .unwrap();
         let mut audit = MemoryAuditLog::new();
         let t0 = Utc::now() - ChronoDur::minutes(30);
-        let qty = Decimal::new(96, 4);
+        let qty = Decimal::new(4, 1);
         ledger
             .record_order_accepted_full(
                 "seed-shadow-entry",
                 "seed-shadow-order",
                 "seed-shadow-entry",
                 "strategy_a_shadow",
-                "BTC/GBP",
+                "ETH/GBP",
                 "buy",
                 ballast_engine::broker::OrderType::Market,
                 ballast_engine::broker::TimeInForce::Ioc,
@@ -739,10 +746,10 @@ async fn approved_shadow_entry_exceeding_risk_limits_is_rejected_without_touchin
             fill_id: "seed-shadow-fill".to_owned(),
             broker_order_id: "seed-shadow-order".to_owned(),
             client_order_id: "seed-shadow-entry".to_owned(),
-            symbol: "BTC/GBP".to_owned(),
+            symbol: "ETH/GBP".to_owned(),
             side: Side::Buy,
             quantity: qty,
-            price: Decimal::new(50_000, 0),
+            price: Decimal::new(2_000, 0),
             fee_amount: Decimal::ZERO,
             fee_asset: "GBP".to_owned(),
             slippage_gbp: Decimal::ZERO,
@@ -750,12 +757,12 @@ async fn approved_shadow_entry_exceeding_risk_limits_is_rejected_without_touchin
             filled_at_utc: t0,
             economics: FillEconomics {
                 filled_at_utc: t0.to_rfc3339(),
-                base_asset: "BTC".to_owned(),
+                base_asset: "ETH".to_owned(),
                 quote_asset: "GBP".to_owned(),
                 quantity: qty.to_string(),
                 fee_amount: "0".to_owned(),
                 fee_asset: "GBP".to_owned(),
-                gbp_value: "480.00".to_owned(),
+                gbp_value: "800.00".to_owned(),
                 gbp_fx_rate: "1".to_owned(),
                 gbp_fx_source: Some("native_gbp".to_owned()),
             },

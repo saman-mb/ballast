@@ -99,6 +99,13 @@ pub trait Strategy: Send + Sync {
         account_equity_gbp: Decimal,
     ) -> Option<Intent>;
 
+    /// Discard indicator history across a hole in the feed. Retain protection.
+    fn reset_history(&mut self, _symbol: &Symbol, _interval: CandleInterval) {}
+    fn trailing_stop(&self, _symbol: &Symbol) -> Option<Decimal> {
+        None
+    }
+    fn restore_trailing_stop(&mut self, _symbol: Symbol, _stop: Decimal) {}
+
     fn on_fill(
         &mut self,
         _symbol: &Symbol,

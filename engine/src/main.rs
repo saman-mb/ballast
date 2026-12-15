@@ -102,6 +102,11 @@ enum Command {
         #[arg(long, action = clap::ArgAction::Set)]
         enabled: bool,
     },
+    /// Check constrained classification on resident loopback models using synthetic inputs.
+    BenchmarkContext {
+        #[arg(long, default_value = "config/agent.example.yaml")]
+        config: PathBuf,
+    },
     /// Probe the configured OpenAI-compatible meta-filter endpoint.
     CheckAgent {
         #[arg(long, default_value = "config/agent.example.yaml")]
@@ -187,6 +192,20 @@ enum Command {
 async fn main() {
     let cli = Cli::parse();
     match cli.command.unwrap_or(Command::Scaffold) {
+        Command::BenchmarkContext { config } => {
+            let cfg = load_agent_config_yaml(&config).unwrap_or_else(|e| {
+                eprintln!("{e}");
+                std::process::exit(1)
+            });
+            let reports = ballast_engine::agent_brain::local_model::benchmark(&cfg).await;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&reports).expect("serializable benchmark")
+            );
+            if !reports.iter().any(|r| r.calibrated) {
+                std::process::exit(1);
+            }
+        }
         Command::Scaffold => {
             println!("{}", ballast_engine::run_scaffold());
         }

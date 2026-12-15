@@ -40,12 +40,6 @@ impl GbpFxRates {
         }
     }
 
-    /// For callers that have already validated coverage at startup.
-    #[must_use]
-    pub fn gbp_per_quote_unit(&self, symbol: &Symbol) -> Decimal {
-        self.rate(symbol).expect("missing GBP conversion rate")
-    }
-
     #[must_use]
     pub fn to_gbp(&self, symbol: &Symbol, quote_notional: Decimal) -> Option<Decimal> {
         quote_notional.checked_mul(self.rate(symbol)?)

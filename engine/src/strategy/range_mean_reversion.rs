@@ -42,7 +42,10 @@ impl Default for RangeMeanReversionConfig {
             z_entry_max: Decimal::new(-2, 0),
             hard_stop_pct: Decimal::new(2, 2), // 2%
             max_hold_bars: 18,
-            max_position_gbp: Decimal::new(500, 0),
+            max_position_gbp: Decimal::new(
+                crate::risk::RiskLimits::scaffold_defaults().max_position_notional_gbp_pence,
+                2,
+            ),
         }
     }
 }
@@ -50,7 +53,7 @@ impl Default for RangeMeanReversionConfig {
 #[derive(Debug, Clone)]
 pub struct RangeMeanReversionStrategy {
     pub config: RangeMeanReversionConfig,
-    /// GBP-per-quote-unit rates for sizing non-GBP symbols (identity default).
+    /// GBP-per-quote-unit rates for sizing non-GBP symbols.
     pub fx: GbpFxRates,
     closes: HashMap<(Symbol, CandleInterval), Vec<Decimal>>,
     /// Trade state keyed per symbol so BTC's entry/exit bookkeeping never
@@ -108,6 +111,9 @@ impl Strategy for RangeMeanReversionStrategy {
         )
     }
 
+    fn reset_history(&mut self, symbol: &Symbol, interval: CandleInterval) {
+        self.closes.remove(&(symbol.clone(), interval));
+    }
     fn on_fill(&mut self, symbol: &Symbol, side: Side, fill_price: Decimal, position_qty: Decimal) {
         let state = self.states.entry(symbol.clone()).or_default();
         match side {
@@ -294,7 +300,7 @@ impl Strategy for RangeMeanReversionStrategy {
         let expected_move_bps = bps_between(candle.close, bb.mid).unwrap_or(0);
 
         // Non-GBP quotes convert to GBP so the notional target is GBP terms.
-        let fx_rate = self.fx.gbp_per_quote_unit(&candle.symbol);
+        let fx_rate = self.fx.rate(&candle.symbol)?;
         let target_notional =
             (account_equity_gbp * Decimal::new(25, 2)).min(self.config.max_position_gbp);
         let qty = (target_notional / (candle.close * fx_rate))

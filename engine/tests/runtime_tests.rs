@@ -171,7 +171,11 @@ fn real_sigterm_subprocess_flushes_and_recovers_cleanly() {
 
     let ledger = PaperLedger::open(&db).unwrap();
     let rec = ledger.recover().unwrap();
-    assert_eq!(rec.accounts.len(), 4);
+    assert_eq!(rec.accounts.len(), 12);
+    assert!(rec
+        .accounts
+        .iter()
+        .all(|(_, cash)| *cash == rust_decimal::Decimal::from(1000)));
 }
 
 #[tokio::test]
@@ -1934,7 +1938,7 @@ async fn daemon_restart_rehydrates_persisted_strategy_order_and_risk_state_mid_p
     assert_eq!(a_pending_exit, 0);
 
     let risk_rows: Vec<(String, i64, String)> = conn
-        .prepare("SELECT account_id, orders_today, day_open_equity_gbp FROM risk_state ORDER BY account_id")
+        .prepare("SELECT account_id, orders_today, day_open_equity_gbp FROM risk_state WHERE account_id IN ('strategy_a','strategy_b') ORDER BY account_id")
         .unwrap()
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .unwrap()

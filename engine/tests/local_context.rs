@@ -224,3 +224,31 @@ async fn constant_action_classifier_is_ineligible_despite_valid_schema() {
     assert!(!result[0].calibrated);
     server.abort();
 }
+
+#[test]
+fn constructive_requires_independent_corroboration() {
+    use ballast_engine::agent_brain::local_model::Action;
+    let f = ContextFeatures {
+        trend: 3,
+        bullish: 2,
+        fear_greed: Some(61),
+        ..Default::default()
+    };
+    assert!(f.permits(Action::Constructive));
+    for conflict in [
+        ContextFeatures {
+            macro_window: true,
+            ..f
+        },
+        ContextFeatures { disrupted: 1, ..f },
+        ContextFeatures {
+            fear_greed: None,
+            ..f
+        },
+        ContextFeatures { bearish: 2, ..f },
+        ContextFeatures { range: 4, ..f },
+    ] {
+        assert!(!conflict.permits(Action::Constructive));
+        assert!(conflict.permits(Action::Defensive));
+    }
+}

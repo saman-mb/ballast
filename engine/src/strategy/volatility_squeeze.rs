@@ -41,7 +41,10 @@ impl Default for VolatilitySqueezeConfig {
             atr_trail_mult: Decimal::TWO,
             hard_stop_pct: Decimal::new(25, 3), // 0.025 = 2.5%
             max_hold_bars: 20,
-            max_position_gbp: Decimal::new(500, 0),
+            max_position_gbp: Decimal::new(
+                crate::risk::RiskLimits::scaffold_defaults().max_position_notional_gbp_pence,
+                2,
+            ),
         }
     }
 }
@@ -98,6 +101,15 @@ impl Strategy for VolatilitySqueezeStrategy {
         )
     }
 
+    fn reset_history(&mut self, symbol: &Symbol, interval: CandleInterval) {
+        self.histories.remove(&(symbol.clone(), interval));
+    }
+    fn trailing_stop(&self, symbol: &Symbol) -> Option<Decimal> {
+        self.trailing_stops.get(symbol).copied()
+    }
+    fn restore_trailing_stop(&mut self, symbol: Symbol, stop: Decimal) {
+        self.trailing_stops.insert(symbol, stop);
+    }
     fn on_fill(&mut self, symbol: &Symbol, side: Side, fill_price: Decimal, position_qty: Decimal) {
         let state = self.states.entry(symbol.clone()).or_default();
         match side {
@@ -244,6 +256,11 @@ impl Strategy for VolatilitySqueezeStrategy {
 
             let trailing_stop = if let Some(atr_v) = cur_atr {
                 let stop = peak - (self.config.atr_trail_mult * atr_v);
+                let stop = self
+                    .trailing_stops
+                    .get(&candle.symbol)
+                    .copied()
+                    .map_or(stop, |old| old.max(stop));
                 self.trailing_stops.insert(candle.symbol.clone(), stop);
                 Some(stop)
             } else {
@@ -305,11 +322,13 @@ impl Strategy for VolatilitySqueezeStrategy {
             .unwrap_or(90)
             .max(1);
 
-        let fx_rate = self.fx.gbp_per_quote_unit(&candle.symbol);
-        let risk_budget = account_equity_gbp * Decimal::new(1, 2);
+        let fx_rate = self.fx.rate(&candle.symbol)?;
+        let risk_budget = crate::risk::entry_budget(account_equity_gbp);
         let raw_qty = match cur_atr {
-            Some(a) if a > Decimal::ZERO => risk_budget / (a * fx_rate),
-            _ => self.config.max_position_gbp / (candle.close * fx_rate),
+            Some(a) if a > Decimal::ZERO => {
+                risk_budget / (a.max(candle.close * self.config.hard_stop_pct) * fx_rate)
+            }
+            _ => return None,
         };
         let max_qty = self.config.max_position_gbp / (candle.close * fx_rate);
         let qty = raw_qty

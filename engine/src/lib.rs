@@ -28,6 +28,7 @@ pub mod regime;
 pub mod report;
 pub mod risk;
 pub mod runtime;
+mod session;
 pub mod signal;
 pub mod strategy;
 pub mod transport;

@@ -172,6 +172,18 @@ fn catalog() -> Result<&'static neap::Compiled, &'static str> {
 }
 
 impl ContextFeatures {
+    /// A generated label cannot override disruption, missing or conflicting evidence.
+    pub fn permits(&self, action: Action) -> bool {
+        action != Action::Constructive
+            || (!self.macro_window
+                && self.disrupted == 0
+                && self.trend > self.range
+                && self.bullish > self.bearish
+                && self
+                    .fear_greed
+                    .is_some_and(|score| (56..=100).contains(&score)))
+    }
+
     pub fn prompt(&self) -> Result<String, &'static str> {
         let text = serde_json::to_string(self).map_err(|_| "invalid features")?;
         let packed = neap::pack(catalog()?, &[], "", &[], &text, &mut String::new());
@@ -358,7 +370,11 @@ impl Worker {
                     .await
                     .unwrap_or(Err("timeout"))
                 {
-                    Ok(action) => status.action = action,
+                    Ok(action) if job.features.permits(action) => status.action = action,
+                    Ok(_) => {
+                        status.mode = "abstain".into();
+                        status.error = Some("not corroborated by evidence".into());
+                    }
                     Err(problem) => {
                         status.mode = "fallback".into();
                         status.error = Some(problem.into());
