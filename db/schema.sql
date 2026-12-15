@@ -1,9 +1,9 @@
--- Ballast audit & paper trading ledger (SQLite schema v6).
+-- Ballast audit & paper trading ledger (SQLite schema v7).
 -- The engine opens and migrates this database. Decimal amounts are TEXT so
 -- the log does not store binary floating point. Timestamps are UTC ISO-8601.
 
 PRAGMA foreign_keys = ON;
-PRAGMA user_version = 6;
+PRAGMA user_version = 7;
 
 CREATE TABLE signals (
   signal_id TEXT PRIMARY KEY,
@@ -207,3 +207,26 @@ CREATE TABLE api_costs (
 );
 
 CREATE INDEX idx_api_costs_account_date ON api_costs (account_id, utc_date);
+
+CREATE TABLE drift_samples (
+  sample_id TEXT PRIMARY KEY,
+  recorded_at_utc TEXT NOT NULL,
+  utc_date TEXT NOT NULL,
+  venue TEXT NOT NULL,
+  order_id TEXT NOT NULL,
+  signal_id TEXT NOT NULL,
+  symbol TEXT NOT NULL,
+  side TEXT NOT NULL CHECK (side IN ('buy', 'sell')),
+  paper_price TEXT NOT NULL,
+  live_price TEXT NOT NULL,
+  paper_fee_amount TEXT NOT NULL,
+  live_fee_amount TEXT NOT NULL,
+  paper_quantity TEXT NOT NULL,
+  live_quantity TEXT NOT NULL,
+  price_divergence_bps TEXT NOT NULL,
+  fee_divergence_bps TEXT NOT NULL,
+  latency_divergence_ms INTEGER NOT NULL,
+  breached INTEGER NOT NULL CHECK (breached IN (0, 1))
+);
+
+CREATE INDEX idx_drift_samples_venue_date ON drift_samples (venue, utc_date);

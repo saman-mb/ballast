@@ -33,6 +33,17 @@ RISK_YAML_LINES = (
 
 ALLOWLIST_SYMBOLS = ("BTC/USD", "ETH/USD", "BTC/GBP", "ETH/GBP", "SOL/USD")
 
+CANARY_YAML_LINES = (
+    'max_position_notional_gbp: "50.00"',
+    'max_gross_exposure_gbp: "100.00"',
+    "max_daily_drawdown_bps: 100",
+    'drift_max_price_divergence_bps: "15"',
+    'drift_max_fee_divergence_bps: "5"',
+    "drift_max_latency_divergence_ms: 500",
+    "drift_sustained_window: 3",
+    "drift_min_pairs_for_go: 5",
+)
+
 # Published retail spot entry tiers: the exact YAML block each venue must keep.
 FEE_TIER_BLOCKS = (
     'kraken:\n    maker_bps: "40"\n    taker_bps: "80"',
@@ -86,6 +97,14 @@ def check_fee_schedule_alignment() -> None:
     for block in FEE_TIER_BLOCKS:
         if block not in text:
             raise SystemExit(f"config/fees.example.yaml is missing the reviewed tier {block!r}")
+
+
+def check_canary_yaml_alignment() -> None:
+    """Pin the reviewed micro-capital canary ceilings and drift thresholds."""
+    text = (ROOT / "config" / "canary.example.yaml").read_text(encoding="utf-8")
+    for line in CANARY_YAML_LINES:
+        if line not in text:
+            raise SystemExit(f"config/canary.example.yaml is missing {line}")
 
 
 def main() -> None:
@@ -160,6 +179,7 @@ def main() -> None:
     check_risk_yaml_alignment()
     check_allowlist_pairs()
     check_fee_schedule_alignment()
+    check_canary_yaml_alignment()
 
     # Validate versioned agent schemas and concrete instances (kept separate from SCHEMA_FILES).
     feat_schema = compile_schema(ROOT / "agent" / "schemas" / "feature-snapshot-v1.schema.json")

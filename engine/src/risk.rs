@@ -28,6 +28,19 @@ impl RiskLimits {
             max_daily_drawdown_bps: 200,
         }
     }
+
+    /// Micro-capital canary profile: £50 position, £100 gross exposure, 1%
+    /// daily drawdown. Every ceiling is strictly tighter than
+    /// [`RiskLimits::scaffold_defaults`]; paper mode keeps the scaffold
+    /// defaults and only the audited canary path may reference this profile.
+    #[must_use]
+    pub const fn canary_defaults() -> Self {
+        Self {
+            max_position_notional_gbp_pence: 5_000,
+            max_gross_exposure_gbp_pence: 10_000,
+            max_daily_drawdown_bps: 100,
+        }
+    }
 }
 
 /// Point-in-time figures for one prospective order.

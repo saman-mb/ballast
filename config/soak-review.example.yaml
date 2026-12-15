@@ -1,0 +1,14 @@
+# Template only. Do not commit a recorded pass unless the #22 soak review was
+# completed. Live preflight reads config/soak-review.yaml and fails closed
+# while the file is missing, pending, failing, or has any gate unchecked.
+review_version: 1
+decision: pending
+gates:
+  net_pnl_positive: false
+  green_active_days: false
+  non_red_days: false
+  worst_day: false
+  profit_factor: false
+  fee_drag: false
+  uptime: false
+  zero_panics: false
