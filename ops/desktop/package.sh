@@ -46,7 +46,7 @@ macos() {
 PLIST
     plutil -lint "$app/Contents/Info.plist"
     for binary in "$app/Contents/MacOS/"*; do
-        lipo -verify_arch "$arch" "$binary"
+        lipo "$binary" -verify_arch "$arch"
         codesign --force --sign - "$binary"
     done
     codesign --force --sign - "$app"
