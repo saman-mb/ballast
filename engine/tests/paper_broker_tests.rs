@@ -882,3 +882,38 @@ fn paper_broker_market_slippage_scales_with_depth_consumed() {
         "consuming the full level must cost more than tapping 1%: {full} vs {small}"
     );
 }
+
+#[test]
+fn slippage_is_the_market_execution_cost_in_gbp() {
+    let broker = PaperFillBroker::new("paper", Decimal::from(1000), VenueFeeSchedule::default());
+    let symbol = Symbol::parse("BTC/USD").unwrap();
+    let now = Utc::now();
+    broker.set_gbp_fx_rate(Decimal::new(8, 1));
+    broker.on_market_event(&MarketEvent::BookSnapshot {
+        symbol: symbol.clone(),
+        timestamp: now,
+        sequence: 1,
+        bids: vec![BookLevel {
+            price: Decimal::from(99),
+            quantity: Decimal::TWO,
+        }],
+        asks: vec![BookLevel {
+            price: Decimal::from(100),
+            quantity: Decimal::TWO,
+        }],
+    });
+    let mut req = OrderRequest::market("buy", "BTC/USD", Side::Buy, "2");
+    req.created_at_utc = Some(now);
+    broker.submit(&req).unwrap();
+    let fills = broker.on_market_event(&MarketEvent::Tick {
+        symbol,
+        timestamp: now + Duration::seconds(1),
+        bid: Decimal::from(99),
+        ask: Decimal::from(100),
+        last: Decimal::from(100),
+    });
+    assert_eq!(
+        fills[0].slippage_gbp,
+        (fills[0].price - Decimal::from(100)) * Decimal::new(16, 1)
+    );
+}

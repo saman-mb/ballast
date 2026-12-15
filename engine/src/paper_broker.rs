@@ -116,6 +116,9 @@ pub struct PaperFill {
     pub quantity: Decimal,
     pub price: Decimal,
     pub fee_amount: Decimal,
+    /// Cost of execution beyond the displayed volume-weighted price.
+    #[serde(default)]
+    pub slippage_gbp: Decimal,
     pub fee_asset: String,
     pub is_maker: bool,
     pub filled_at_utc: UtcTimestamp,
@@ -634,7 +637,7 @@ fn try_fill_market_from_book(
         Side::Sell => base_px * (Decimal::ONE - slip),
     };
 
-    let fill = record_fill(st, oid, walked_qty, exec_price, false, ts)?;
+    let fill = record_fill(st, oid, walked_qty, exec_price, base_px, false, ts)?;
     if walked_qty < rem && ord.req.time_in_force == TimeInForce::Ioc {
         mark_cancelled(st, oid);
     }
@@ -688,7 +691,7 @@ fn try_fill_limit_on_trade(
     let max_q = (available * st.max_fill_fraction_of_trade).max(Decimal::new(1, 8));
     let fill_qty = rem.min(max_q);
 
-    record_fill(st, oid, fill_qty, limit, true, ts)
+    record_fill(st, oid, fill_qty, limit, limit, true, ts)
 }
 
 fn walk_book_partial_vwap(levels: &[BookLevel], target_qty: Decimal) -> (Decimal, Option<Decimal>) {
@@ -721,6 +724,7 @@ fn record_fill(
     oid: &str,
     fill_qty: Decimal,
     exec_price: Decimal,
+    base_price: Decimal,
     is_maker: bool,
     ts: DateTime<Utc>,
 ) -> Option<PaperFill> {
@@ -801,6 +805,7 @@ fn record_fill(
         side: ord.req.side,
         quantity: fill_qty,
         price: exec_price,
+        slippage_gbp: (exec_price - base_price).abs() * fill_qty * gbp_fx_rate,
         fee_amount,
         fee_asset: quote_asset.clone(),
         is_maker,
