@@ -383,6 +383,23 @@ impl PaperLedger {
         let lp_str = limit_price.map(|p| p.to_string());
 
         let tx = self.conn.unchecked_transaction()?;
+        let existing: Option<(String, String)> = tx
+            .query_row(
+                "SELECT order_id, account_id FROM paper_open_orders WHERE client_order_id = ?1",
+                params![client_order_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((existing_oid, existing_acct)) = existing {
+            if existing_oid != order_id || existing_acct != account_id {
+                return Err(LedgerError::Sqlite(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE),
+                    Some(format!(
+                        "client_order_id {client_order_id} already belongs to order {existing_oid} ({existing_acct})"
+                    )),
+                )));
+            }
+        }
         tx.execute(
             "INSERT OR IGNORE INTO signals (signal_id, received_at_utc, source, venue, symbol, base_asset, quote_asset, side, intent, confidence, horizon, rationale, raw_json)
              VALUES (?1, ?2, 'strategy', 'paper', ?3, ?4, ?5, ?6, 'enter', '1.0', 'intraday', 'deterministic', '{}')",
@@ -1441,8 +1458,6 @@ fn migrate_v5_to_v6(conn: &Connection) -> Result<(), LedgerError> {
 fn migrate_v6_to_v7(conn: &Connection) -> Result<(), LedgerError> {
     conn.execute_batch(
         "
-        PRAGMA user_version = 7;
-
         CREATE TABLE IF NOT EXISTS drift_samples (
           sample_id TEXT PRIMARY KEY,
           recorded_at_utc TEXT NOT NULL,
@@ -1464,6 +1479,8 @@ fn migrate_v6_to_v7(conn: &Connection) -> Result<(), LedgerError> {
           breached INTEGER NOT NULL CHECK (breached IN (0, 1))
         );
         CREATE INDEX IF NOT EXISTS idx_drift_samples_venue_date ON drift_samples (venue, utc_date);
+
+        PRAGMA user_version = 7;
         ",
     )?;
     Ok(())

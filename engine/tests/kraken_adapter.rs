@@ -415,4 +415,36 @@ fn kraken_ws_v2_subscriptions_use_btc_and_surface_errors_and_numeric_book_and_oh
         } if close == Decimal::from_str("95080").unwrap()
     ));
     assert!(matches!(ev2[1], MarketEvent::Candle { closed: false, .. }));
+
+    // 5. Out-of-order older OHLC update must not overwrite pending or cause a second close.
+    let stale_bar1 = r#"{"channel":"ohlc","type":"update","data":[{"symbol":"BTC/GBP","interval":5,"interval_begin":"2026-12-12T18:00:00Z","open":95000,"high":95000,"low":95000,"close":95000,"volume":1.0}]}"#;
+    assert!(adapter.parse_ws_message(stale_bar1).unwrap().is_empty());
+
+    // An older non-closed update against a newer pending bar (18:05 vs 18:10) is ignored.
+    let bar3 = r#"{"channel":"ohlc","type":"update","data":[{"symbol":"BTC/GBP","interval":5,"interval_begin":"2026-12-12T18:10:00Z","open":95085,"high":95100,"low":95080,"close":95095,"volume":0.8}]}"#;
+    assert_eq!(adapter.parse_ws_message(bar3).unwrap().len(), 2);
+    let stale_bar2 = r#"{"channel":"ohlc","type":"update","data":[{"symbol":"BTC/GBP","interval":5,"interval_begin":"2026-12-12T18:05:00Z","open":95080,"high":95090,"low":95070,"close":95081,"volume":0.5}]}"#;
+    assert!(adapter.parse_ws_message(stale_bar2).unwrap().is_empty());
+
+    // An older explicit close must not wipe the newer 18:10 pending bar.
+    let stale_explicit_close = r#"{"channel":"ohlc","type":"update","data":[{"symbol":"BTC/GBP","interval":5,"interval_begin":"2026-12-12T18:05:00Z","open":95080,"high":95090,"low":95070,"close":95081,"volume":0.5,"closed":true}]}"#;
+    assert!(adapter
+        .parse_ws_message(stale_explicit_close)
+        .unwrap()
+        .is_empty());
+
+    // Duplicate explicit closed: true for the same bar emits only once.
+    let explicit_bar3 = r#"{"channel":"ohlc","type":"update","data":[{"symbol":"BTC/GBP","interval":5,"interval_begin":"2026-12-12T18:10:00Z","open":95085,"high":95100,"low":95080,"close":95099,"volume":1.1,"closed":true}]}"#;
+    let closed_once = adapter.parse_ws_message(explicit_bar3).unwrap();
+    assert_eq!(closed_once.len(), 1);
+    assert!(matches!(
+        closed_once[0],
+        MarketEvent::Candle { closed: true, .. }
+    ));
+    assert!(adapter.parse_ws_message(explicit_bar3).unwrap().is_empty());
+
+    // 6. Hard-coded CRC32 literal (non-circular check against exact wire decimal text).
+    let fixed_adapter = KrakenAdapter::new(KrakenBookDepth::D10);
+    let fixed_frame = r#"{"channel":"book","type":"snapshot","data":[{"symbol":"BTC/GBP","bids":[{"price":95000.00,"qty":1.00000}],"asks":[{"price":95001.00,"qty":0.10000}],"checksum":1888041301,"timestamp":"2026-12-12T18:00:00Z"}]}"#;
+    assert!(fixed_adapter.parse_ws_message(fixed_frame).is_ok());
 }

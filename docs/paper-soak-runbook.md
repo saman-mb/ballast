@@ -14,7 +14,7 @@
    `ballast-engine clear --db data/ballast.sqlite --reason "phase 1 kraken paper soak"`
 4. Start the daemon:
    `ballast-engine run --db data/ballast.sqlite --venue kraken --symbols BTC/GBP`
-5. Live `halt` (`ballast-engine halt --db data/ballast.sqlite --reason "..."` or `ballast-tui`) takes effect on the running daemon within 1 second. To resume after any halt, stop the daemon, run `ballast-engine clear --db data/ballast.sqlite --reason "..."`, and restart.
+5. Live `halt` (`ballast-engine halt --db data/ballast.sqlite --reason "..."` or `ballast-tui`) takes effect on the running daemon within 1 second. To resume after a manual or error-streak halt, stop the daemon, run `ballast-engine clear --db data/ballast.sqlite --reason "..."`, and restart (note: daily-loss halts and profit locks reset automatically at UTC midnight rollover).
 
 ## Mac mini Unattended 24/7 Notes
 - Disable system sleep (`sudo pmset -a sleep 0 disablesleep 1` or System Settings → Energy) so the WebSocket loop and health endpoint are not suspended.

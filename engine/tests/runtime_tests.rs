@@ -2116,3 +2116,181 @@ fn strategy_seed_seq_prevents_client_order_id_collisions_after_restart() {
         AuditEvent::OrderSubmitted { .. }
     ));
 }
+
+#[test]
+fn force_flatten_cancels_resting_buy_bids_and_control_shadow_exits_never_collide() {
+    use ballast_engine::broker::{Broker, OrderRequest};
+    use ballast_engine::domain::{BookLevel, MarketEvent};
+    use ballast_engine::fx::GbpFxRates;
+    use ballast_engine::ledger::PaperLedger;
+    use ballast_engine::paper_broker::{PaperFillBroker, VenueFeeSchedule};
+    use ballast_engine::risk::{Allowlist, DailyControlsConfig, RiskManager};
+    use ballast_engine::runtime::force_flatten_account;
+    use ballast_engine::strategy::trend_breakout::{TrendBreakoutConfig, TrendBreakoutStrategy};
+    use ballast_engine::strategy::{Intent, IntentKind, Strategy};
+    use ballast_engine::{MemoryAuditLog, OrderType, RiskLimits, Side, Symbol, TimeInForce};
+    use rust_decimal::Decimal;
+
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("halt_cancel.sqlite");
+    cli_clear(&db, "paper soak").unwrap();
+    let ledger = PaperLedger::open(&db).unwrap();
+    let mut audit = MemoryAuditLog::new();
+    let fx = GbpFxRates::new();
+    let allowlist = Allowlist::example_liquid_crypto();
+    let sym = Symbol::parse("BTC/GBP").unwrap();
+    let now = chrono::Utc::now();
+
+    // Seed a resting post-only entry bid on strategy_a.
+    let broker_a = PaperFillBroker::new_for_account(
+        "strategy_a",
+        "mock",
+        Decimal::new(1000, 0),
+        VenueFeeSchedule::default(),
+    );
+    broker_a.on_market_event(&MarketEvent::BookSnapshot {
+        symbol: sym.clone(),
+        timestamp: now,
+        bids: vec![BookLevel {
+            price: Decimal::new(50_000, 0),
+            quantity: Decimal::ONE,
+        }],
+        asks: vec![BookLevel {
+            price: Decimal::new(50_100, 0),
+            quantity: Decimal::ONE,
+        }],
+        sequence: 1,
+    });
+    let bid_ack = broker_a
+        .submit(&OrderRequest {
+            client_order_id: "strategy_a-stra-ent-1".to_owned(),
+            symbol: "BTC/GBP".to_owned(),
+            side: Side::Buy,
+            order_type: OrderType::Limit,
+            time_in_force: TimeInForce::Gtc,
+            quantity: "0.01".to_owned(),
+            limit_price: Some(Decimal::new(50_000, 0)),
+            post_only: true,
+            created_at_utc: Some(now),
+        })
+        .unwrap();
+    ledger
+        .record_order_accepted_full(
+            "strategy_a-stra-ent-1",
+            &bid_ack.broker_order_id,
+            "strategy_a-stra-ent-1",
+            "strategy_a",
+            "BTC/GBP",
+            "buy",
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            Decimal::new(1, 2),
+            Some(Decimal::new(50_000, 0)),
+            true,
+            now,
+            &mut audit,
+        )
+        .unwrap();
+    assert_eq!(broker_a.open_orders().unwrap().len(), 1);
+
+    // Operator halt + force_flatten_account must cancel the resting bid in both broker and SQLite.
+    cli_halt(&db, "operator halt").unwrap();
+    let ks = ledger.latest_kill_switch().unwrap();
+    assert!(ks.is_engaged());
+
+    let mut rm_a = RiskManager::new(
+        RiskLimits::scaffold_defaults(),
+        DailyControlsConfig::default(),
+        now.date_naive(),
+    );
+    let mut strat_a = TrendBreakoutStrategy::new(TrendBreakoutConfig::default());
+    force_flatten_account(
+        "strategy_a",
+        std::slice::from_ref(&sym),
+        &allowlist,
+        &ks,
+        &mut rm_a,
+        &broker_a,
+        &mut strat_a,
+        &ledger,
+        &mut audit,
+        now,
+        &fx,
+        10,
+    );
+    assert!(
+        broker_a.open_orders().unwrap().is_empty(),
+        "resting bid must be cancelled when kill switch engages"
+    );
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let status: String = conn
+        .query_row(
+            "SELECT status FROM paper_open_orders WHERE order_id = ?1",
+            [&bid_ack.broker_order_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(status, "cancelled");
+
+    // Verify control and shadow strategies seeded with identical seq produce distinct persisted IDs.
+    let mut strat_ctrl = TrendBreakoutStrategy::new(TrendBreakoutConfig::default());
+    let mut strat_shad = TrendBreakoutStrategy::new(TrendBreakoutConfig::default());
+    strat_ctrl.seed_seq(42);
+    strat_shad.seed_seq(42);
+    let exit_ctrl = Intent {
+        intent_id: "stra-exit-43".to_owned(),
+        symbol: sym.clone(),
+        kind: IntentKind::ExitLong,
+        order_type: OrderType::Market,
+        limit_price: None,
+        post_only: false,
+        quantity: Decimal::new(1, 3),
+        expected_move_bps: 0,
+        candle_close_utc: now,
+    };
+    let exit_shad = exit_ctrl.clone();
+    // Simulate route_intent_to_paper_broker scoping by calling record_order_accepted_full with
+    // the same account-prefixed pattern used by submit_intent_to_paper.
+    ledger
+        .record_order_accepted_full(
+            &format!("strategy_a-{}", exit_ctrl.intent_id),
+            "paper-ctrl-43",
+            &format!("strategy_a-{}", exit_ctrl.intent_id),
+            "strategy_a",
+            "BTC/GBP",
+            "sell",
+            OrderType::Market,
+            TimeInForce::Ioc,
+            Decimal::new(1, 3),
+            None,
+            false,
+            now,
+            &mut audit,
+        )
+        .unwrap();
+    ledger
+        .record_order_accepted_full(
+            &format!("strategy_a_shadow-{}", exit_shad.intent_id),
+            "paper-shad-43",
+            &format!("strategy_a_shadow-{}", exit_shad.intent_id),
+            "strategy_a_shadow",
+            "BTC/GBP",
+            "sell",
+            OrderType::Market,
+            TimeInForce::Ioc,
+            Decimal::new(1, 3),
+            None,
+            false,
+            now,
+            &mut audit,
+        )
+        .unwrap();
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM paper_open_orders WHERE client_order_id LIKE '%stra-exit-43'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 2);
+}

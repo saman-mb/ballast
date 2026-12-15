@@ -195,6 +195,7 @@ impl CandleAggregator {
 #[derive(Debug, Clone)]
 struct PendingH1Bar {
     open_time: UtcTimestamp,
+    last_m5_open_time: UtcTimestamp,
     open: Decimal,
     high: Decimal,
     low: Decimal,
@@ -245,22 +246,30 @@ impl H1Rollup {
             }
         }
 
-        let entry = self
-            .buckets
-            .entry(candle.symbol.clone())
-            .or_insert_with(|| PendingH1Bar {
-                open_time: bucket_start,
-                open: candle.open,
-                high: candle.high,
-                low: candle.low,
-                close: candle.close,
-                volume: Decimal::ZERO,
-                started_at_open: candle.open_time == bucket_start,
-            });
-        entry.high = entry.high.max(candle.high);
-        entry.low = entry.low.min(candle.low);
-        entry.close = candle.close;
-        entry.volume += candle.volume;
+        if let Some(entry) = self.buckets.get_mut(&candle.symbol) {
+            if candle.open_time <= entry.last_m5_open_time {
+                return emitted;
+            }
+            entry.last_m5_open_time = candle.open_time;
+            entry.high = entry.high.max(candle.high);
+            entry.low = entry.low.min(candle.low);
+            entry.close = candle.close;
+            entry.volume += candle.volume;
+        } else {
+            self.buckets.insert(
+                candle.symbol.clone(),
+                PendingH1Bar {
+                    open_time: bucket_start,
+                    last_m5_open_time: candle.open_time,
+                    open: candle.open,
+                    high: candle.high,
+                    low: candle.low,
+                    close: candle.close,
+                    volume: candle.volume,
+                    started_at_open: candle.open_time == bucket_start,
+                },
+            );
+        }
 
         if candle.close_time >= bucket_end {
             let done = self.buckets.remove(&candle.symbol);
@@ -430,6 +439,10 @@ mod tests {
                 .push_m5(&m5_candle(&sym, 11, m, o, o + 10, o - 5, o + 2, 2))
                 .is_none());
         }
+        // Duplicate 11:50 M5 candle must be ignored and not double-counted in volume.
+        assert!(rollup
+            .push_m5(&m5_candle(&sym, 11, 50, 150, 160, 145, 152, 99))
+            .is_none());
         let h1 = rollup
             .push_m5(&m5_candle(&sym, 11, 55, 155, 180, 90, 160, 3))
             .expect("11:55 closes H1 immediately");

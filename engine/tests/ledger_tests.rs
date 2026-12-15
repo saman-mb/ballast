@@ -1134,3 +1134,72 @@ fn v6_database_migrates_to_v7_with_drift_samples() {
         .unwrap()
         .is_empty());
 }
+
+#[test]
+fn duplicate_client_order_id_for_different_order_or_account_returns_conflict_error() {
+    use ballast_engine::{OrderType, TimeInForce};
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("conflict.sqlite");
+    let ledger = PaperLedger::open(&db).unwrap();
+    let mut audit = MemoryAuditLog::new();
+
+    ledger
+        .record_order_accepted_full(
+            "sig-1",
+            "paper-1",
+            "shared-cid-1",
+            "strategy_a",
+            "BTC/GBP",
+            "buy",
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            Decimal::new(1, 3),
+            Some(Decimal::new(50_000, 0)),
+            true,
+            chrono::Utc::now(),
+            &mut audit,
+        )
+        .unwrap();
+
+    // Replaying the exact same order_id + account_id + client_order_id stays idempotent.
+    ledger
+        .record_order_accepted_full(
+            "sig-1",
+            "paper-1",
+            "shared-cid-1",
+            "strategy_a",
+            "BTC/GBP",
+            "buy",
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            Decimal::new(1, 3),
+            Some(Decimal::new(50_000, 0)),
+            true,
+            chrono::Utc::now(),
+            &mut audit,
+        )
+        .unwrap();
+
+    // Different order_id or account_id with the same client_order_id must fail loudly.
+    let err = ledger
+        .record_order_accepted_full(
+            "sig-2",
+            "paper-2",
+            "shared-cid-1",
+            "strategy_a_shadow",
+            "BTC/GBP",
+            "sell",
+            OrderType::Market,
+            TimeInForce::Ioc,
+            Decimal::new(1, 3),
+            None,
+            false,
+            chrono::Utc::now(),
+            &mut audit,
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("shared-cid-1"),
+        "expected conflict error, got {err}"
+    );
+}

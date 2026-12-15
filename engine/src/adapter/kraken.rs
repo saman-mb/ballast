@@ -48,6 +48,7 @@ pub struct KrakenAdapter {
     pub book_depth: KrakenBookDepth,
     books: Mutex<HashMap<String, LocalKrakenBook>>,
     pending_candles: Mutex<HashMap<(String, CandleInterval), PendingKrakenCandle>>,
+    last_closed_open_time: Mutex<HashMap<(String, CandleInterval), DateTime<Utc>>>,
 }
 
 impl Clone for KrakenAdapter {
@@ -56,6 +57,7 @@ impl Clone for KrakenAdapter {
             book_depth: self.book_depth,
             books: Mutex::new(HashMap::new()),
             pending_candles: Mutex::new(HashMap::new()),
+            last_closed_open_time: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -73,6 +75,7 @@ impl KrakenAdapter {
             book_depth,
             books: Mutex::new(HashMap::new()),
             pending_candles: Mutex::new(HashMap::new()),
+            last_closed_open_time: Mutex::new(HashMap::new()),
         }
     }
 
@@ -466,12 +469,24 @@ impl MarketDataAdapter for KrakenAdapter {
                     let volume = parse_dec(item["volume"].to_string().trim_matches('"'))?;
                     let explicit_closed = item["closed"].as_bool() == Some(true);
                     let key = (symbol.as_str().to_owned(), interval);
+                    let mut pending = self
+                        .pending_candles
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let mut last_closed = self
+                        .last_closed_open_time
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+
+                    if last_closed.get(&key).is_some_and(|lc| open_time <= *lc) {
+                        continue;
+                    }
 
                     if explicit_closed {
-                        self.pending_candles
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .remove(&key);
+                        last_closed.insert(key.clone(), open_time);
+                        if pending.get(&key).is_some_and(|p| p.open_time <= open_time) {
+                            pending.remove(&key);
+                        }
                         out.push(MarketEvent::Candle {
                             symbol,
                             interval,
@@ -485,12 +500,12 @@ impl MarketDataAdapter for KrakenAdapter {
                             closed: true,
                         });
                     } else {
-                        let mut pending = self
-                            .pending_candles
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
                         if let Some(prev) = pending.get(&key) {
+                            if open_time < prev.open_time {
+                                continue;
+                            }
                             if open_time > prev.open_time {
+                                last_closed.insert(key.clone(), prev.open_time);
                                 out.push(MarketEvent::Candle {
                                     symbol: symbol.clone(),
                                     interval,
