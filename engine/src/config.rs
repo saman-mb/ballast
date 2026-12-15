@@ -385,8 +385,7 @@ pub fn load_fees_yaml(path: &Path) -> Result<BTreeMap<String, VenueFeeSchedule>,
 
 /// Load per-symbol GBP-per-quote-unit rates from `config/fx.example.yaml`.
 ///
-/// GBP-quoted pairs and symbols missing from the map convert 1:1; a zero or
-/// negative rate is refused via the identity fallback inside [`GbpFxRates`].
+/// Missing non-GBP conversions remain unavailable to callers.
 pub fn load_gbp_fx_yaml(path: &Path) -> Result<GbpFxRates, ConfigError> {
     let raw = std::fs::read_to_string(path)
         .map_err(|e| ConfigError::InvalidFile(format!("{}: {e}", path.display())))?;
@@ -399,6 +398,11 @@ pub fn load_gbp_fx_yaml(path: &Path) -> Result<GbpFxRates, ConfigError> {
         })?;
         let rate = Decimal::from_str(&rate_str)
             .map_err(|e| ConfigError::InvalidFile(format!("gbp_fx[{symbol}]: {e}")))?;
+        if rate <= Decimal::ZERO || (sym.quote() == "GBP" && rate != Decimal::ONE) {
+            return Err(ConfigError::InvalidFile(format!(
+                "invalid gbp_fx rate for {symbol}"
+            )));
+        }
         rates.set(sym, rate);
     }
     Ok(rates)

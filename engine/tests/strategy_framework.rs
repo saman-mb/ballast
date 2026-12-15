@@ -289,28 +289,32 @@ fn atr_bps_and_spread_bps_derive_from_live_bars_and_quotes() {
 }
 
 #[test]
-fn gbp_fx_rates_default_identity_and_convert_non_gbp() {
+fn gbp_fx_rates_require_explicit_conversion_for_non_gbp() {
     use ballast_engine::fx::GbpFxRates;
 
     let gbp = Symbol::parse("BTC/GBP").unwrap();
     let sol = Symbol::parse("SOL/USD").unwrap();
 
-    // Identity by default: GBP-quoted pairs and unknown symbols convert 1:1.
+    // Only sterling has a native rate.
     let identity = GbpFxRates::new();
-    assert_eq!(identity.gbp_per_quote_unit(&gbp), Decimal::ONE);
-    assert_eq!(identity.gbp_per_quote_unit(&sol), Decimal::ONE);
-    assert_eq!(
-        identity.to_gbp(&sol, Decimal::new(150, 0)),
-        Decimal::new(150, 0)
-    );
+    assert_eq!(identity.rate(&gbp), Some(Decimal::ONE));
+    assert_eq!(identity.to_gbp(&sol, Decimal::ONE), None);
+    assert_eq!(identity.gbp_pence(&sol, Decimal::ONE, Decimal::ONE), None);
 
     let mut fx = GbpFxRates::new();
     fx.set(sol.clone(), Decimal::new(4, 1)); // 0.4 GBP per USD
-    assert_eq!(fx.gbp_per_quote_unit(&gbp), Decimal::ONE);
-    assert_eq!(fx.gbp_per_quote_unit(&sol), Decimal::new(4, 1));
+    assert_eq!(fx.rate(&gbp), Some(Decimal::ONE));
+    assert_eq!(
+        fx.gbp_pence(&gbp, Decimal::new(1, 3), Decimal::ONE),
+        Some(1)
+    );
+    assert_eq!(fx.rate(&sol), Some(Decimal::new(4, 1)));
 
     // A $150 SOL position counts as £60, not £150.
-    assert_eq!(fx.to_gbp(&sol, Decimal::new(150, 0)), Decimal::new(60, 0));
+    assert_eq!(
+        fx.to_gbp(&sol, Decimal::new(150, 0)),
+        Some(Decimal::new(60, 0))
+    );
     assert_eq!(
         fx.gbp_pence(&sol, Decimal::ONE, Decimal::new(150, 0)),
         Some(6_000)
@@ -328,10 +332,10 @@ fn gbp_fx_rates_default_identity_and_convert_non_gbp() {
         None
     );
 
-    // A zero or negative configured rate falls back to identity, never to zero.
+    // Invalid entries must fail closed.
     let mut bad = GbpFxRates::new();
     bad.set(sol.clone(), Decimal::ZERO);
-    assert_eq!(bad.gbp_per_quote_unit(&sol), Decimal::ONE);
+    assert_eq!(bad.gbp_pence(&sol, Decimal::ONE, Decimal::ONE), None);
 }
 
 #[test]
@@ -670,4 +674,18 @@ fn meta_filter_quantity_never_increases_and_api_cost_is_decimal() {
     assert_eq!(cost, Decimal::new(3, 2));
     assert_eq!(cost.to_string(), "0.03");
     assert_eq!(estimate_api_cost_gbp(usage, Decimal::ZERO), Decimal::ZERO);
+}
+
+#[test]
+fn fx_loader_rejects_invalid_rates_and_covers_paper_usd_pairs() {
+    use ballast_engine::config::load_gbp_fx_yaml;
+    let file = tempfile::NamedTempFile::new().unwrap();
+    for line in ["SOL/USD: 0", "BTC/USD: -1", "BTC/GBP: 0.5"] {
+        std::fs::write(file.path(), format!("gbp_fx:\n  {line}\n")).unwrap();
+        assert!(load_gbp_fx_yaml(file.path()).is_err(), "{line}");
+    }
+    let fx = load_gbp_fx_yaml(std::path::Path::new("../config/fx.example.yaml")).unwrap();
+    for s in ["BTC/USD", "ETH/USD", "SOL/USD"] {
+        assert!(fx.configured_rate(&Symbol::parse(s).unwrap()).is_some());
+    }
 }

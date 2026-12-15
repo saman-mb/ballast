@@ -1,11 +1,8 @@
-# GBP-per-quote-unit conversion rates for non-GBP symbols, loaded fail-closed
-# by engine/src/config.rs (load_gbp_fx_yaml). GBP-quoted pairs (BTC/GBP,
-# ETH/GBP) convert 1:1 by default and need no entry here; symbols absent from
-# this map also default to 1:1.
-#
-# Rates below are reviewed paper-phase placeholders, not market data. The
-# paper broker's own cash conversion (set_gbp_fx_rate) is wired separately in
-# a later phase; this file governs risk exposure and signal sizing only.
-
+# Fixed paper scenario rates in GBP per unit of quote currency.
+# The broker, sizing and risk calculations use the same explicit map.
+# These values are simulation inputs. They do not track market FX.
+# Review them before running a paper scenario. Missing non-GBP pairs fail closed.
 gbp_fx:
+  BTC/USD: "0.79"
+  ETH/USD: "0.79"
   SOL/USD: "0.79"
