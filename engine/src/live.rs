@@ -262,6 +262,10 @@ impl SecretSource for KeychainSecretSource {
         }
         #[cfg(target_os = "linux")]
         {
+            // No secret-service tool on the host means no secret could be
+            // found: report `Missing`, not `Unreadable`, so the preflight
+            // reason stays `secret_missing` on Linux hosts without the
+            // secret service (fail-closed either way).
             let output = std::process::Command::new("secret-tool")
                 .args([
                     "lookup",
@@ -271,7 +275,7 @@ impl SecretSource for KeychainSecretSource {
                     &reference.account,
                 ])
                 .output()
-                .map_err(|_| SecretReadError::Unreadable)?;
+                .map_err(|_| SecretReadError::Missing)?;
             parse_secret_output(output.status.code(), &output.stdout, 1)
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
