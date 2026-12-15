@@ -12,7 +12,7 @@
 use crate::broker::OrderType;
 use crate::domain::{CandleInterval, Symbol, UtcTimestamp};
 use crate::fx::GbpFxRates;
-use crate::indicators::{bollinger, bps_between, rsi, z_score};
+use crate::indicators::{bollinger, bps_between, push_capped, rsi, z_score};
 use crate::regime::Regime;
 use crate::signal::Side;
 use crate::strategy::{ClosedCandle, Intent, IntentKind, Strategy, SymbolTradeState};
@@ -220,7 +220,7 @@ impl Strategy for RangeMeanReversionStrategy {
             .closes
             .entry((candle.symbol.clone(), candle.interval))
             .or_default();
-        closes.push(candle.close);
+        push_capped(closes, candle.close);
         let bb = bollinger(closes, self.config.bb_period, self.config.bb_std);
         let z = z_score(closes, self.config.bb_period);
         let r = rsi(closes, self.config.rsi_period);

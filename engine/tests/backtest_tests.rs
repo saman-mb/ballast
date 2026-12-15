@@ -1,11 +1,17 @@
 use ballast_engine::backtest::{
-    run_deterministic_replay, run_walk_forward, slice_events, BacktestKpis, WalkForwardSplit,
+    plan_windows, run_deterministic_replay, run_locked_walk_forward, run_walk_forward,
+    slice_events, BacktestKpis, WalkForwardSplit,
 };
+use ballast_engine::config::{load_fees_yaml, load_gbp_fx_yaml};
 use ballast_engine::paper_broker::VenueFeeSchedule;
 use ballast_engine::strategy::trend_breakout::{TrendBreakoutConfig, TrendBreakoutStrategy};
 use ballast_engine::{CandleInterval, MarketEvent, Symbol};
-use chrono::{Duration, TimeZone, Utc};
+use chrono::{DateTime, Duration, TimeZone, Utc};
 use rust_decimal::Decimal;
+use std::path::Path;
+
+#[path = "support/synthetic_history.rs"]
+mod synthetic_history;
 
 fn sample_events() -> Vec<MarketEvent> {
     let sym = Symbol::parse("BTC/GBP").unwrap();
@@ -523,5 +529,276 @@ fn replay_cost_gate_prices_taker_fees_slippage_and_adverse_selection() {
     assert!(
         !retail_entry.accepted,
         "303 bps must not clear 2.5 x 180 bps retail round trip"
+    );
+}
+
+fn event_time(ev: &MarketEvent) -> DateTime<Utc> {
+    match ev {
+        MarketEvent::Candle { close_time, .. } => *close_time,
+        MarketEvent::Tick { timestamp, .. }
+        | MarketEvent::Trade { timestamp, .. }
+        | MarketEvent::BookSnapshot { timestamp, .. }
+        | MarketEvent::BookDelta { timestamp, .. }
+        | MarketEvent::Heartbeat { timestamp }
+        | MarketEvent::Status { timestamp, .. } => *timestamp,
+    }
+}
+
+/// The three instruments of the multi-year run: symbol, start price, LCG seed.
+const MULTI_YEAR_INSTRUMENTS: [(&str, i64, u64); 3] = [
+    ("BTC/GBP", 42_000, 11),
+    ("ETH/GBP", 2_100, 23),
+    ("SOL/USD", 95, 37),
+];
+
+/// Two years of 4h bars.
+const MULTI_YEAR_BARS: usize = 2 * 365 * 6;
+
+fn multi_year_start() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap()
+}
+
+fn multi_year_end() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap()
+}
+
+/// Deterministic two-year, three-symbol synthetic history (see
+/// `tests/support/synthetic_history.rs` for provenance): BTC/GBP, ETH/GBP, and
+/// SOL/USD on H4 bars, merged chronologically so UTC day marks roll forward.
+fn multi_year_history() -> Vec<MarketEvent> {
+    let mut events = Vec::new();
+    for (symbol, price, seed) in MULTI_YEAR_INSTRUMENTS {
+        events.extend(
+            synthetic_history::synthetic_history(
+                symbol,
+                price,
+                multi_year_start(),
+                MULTI_YEAR_BARS,
+                seed,
+            )
+            .events,
+        );
+    }
+    events.sort_by_key(event_time);
+    events
+}
+
+fn kraken_fees() -> VenueFeeSchedule {
+    load_fees_yaml(Path::new("../config/fees.example.yaml"))
+        .unwrap()
+        .remove("kraken")
+        .expect("kraken tier is reviewed config")
+}
+
+fn multi_year_candidates() -> Vec<TrendBreakoutConfig> {
+    vec![
+        TrendBreakoutConfig {
+            fast_lookback: 20,
+            slow_lookback: 40,
+            ..TrendBreakoutConfig::default()
+        },
+        TrendBreakoutConfig {
+            fast_lookback: 10,
+            slow_lookback: 30,
+            ..TrendBreakoutConfig::default()
+        },
+    ]
+}
+
+fn print_kpi_table(instrument: &str, window: &str, k: &BacktestKpis) {
+    eprintln!(
+        "{instrument:8} {window:11} events={:6} fills={:4} trades={:3} win={:3} loss={:3} pf={:?} exp={} net={} fees={} dd_bps={} sharpe={:?} sortino={:?} days={}/{}/{} regimes={}/{}/{}",
+        k.total_events,
+        k.total_fills,
+        k.trades.round_trips,
+        k.trades.winning_trades,
+        k.trades.losing_trades,
+        k.trades.profit_factor,
+        k.trades.expectancy_gbp,
+        k.net_pnl_gbp.round_dp(4),
+        k.total_fees_gbp.round_dp(4),
+        k.returns.max_drawdown_bps,
+        k.returns.sharpe,
+        k.returns.sortino,
+        k.green_days,
+        k.red_days,
+        k.flat_days,
+        k.regimes.trend_round_trips,
+        k.regimes.range_round_trips,
+        k.regimes.chaos_round_trips,
+    );
+}
+
+/// Two years of deterministic H4 history for BTC/GBP, ETH/GBP, and SOL/USD,
+/// walked forward with train / validation / locked out-of-sample windows and
+/// re-priced on a fee/slippage ladder. Net P&L, fees, round trips, Sharpe,
+/// Sortino, drawdown, and green/red/flat days are reported per instrument.
+#[test]
+fn multi_year_locked_out_of_sample_reports_trade_and_risk_kpis() {
+    let start = multi_year_start();
+    let end = multi_year_end();
+    // 15 months train, 3 months validation, the remaining ~9 months locked OOS.
+    let plan = plan_windows(start, end, 460, 90).expect("windows fit in two years");
+    assert!(plan.train.end == plan.validation.start);
+    assert!(plan.validation.end == plan.locked_out_of_sample.start);
+    assert_eq!(plan.locked_out_of_sample.end, end);
+
+    let fees = kraken_fees();
+    let fx = load_gbp_fx_yaml(Path::new("../config/fx.example.yaml")).unwrap();
+    let candidates = multi_year_candidates();
+
+    let mut total_locked_trades = 0usize;
+    let mut total_locked_round_trips = 0usize;
+    for (instrument, start_price, seed) in MULTI_YEAR_INSTRUMENTS {
+        let series = synthetic_history::synthetic_history(
+            instrument,
+            start_price,
+            start,
+            MULTI_YEAR_BARS,
+            seed,
+        );
+        let mut instrument_events = series.events;
+        instrument_events.sort_by_key(event_time);
+
+        let result = run_locked_walk_forward(
+            &instrument_events,
+            plan,
+            &candidates,
+            Decimal::new(1000, 0),
+            fees.clone(),
+            &fx,
+            |c| Box::new(TrendBreakoutStrategy::new_with_fx(c.clone(), fx.clone())),
+        )
+        .unwrap_or_else(|| panic!("{instrument} (seed {seed}) produced a walk-forward result"));
+
+        eprintln!(
+            "{instrument:8} selected fast={} slow={}",
+            result.selected.fast_lookback, result.selected.slow_lookback
+        );
+        print_kpi_table(instrument, "train", &result.train_kpis);
+        print_kpi_table(instrument, "validation", &result.validation_kpis);
+        print_kpi_table(instrument, "locked_oos", &result.locked_out_of_sample_kpis);
+        for tier in &result.fee_sensitivity {
+            eprintln!(
+                "{instrument:8} fee {:4}  trades={:3} net={} fees={}",
+                tier.label,
+                tier.kpis.trades.round_trips,
+                tier.kpis.net_pnl_gbp.round_dp(4),
+                tier.kpis.total_fees_gbp.round_dp(4),
+            );
+        }
+
+        // Every window was evaluated, and the KPI struct is complete.
+        assert!(result.train_kpis.total_events > 0);
+        assert!(result.validation_kpis.total_events > 0);
+        let locked = &result.locked_out_of_sample_kpis;
+        assert!(locked.total_events > 0);
+        assert!(locked.returns.return_days > 100, "~9 months of daily marks");
+        assert!(locked.returns.max_drawdown_bps >= 0);
+        assert_eq!(
+            locked.trades.round_trips,
+            locked.trades.winning_trades + locked.trades.losing_trades
+        );
+
+        // Fee/slippage ladder: three tiers over the same locked window. Net
+        // P&L is not monotone because scaling costs also changes which entries
+        // clear the gate and where exits land, but a tier that trades at least
+        // as much must pay strictly more in fees.
+        assert_eq!(result.fee_sensitivity.len(), 3);
+        assert_eq!(result.fee_sensitivity[0].label, "1.0x");
+        assert_eq!(result.fee_sensitivity[1].label, "1.5x");
+        assert_eq!(result.fee_sensitivity[2].label, "2.0x");
+        assert_eq!(result.fee_sensitivity[0].fee_multiple, Decimal::ONE);
+        assert_eq!(result.fee_sensitivity[1].fee_multiple, Decimal::new(15, 1));
+        assert_eq!(result.fee_sensitivity[2].fee_multiple, Decimal::TWO);
+        for tier in &result.fee_sensitivity {
+            assert_eq!(tier.kpis.total_events, locked.total_events);
+        }
+        let base_tier = &result.fee_sensitivity[0];
+        let double_tier = &result.fee_sensitivity[2];
+        if double_tier.kpis.trades.round_trips >= base_tier.kpis.trades.round_trips {
+            assert!(double_tier.kpis.total_fees_gbp > base_tier.kpis.total_fees_gbp);
+        }
+
+        total_locked_trades += locked.total_fills;
+        total_locked_round_trips += locked.trades.round_trips;
+
+        // Determinism: the same inputs produce identical KPIs.
+        let repeat = run_locked_walk_forward(
+            &instrument_events,
+            plan,
+            &candidates,
+            Decimal::new(1000, 0),
+            fees.clone(),
+            &fx,
+            |c| Box::new(TrendBreakoutStrategy::new_with_fx(c.clone(), fx.clone())),
+        )
+        .unwrap();
+        assert_eq!(repeat.selected.fast_lookback, result.selected.fast_lookback);
+        assert_eq!(repeat.selected.slow_lookback, result.selected.slow_lookback);
+        assert_eq!(repeat.train_kpis, result.train_kpis);
+        assert_eq!(&repeat.locked_out_of_sample_kpis, locked);
+    }
+    eprintln!(
+        "locked OOS totals: fills={total_locked_trades} round_trips={total_locked_round_trips}"
+    );
+    assert!(
+        total_locked_round_trips > 0,
+        "the multi-year locked OOS run must complete at least one round trip"
+    );
+}
+
+/// The locked out-of-sample window is read once: replacing it with different
+/// bars changes the OOS KPIs but must not change the selected config or the
+/// train/validation KPIs.
+#[test]
+fn locked_out_of_sample_never_informs_config_selection() {
+    let events = multi_year_history();
+    let start = multi_year_start();
+    let end = multi_year_end();
+    let plan = plan_windows(start, end, 460, 90).unwrap();
+    let fees = kraken_fees();
+    let fx = load_gbp_fx_yaml(Path::new("../config/fx.example.yaml")).unwrap();
+    let candidates = multi_year_candidates();
+    let run = |evs: &[MarketEvent]| {
+        run_locked_walk_forward(
+            evs,
+            plan,
+            &candidates,
+            Decimal::new(1000, 0),
+            fees.clone(),
+            &fx,
+            |c| Box::new(TrendBreakoutStrategy::new_with_fx(c.clone(), fx.clone())),
+        )
+        .unwrap()
+    };
+    let baseline = run(&events);
+
+    // Replace every locked OOS event with a different synthetic series that
+    // starts at the locked boundary.
+    let locked_start = plan.locked_out_of_sample.start;
+    let mut tampered: Vec<MarketEvent> = events
+        .iter()
+        .filter(|ev| event_time(ev) < locked_start)
+        .cloned()
+        .collect();
+    let alt = synthetic_history::synthetic_history("BTC/GBP", 7_000, start, MULTI_YEAR_BARS, 99);
+    tampered.extend(
+        alt.events
+            .into_iter()
+            .filter(|ev| event_time(ev) >= locked_start && event_time(ev) < end),
+    );
+    tampered.sort_by_key(event_time);
+    let perturbed = run(&tampered);
+
+    assert_eq!(
+        baseline.selected.fast_lookback, perturbed.selected.fast_lookback,
+        "locked OOS bars must not change the selected config"
+    );
+    assert_eq!(baseline.train_kpis, perturbed.train_kpis);
+    assert_eq!(baseline.validation_kpis, perturbed.validation_kpis);
+    assert_ne!(
+        baseline.locked_out_of_sample_kpis,
+        perturbed.locked_out_of_sample_kpis
     );
 }

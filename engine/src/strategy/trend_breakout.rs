@@ -7,7 +7,7 @@
 use crate::broker::OrderType;
 use crate::domain::{CandleInterval, Symbol, UtcTimestamp};
 use crate::fx::GbpFxRates;
-use crate::indicators::{adx, atr, bps_between, donchian, OhlcBar};
+use crate::indicators::{adx, atr, bps_between, donchian, push_capped, OhlcBar};
 use crate::regime::Regime;
 use crate::signal::Side;
 use crate::strategy::{ClosedCandle, Intent, IntentKind, Strategy, SymbolTradeState};
@@ -238,7 +238,7 @@ impl Strategy for TrendBreakoutStrategy {
             None
         };
 
-        history.push(candle.as_bar());
+        push_capped(history, candle.as_bar());
         let cur_atr = atr(history, self.config.atr_period);
         let state = self.states.entry(candle.symbol.clone()).or_default();
 

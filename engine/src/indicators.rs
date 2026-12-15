@@ -244,6 +244,23 @@ pub fn spread_bps(bid: Decimal, ask: Decimal) -> Option<Decimal> {
     Some((ask - bid).abs() / mid * Decimal::new(10_000, 0))
 }
 
+/// Maximum bars/closes any indicator series keeps in memory.
+///
+/// Wilder smoothing seeded 128 bars back is indistinguishable from a
+/// full-history seed for the 5–40 bar periods used here, and the cap keeps a
+/// 24/7 daemon and a multi-year backtest bounded instead of quadratic in the
+/// number of bars seen.
+pub const MAX_INDICATOR_BARS: usize = 128;
+
+/// Push `item` onto a bounded indicator buffer, dropping the oldest entry past
+/// [`MAX_INDICATOR_BARS`].
+pub fn push_capped<T>(buffer: &mut Vec<T>, item: T) {
+    buffer.push(item);
+    if buffer.len() > MAX_INDICATOR_BARS {
+        buffer.remove(0);
+    }
+}
+
 /// Distance from `from` to `to` in basis points of `from`, truncated toward
 /// zero. Used for signal economics (measured moves and reversion distances)
 /// where the cost gate needs whole basis points. `None` when `from` is not

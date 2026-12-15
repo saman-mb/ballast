@@ -91,8 +91,8 @@ impl Default for SlippageModel {
 /// make slippage unbounded (10%).
 const MAX_REALIZED_VOL_BPS: i64 = 1_000;
 
-/// EWMA smoothing for realized volatility (each new print carries 20%).
-const REALIZED_VOL_ALPHA: (i64, u32) = (2, 1);
+/// EWMA smoothing for realized volatility: each new print carries 20%.
+const REALIZED_VOL_ALPHA_BPS: i64 = 2; // 2 / 10 = 0.2
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaperFill {
@@ -464,7 +464,7 @@ fn observe_price(st: &mut SimInner, symbol: &str, price: Decimal) {
         if prev > Decimal::ZERO && price > Decimal::ZERO {
             let return_bps = ((price - prev).abs() / prev * Decimal::new(10_000, 0))
                 .min(Decimal::from(MAX_REALIZED_VOL_BPS));
-            let alpha = Decimal::new(REALIZED_VOL_ALPHA.0, REALIZED_VOL_ALPHA.1);
+            let alpha = Decimal::new(REALIZED_VOL_ALPHA_BPS, 1);
             let previous = st.realized_vol_bps.get(symbol).copied().unwrap_or_default();
             st.realized_vol_bps.insert(
                 symbol.to_owned(),

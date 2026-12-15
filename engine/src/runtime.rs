@@ -992,7 +992,7 @@ pub async fn run_daemon_until_shutdown(
                     let iv_bars = bars
                         .entry((candle.symbol.clone(), candle.interval))
                         .or_default();
-                    iv_bars.push(candle.as_bar());
+                    crate::indicators::push_capped(iv_bars, candle.as_bar());
                     let adx_v = crate::indicators::adx(iv_bars, 14).unwrap_or(Decimal::new(20, 0));
                     let atr_v = atr_bps(iv_bars, 14)
                         .unwrap_or(Decimal::ZERO); // unknown ATR is warmup, not chaos

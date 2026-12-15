@@ -36,8 +36,19 @@ Exposure and signal sizing are GBP-denominated. Non-GBP-quoted symbols convert t
 - A daily drawdown at or beyond `max_daily_drawdown_bps` (200 bps = -2%) engages the daily loss halt, blocks new entries, appends an audit event, and auto-resets at the next UTC date boundary. Day P&L is measured from the day's opening equity (the mark at the UTC rollover, or the first equity mark of a fresh account), never from the original funded stake; the day's peak equity starts at that open.
 - An engaged switch blocks new entries only. Risk-reducing exits (`ExitLong`, `ReduceLong`) still pass `validate_signal` routing with the paper-venue and allowlist checks intact, and the daemon force-flattens open longs (idempotently, without stacking a second exit) when the switch engages.
 - Manual halts and error-streak halts persist across restarts and UTC rollovers.
-- Daily profit lock supports Mode 1 (+0.75% / 75 bps day PnL) and Mode 2 (40% giveback from day peak).
-- Cost gate rejects new entries unless `expected_move_bps >= 2.5 * round_trip_cost_bps`.
+- Daily profit lock supports Mode 1 (+0.75% / 75 bps day PnL) and Mode 2 (40% giveback from day peak). Kept at +0.75% / -2.0% after the multi-year out-of-sample backtest (`docs/backtest-multi-year.md`): locked out-of-sample net P&L was negative across the three instruments (BTC/GBP +£12.82, ETH/GBP -£52.37, SOL/USD -£82.52 on £1,000 starting equity), so nothing in the evidence justifies loosening either control.
+- Cost gate rejects new entries unless `expected_move_bps >= 2.5 * round_trip_cost_bps`. `round_trip_cost_bps` is charged by `VenueFeeSchedule::round_trip_cost_bps` in `engine/src/paper_broker.rs` as two legs of taker fee + the venue slippage allowance + a 5 bps adverse-selection buffer per leg, so a marketable round trip is priced in, not a maker-only best case. Both the daemon (`engine/src/runtime.rs`) and the backtest harness use it.
+- `expected_move_bps` comes from the signal itself: Strategy A reports the measured move of the Donchian channel it just broke (close minus channel base, in bps) and Strategy B reports the distance back to the Bollinger mid. Neither strategy submits a fixed 250 bps claim.
+
+## Fees and fill realism
+
+`config/fees.example.yaml` carries reviewed retail spot entry tiers: Kraken Pro starter 40 bps maker / 80 bps taker, Coinbase Advanced UK entry 25 / 50, Binance standard spot 10 / 10, and `paper` mirrors `kraken`. `tests/check_schemas.py` fails CI if a tier drifts back to a cheaper book; `fee_schedule_examples_match_published_retail_tiers` in `engine/tests/risk_v2.rs` asserts the same values.
+
+The paper fill model (`engine/src/paper_broker.rs`) charges a resting limit fill only after the book quantity queued ahead of it at or better than its price has traded through, and then caps the fill at 50% of the remaining print. Marketable fills pay the venue slippage floor scaled by realized volatility (EWMA of print-to-print returns) and by the share of top-of-book depth consumed, capped at 5x the floor; a zero-slippage fixture stays at zero.
+
+## Out-of-sample backtest evidence
+
+`docs/backtest-multi-year.md` records the two-year walk-forward run over BTC/GBP, ETH/GBP, and SOL/USD on synthetic H4 history priced at the Kraken tier. Train, validation, and locked out-of-sample windows are disjoint, the locked window never informs config selection, and fees and slippage are charged on every fill. The result is a harness for judging strategy edges, not a live-performance claim: the fixture is generated, not vendor data.
 
 ## macOS Keychain
 
