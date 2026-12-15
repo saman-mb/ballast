@@ -930,3 +930,22 @@ pub fn read_spool_signals(spool_dir: &Path) -> Result<Vec<Signal>, String> {
     }
     Ok(out)
 }
+
+/// Bound the actual body even when Content-Length is absent or incorrect.
+pub(crate) async fn bounded_text(mut response: reqwest::Response, limit: usize) -> Option<String> {
+    if !response.status().is_success()
+        || response
+            .content_length()
+            .is_some_and(|len| len > limit as u64)
+    {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if chunk.len() > limit - bytes.len() {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    String::from_utf8(bytes).ok()
+}

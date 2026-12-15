@@ -434,6 +434,7 @@ fn phase1_direct_dependencies_match_allowlist() {
         "crc32fast",
         "futures-util",
         "hmac",
+        "neap",
         "p256",
         "reqwest",
         "rusqlite",

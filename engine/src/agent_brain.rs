@@ -2,6 +2,8 @@
 //! step-by-step plain-English market reasoning, and strategy steering across
 //! built-in slots. Every order still passes `validate_signal` and `RiskManager`.
 
+pub mod local_model;
+
 use crate::observability::MarketTelemetry;
 use crate::regime::Regime;
 use rust_decimal::Decimal;

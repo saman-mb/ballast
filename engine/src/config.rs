@@ -59,6 +59,9 @@ pub enum AgentMode {
 #[serde(default, deny_unknown_fields)]
 pub struct AgentConfig {
     pub mode: AgentMode,
+    /// Independent paper context classifier. It never uses meta-filter credentials.
+    pub local_context: bool,
+    pub local_providers: Vec<crate::agent_brain::local_model::Provider>,
     pub base_url: String,
     pub model: String,
     pub api_key_env: String,
@@ -85,6 +88,8 @@ impl Default for AgentConfig {
     fn default() -> Self {
         Self {
             mode: AgentMode::Off,
+            local_context: false,
+            local_providers: Vec::new(),
             base_url: "http://127.0.0.1:8080/v1".to_owned(),
             model: "ballast-qwen4-35b".to_owned(),
             api_key_env: String::new(),
@@ -144,6 +149,13 @@ impl AgentConfig {
     /// values are refused.
     pub fn validate(&self) -> Result<(), String> {
         self.validate_api_cost()?;
+        if self.local_providers.len() > 4 || (self.local_context && self.local_providers.is_empty())
+        {
+            return Err("local context requires one to four providers".into());
+        }
+        for provider in &self.local_providers {
+            provider.validate()?;
+        }
         if self.feature_schema_version != 1 {
             return Err("feature_schema_version must be 1".to_owned());
         }
