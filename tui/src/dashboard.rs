@@ -84,7 +84,13 @@ pub fn summarize(state: &ViewState) -> Result<AccountSummary, String> {
     } else {
         Some(latest_equity.values().map(|(_, equity)| *equity).sum())
     };
-    let exposure = equity.map(|equity| equity - cash);
+    let snapshotted_cash: Decimal = accounts
+        .iter()
+        .filter(|a| latest_equity.contains_key(&a.account_id))
+        .try_fold(Decimal::ZERO, |acc, a| {
+            parse_decimal("paper_accounts.cash_gbp", &a.cash_gbp).map(|c| acc + c)
+        })?;
+    let exposure = equity.map(|equity| equity - snapshotted_cash);
 
     Ok(AccountSummary {
         daily_net_pnl_gbp: daily.to_string(),
@@ -333,5 +339,25 @@ mod tests {
             cash_gbp: "1000".to_owned(),
         });
         assert!(summarize(&bad).is_err());
+    }
+
+    #[test]
+    fn summarize_ignores_unsnapshotted_shadow_accounts_in_exposure() {
+        let mut state = state_with_decimal_fixture();
+        state.accounts.push(AccountView {
+            account_id: "strategy_a_shadow".to_owned(),
+            strategy_id: "trend_breakout".to_owned(),
+            starting_equity_gbp: "1000.00".to_owned(),
+            cash_gbp: "1000.00".to_owned(),
+        });
+        state.accounts.push(AccountView {
+            account_id: "strategy_b_shadow".to_owned(),
+            strategy_id: "range_mean_reversion".to_owned(),
+            starting_equity_gbp: "1000.00".to_owned(),
+            cash_gbp: "1000.00".to_owned(),
+        });
+        let all = summarize(&state).unwrap();
+        assert_eq!(all.equity_gbp.as_deref(), Some("2000.00"));
+        assert_eq!(all.exposure_gbp.as_deref(), Some("-6.894321"));
     }
 }

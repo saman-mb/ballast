@@ -10,7 +10,7 @@ use url::{Host, Url};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 const IO_TIMEOUT: Duration = Duration::from_millis(750);
-const MAX_RESPONSE_BYTES: usize = 256 * 1024;
+const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// A validated loopback HTTP endpoint for the engine `/health` JSON document.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +113,20 @@ impl HealthUrl {
     pub fn fetch_telemetry(&self) -> Result<TelemetryReport, String> {
         let body = self.get_path("/telemetry")?;
         parse_telemetry_json(&body)
+    }
+
+    /// Perform one HTTP GET against `/candles?symbol=...&interval=...` on the same loopback address.
+    pub fn fetch_candles(
+        &self,
+        symbol: &str,
+        interval: &str,
+    ) -> Result<Vec<TelemetryCandleView>, String> {
+        let encoded_sym = symbol.replace('/', "%2F");
+        let path = format!("/candles?symbol={encoded_sym}&interval={interval}");
+        let body = self.get_path(&path)?;
+        let parsed: CandleQueryView =
+            serde_json::from_str(&body).map_err(|e| format!("invalid candle query JSON: {e}"))?;
+        Ok(parsed.candles)
     }
 
     fn get_path(&self, path: &str) -> Result<String, String> {
@@ -237,6 +251,118 @@ pub struct MarketTelemetryView {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ActiveStrategyView {
+    pub account_id: String,
+    pub strategy_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub timeframe: String,
+    #[serde(default)]
+    pub regime_requirement: String,
+    #[serde(default)]
+    pub tagline: String,
+    #[serde(default)]
+    pub parameters: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct StrategySpecView {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub tagline: String,
+    #[serde(default)]
+    pub timeframe: String,
+    #[serde(default)]
+    pub regime_requirement: String,
+    #[serde(default)]
+    pub order_style: String,
+    #[serde(default)]
+    pub how_it_works: String,
+    #[serde(default)]
+    pub entry_rules: String,
+    #[serde(default)]
+    pub exit_rules: String,
+    #[serde(default)]
+    pub warmup_bars: String,
+    #[serde(default)]
+    pub parameters_summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct NewsHeadlineView {
+    #[serde(default)]
+    pub published_utc: String,
+    #[serde(default)]
+    pub source: String,
+    pub title: String,
+    #[serde(default)]
+    pub symbols: Vec<String>,
+    #[serde(default)]
+    pub sentiment: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct FearGreedView {
+    pub value: u8,
+    pub classification: String,
+    #[serde(default)]
+    pub updated_utc: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct AgentDecisionView {
+    #[serde(default)]
+    pub timestamp_utc: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub market_bias: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub news_takeaway: String,
+    #[serde(default)]
+    pub regime_diagnosis: String,
+    #[serde(default)]
+    pub reasoning_steps: Vec<String>,
+    #[serde(default)]
+    pub recommended_slot_a: String,
+    #[serde(default)]
+    pub recommended_slot_b: String,
+    #[serde(default)]
+    pub action_taken: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct AgentBrainView {
+    #[serde(default)]
+    pub auto_steer_enabled: bool,
+    #[serde(default)]
+    pub analyst_mode: String,
+    #[serde(default)]
+    pub updated_at_utc: String,
+    #[serde(default)]
+    pub fear_greed: Option<FearGreedView>,
+    #[serde(default)]
+    pub news_bias: String,
+    #[serde(default)]
+    pub headlines: Vec<NewsHeadlineView>,
+    #[serde(default)]
+    pub latest_decision: Option<AgentDecisionView>,
+    #[serde(default)]
+    pub recent_decisions: Vec<AgentDecisionView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct CandleQueryView {
+    pub symbol: String,
+    pub interval: String,
+    #[serde(default)]
+    pub candles: Vec<TelemetryCandleView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct TelemetryReport {
     pub venue: String,
     #[serde(default)]
@@ -245,6 +371,12 @@ pub struct TelemetryReport {
     pub updated_at_utc: String,
     #[serde(default)]
     pub markets: Vec<MarketTelemetryView>,
+    #[serde(default)]
+    pub active_strategies: Vec<ActiveStrategyView>,
+    #[serde(default)]
+    pub strategy_library: Vec<StrategySpecView>,
+    #[serde(default)]
+    pub agent_brain: Option<AgentBrainView>,
 }
 
 pub fn parse_telemetry_json(body: &str) -> Result<TelemetryReport, String> {

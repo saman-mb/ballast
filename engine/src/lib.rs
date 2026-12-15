@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod adapter;
+pub mod agent_brain;
 pub mod agent_client;
 pub mod audit;
 pub mod backtest;

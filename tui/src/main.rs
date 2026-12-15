@@ -71,7 +71,8 @@ async fn run() -> i32 {
     }
 
     let poll_interval = Duration::from_millis(cli.poll_ms.max(50));
-    let operator = CliOperator::new(cli.engine_bin.clone(), cli.db.clone());
+    let engine_bin = resolve_engine_bin(cli.engine_bin.clone());
+    let operator = CliOperator::new(engine_bin, cli.db.clone());
     let app = App::new(state.clone(), poll_interval).with_operator(Box::new(operator));
     match run_tui(app, cli.db, health_url).await {
         Ok(()) => 0,
@@ -85,6 +86,38 @@ async fn run() -> i32 {
             }
         }
     }
+}
+
+fn resolve_engine_bin(configured: PathBuf) -> PathBuf {
+    if configured.as_os_str() != "ballast-engine" {
+        return configured;
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("ballast-engine");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("ballast-engine");
+            if sibling.is_file() {
+                return sibling;
+            }
+        }
+    }
+    for rel in [
+        "engine/target/release/ballast-engine",
+        "engine/target/debug/ballast-engine",
+    ] {
+        let candidate = PathBuf::from(rel);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    configured
 }
 
 fn print_plain(state: &ViewState) {

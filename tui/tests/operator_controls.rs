@@ -308,3 +308,91 @@ fn real_engine_cli_round_trip_when_engine_binary_configured() {
     assert!(err.contains("empty"), "{err}");
     assert_eq!(count_events(), before + 2);
 }
+
+#[cfg(unix)]
+#[test]
+fn strategy_library_assignment_requires_confirmation_and_spawns_set_strategy_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("audit.sqlite");
+    let state = fixture_state(&db);
+    let before = std::fs::read(&db).unwrap();
+    let record = dir.path().join("args.txt");
+    let script = recording_script(dir.path(), &record, 0);
+    let mut app = App::new(state, Duration::from_millis(1000))
+        .with_operator(Box::new(CliOperator::new(&script, &db)));
+
+    // Open Strategy Library (`s`), browse to Range Mean Reversion (`Down`), arm Slot A (`a`).
+    press(&mut app, KeyCode::Char('s'));
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Char('a'));
+    assert!(matches!(
+        app.state.operator.prompt,
+        OperatorPrompt::ConfirmSetStrategy { .. }
+    ));
+    assert!(!record.exists(), "arming must not spawn set-strategy");
+
+    // Cancel with Esc.
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.state.operator.prompt, OperatorPrompt::Idle);
+    assert!(!record.exists());
+
+    // Re-arm Slot A and confirm with `y`.
+    press(&mut app, KeyCode::Char('a'));
+    press(&mut app, KeyCode::Char('y'));
+    let args = recorded_lines(&record);
+    assert_eq!(
+        args,
+        vec![
+            "set-strategy".to_owned(),
+            format!("--db={}", db.display()),
+            "--account=strategy_a".to_owned(),
+            "--strategy=range_mean_reversion".to_owned(),
+        ]
+    );
+    assert_eq!(
+        before,
+        std::fs::read(&db).unwrap(),
+        "the TUI process itself must not write the ledger"
+    );
+    assert!(
+        app.state
+            .operator
+            .status
+            .as_deref()
+            .unwrap_or("")
+            .contains("strategy_a -> Range Mean Reversion"),
+        "{:?}",
+        app.state.operator.status
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn agent_brain_autonomy_toggle_requires_confirmation_and_spawns_set_autonomy_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("audit.sqlite");
+    let state = fixture_state(&db);
+    let record = dir.path().join("args.txt");
+    let script = recording_script(dir.path(), &record, 0);
+    let mut app = App::new(state, Duration::from_millis(1000))
+        .with_operator(Box::new(CliOperator::new(&script, &db)));
+
+    press(&mut app, KeyCode::Char('g'));
+    press(&mut app, KeyCode::Char('e'));
+    assert!(matches!(
+        app.state.operator.prompt,
+        OperatorPrompt::ConfirmSetAutonomy { enabled: true }
+    ));
+    assert!(!record.exists());
+
+    press(&mut app, KeyCode::Char('y'));
+    let args = recorded_lines(&record);
+    assert_eq!(
+        args,
+        vec![
+            "set-autonomy".to_owned(),
+            format!("--db={}", db.display()),
+            "--enabled=true".to_owned(),
+        ]
+    );
+}

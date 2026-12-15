@@ -666,6 +666,9 @@ async fn health_advertises_telemetry_and_serves_telemetry_json_on_loopback() {
             }],
             candles_h1: Vec::new(),
         }],
+        active_strategies: Vec::new(),
+        strategy_library: Vec::new(),
+        agent_brain: None,
     });
 
     let cfg = ObservabilityConfig {

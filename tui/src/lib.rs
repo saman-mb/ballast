@@ -18,6 +18,7 @@ pub mod state;
 pub mod theme;
 
 pub use app::{App, RestoreGuard};
+pub use chart::{ChartIndicators, IndicatorKind};
 pub use dashboard::{AccountSummary, EquityCurve};
 pub use health::{parse_health_json, HealthReport, HealthStatus, HealthUrl};
 pub use ledger::{
@@ -26,8 +27,9 @@ pub use ledger::{
 };
 pub use operator::{
     CliOperator, OperatorAction, OperatorPrompt, OperatorRequest, OperatorRunner, OperatorUi,
+    SetStrategyRequest,
 };
 pub use regime::RegimeState;
-pub use render::{render_plain, render_ui};
-pub use state::{FeedState, PollOutcome, ViewState};
+pub use render::{render_plain, render_ui, render_ui_with_layout, ClickAction, LayoutMap};
+pub use state::{ActiveView, ChartTimeframe, FeedState, PollOutcome, ViewState};
 pub use theme::{ColorDepth, Theme, Tone};

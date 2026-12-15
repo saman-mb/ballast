@@ -4,8 +4,11 @@
 //! `validate_signal` and `RiskManager` (cost gate + `assess`) before reaching
 //! [`PaperFillBroker`].
 
+pub mod ema_momentum;
+pub mod library;
 pub mod range_mean_reversion;
 pub mod trend_breakout;
+pub mod volatility_squeeze;
 
 use crate::audit::{AuditEvent, MemoryAuditLog};
 use crate::broker::{Broker, OrderRequest, OrderType, TimeInForce};

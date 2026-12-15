@@ -13,7 +13,8 @@ use ballast_engine::live::{
 };
 use ballast_engine::report::{compute_report, render_markdown};
 use ballast_engine::runtime::{
-    cli_clear, cli_halt, cli_status, run_daemon_until_shutdown, DaemonConfig,
+    cli_clear, cli_halt, cli_list_strategies, cli_set_autonomy, cli_set_strategy, cli_status,
+    run_daemon_until_shutdown, DaemonConfig,
 };
 use ballast_engine::PaperLedger;
 use clap::{Parser, Subcommand};
@@ -77,6 +78,24 @@ enum Command {
         db: PathBuf,
         #[arg(long)]
         reason: String,
+    },
+    /// List all built-in strategies in the strategy library.
+    Strategies,
+    /// Assign a strategy from the library to an account slot (hot-swaps live).
+    SetStrategy {
+        #[arg(long, default_value = "data/ballast.sqlite")]
+        db: PathBuf,
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        strategy: String,
+    },
+    /// Enable or disable autonomous agent strategy steering.
+    SetAutonomy {
+        #[arg(long, default_value = "data/ballast.sqlite")]
+        db: PathBuf,
+        #[arg(long, action = clap::ArgAction::Set)]
+        enabled: bool,
     },
     /// Probe the configured OpenAI-compatible meta-filter endpoint.
     CheckAgent {
@@ -239,6 +258,27 @@ async fn main() {
                 std::process::exit(1);
             }
         }
+        Command::Strategies => {
+            print!("{}", cli_list_strategies());
+        }
+        Command::SetStrategy {
+            db,
+            account,
+            strategy,
+        } => match cli_set_strategy(&db, &account, &strategy) {
+            Ok(msg) => println!("{msg}"),
+            Err(err) => {
+                eprintln!("set-strategy error: {err}");
+                std::process::exit(1);
+            }
+        },
+        Command::SetAutonomy { db, enabled } => match cli_set_autonomy(&db, enabled) {
+            Ok(msg) => println!("{msg}"),
+            Err(err) => {
+                eprintln!("set-autonomy error: {err}");
+                std::process::exit(1);
+            }
+        },
         Command::CheckAgent { config, probe } => {
             let cfg = match load_agent_config_yaml(&config) {
                 Ok(c) => c,

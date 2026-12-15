@@ -1,10 +1,12 @@
 //! TUI frame rendering and the plain-text status dump.
 
-use crate::chart::{render_candlestick_lines, render_equity_chart_lines};
+use crate::chart::{
+    render_candlestick_lines, render_equity_chart_lines, render_full_chart, IndicatorKind,
+};
 use crate::dashboard::{self, sparkline_glyphs};
 use crate::operator::{OperatorPrompt, OperatorUi};
 use crate::regime::RegimeState;
-use crate::state::{ChartTimeframe, ViewState};
+use crate::state::{ActiveView, ChartTimeframe, ViewState};
 use crate::theme::{ColorDepth, Theme, Tone};
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -21,12 +23,82 @@ const MAX_FILL_ROWS: usize = 4;
 const MAX_ORDER_ROWS: usize = 4;
 const MAX_AUDIT_ROWS: usize = 6;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClickAction {
+    SwitchView(ActiveView),
+    SelectSymbol(usize),
+    SetTimeframe(ChartTimeframe),
+    ToggleIndicator(IndicatorKind),
+    ChartPlotArea { inner: Rect },
+    SelectStrategy(usize),
+    ArmAssignStrategy(&'static str),
+    SelectDecision(usize),
+    ArmToggleAutonomy(bool),
+    ArmHalt,
+    ArmClear,
+    ConfirmPrompt,
+    CancelPrompt,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct LayoutMap {
+    pub regions: Vec<(Rect, ClickAction)>,
+    pub markets_area: Option<Rect>,
+    pub strategy_area: Option<Rect>,
+    pub news_area: Option<Rect>,
+    pub decisions_area: Option<Rect>,
+    pub chart_plot_area: Option<Rect>,
+}
+
+impl LayoutMap {
+    pub fn push(&mut self, rect: Rect, action: ClickAction) {
+        if rect.width > 0 && rect.height > 0 {
+            self.regions.push((rect, action));
+        }
+    }
+
+    #[must_use]
+    pub fn hit_test(&self, col: u16, row: u16) -> Option<&ClickAction> {
+        self.regions.iter().rev().find_map(|(r, act)| {
+            if col >= r.x
+                && col < r.x.saturating_add(r.width)
+                && row >= r.y
+                && row < r.y.saturating_add(r.height)
+            {
+                Some(act)
+            } else {
+                None
+            }
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PanelTag {
+    None,
+    Markets,
+    Candles,
+    ActiveStrategies,
+    AgentSummary,
+    StrategyList,
+    ActiveSlots,
+}
+
 struct Panel {
     title: String,
     lines: Vec<Line<'static>>,
+    tag: PanelTag,
 }
 
 impl Panel {
+    fn plain(title: impl Into<String>, lines: Vec<Line<'static>>) -> Self {
+        Self {
+            title: title.into(),
+            lines,
+            tag: PanelTag::None,
+        }
+    }
+
     fn desired_height(&self) -> u16 {
         u16::try_from(self.lines.len())
             .unwrap_or(u16::MAX)
@@ -36,9 +108,15 @@ impl Panel {
 
 /// Render the alternate-screen shell into the current frame.
 pub fn render_ui(frame: &mut Frame, state: &ViewState, theme: &Theme) {
+    let _ = render_ui_with_layout(frame, state, theme);
+}
+
+/// Render the alternate-screen shell and return clickable regions for mouse handling.
+pub fn render_ui_with_layout(frame: &mut Frame, state: &ViewState, theme: &Theme) -> LayoutMap {
+    let mut layout = LayoutMap::default();
     let area = frame.area();
     if area.width == 0 || area.height == 0 {
-        return;
+        return layout;
     }
 
     // Paint the deep abyssal navy canvas across the full viewport.
@@ -55,31 +133,49 @@ pub fn render_ui(frame: &mut Frame, state: &ViewState, theme: &Theme) {
         Rect::new(area.x, area.y, area.width, header_height),
         state,
         theme,
+        &mut layout,
     );
 
     if body_height > 0 {
         let body = Rect::new(area.x, area.y + header_height, area.width, body_height);
-        if area.width >= TWO_COLUMN_MIN_WIDTH {
-            let left_width = area.width / 2;
-            let right_width = area.width - left_width;
-            let left = build_left_panels(state, theme, display_width(left_width));
-            let right = build_right_panels(state, theme, display_width(right_width));
-            render_column(
-                frame,
-                Rect::new(body.x, body.y, left_width, body.height),
-                &left,
-                theme,
-            );
-            render_column(
-                frame,
-                Rect::new(body.x + left_width, body.y, right_width, body.height),
-                &right,
-                theme,
-            );
-        } else {
-            let mut panels = build_left_panels(state, theme, display_width(area.width));
-            panels.extend(build_right_panels(state, theme, display_width(area.width)));
-            render_column(frame, body, &panels, theme);
+        match state.active_view {
+            ActiveView::FullscreenChart => {
+                render_fullscreen_chart_body(frame, body, state, theme, &mut layout);
+            }
+            ActiveView::StrategyLibrary => {
+                render_strategy_library_body(frame, body, state, theme, &mut layout);
+            }
+            ActiveView::AgentBrain => {
+                render_agent_brain_body(frame, body, state, theme, &mut layout);
+            }
+            ActiveView::Dashboard => {
+                if area.width >= TWO_COLUMN_MIN_WIDTH {
+                    let left_width = area.width / 2;
+                    let right_width = area.width - left_width;
+                    let left = build_left_panels(state, theme, display_width(left_width));
+                    let right = build_right_panels(state, theme, display_width(right_width));
+                    render_column(
+                        frame,
+                        Rect::new(body.x, body.y, left_width, body.height),
+                        &left,
+                        theme,
+                        state,
+                        &mut layout,
+                    );
+                    render_column(
+                        frame,
+                        Rect::new(body.x + left_width, body.y, right_width, body.height),
+                        &right,
+                        theme,
+                        state,
+                        &mut layout,
+                    );
+                } else {
+                    let mut panels = build_left_panels(state, theme, display_width(area.width));
+                    panels.extend(build_right_panels(state, theme, display_width(area.width)));
+                    render_column(frame, body, &panels, theme, state, &mut layout);
+                }
+            }
         }
     }
 
@@ -93,9 +189,12 @@ pub fn render_ui(frame: &mut Frame, state: &ViewState, theme: &Theme) {
                 footer_height,
             ),
             &state.operator,
+            state.active_view,
             theme,
+            &mut layout,
         );
     }
+    layout
 }
 
 fn display_width(panel_width: u16) -> usize {
@@ -113,6 +212,7 @@ fn build_left_panels(state: &ViewState, theme: &Theme, width: usize) -> Vec<Pane
         kill_switch_panel(state, theme, width),
         market_panel,
         accounts_panel(state, theme, width),
+        active_strategies_panel(state, theme, width),
     ]
 }
 
@@ -120,6 +220,7 @@ fn build_right_panels(state: &ViewState, theme: &Theme, width: usize) -> Vec<Pan
     let mut panels = Vec::new();
     if state.telemetry.is_some() {
         panels.push(chart_panel(state, theme, width));
+        panels.push(agent_summary_panel(state, theme, width));
     }
     panels.push(positions_panel(state, theme, width));
     panels.push(working_orders_panel(state, theme, width));
@@ -167,7 +268,13 @@ fn pixel_badge_lines(theme: &Theme) -> Vec<Line<'static>> {
     out
 }
 
-fn render_header(frame: &mut Frame, area: Rect, state: &ViewState, theme: &Theme) {
+fn render_header(
+    frame: &mut Frame,
+    area: Rect,
+    state: &ViewState,
+    theme: &Theme,
+    layout: &mut LayoutMap,
+) {
     let scope = state
         .selected_account
         .clone()
@@ -211,6 +318,36 @@ fn render_header(frame: &mut Frame, area: Rect, state: &ViewState, theme: &Theme
         ));
     }
 
+    // Clickable navigation tabs on row 0 (right side).
+    let tabs = [
+        (" 1 Dashboard ", ActiveView::Dashboard),
+        (" 2 Chart ", ActiveView::FullscreenChart),
+        (" 3 Strategies ", ActiveView::StrategyLibrary),
+        (" 4 Agent ", ActiveView::AgentBrain),
+    ];
+    let used_row0: usize = row0.iter().map(|s| s.content.chars().count()).sum();
+    let tabs_len: usize = tabs.iter().map(|(l, _)| l.chars().count() + 1).sum();
+    if usize::from(text_w) >= used_row0 + tabs_len + 2 {
+        let spacer = usize::from(text_w) - used_row0 - tabs_len;
+        row0.push(Span::raw(" ".repeat(spacer)));
+        let mut cur_x = text_x.saturating_add(u16::try_from(used_row0 + spacer).unwrap_or(0));
+        for (label, view) in tabs {
+            let w = u16::try_from(label.chars().count()).unwrap_or(0);
+            let style = if state.active_view == view {
+                theme.pill(Tone::Accent)
+            } else {
+                theme.style(Tone::Muted)
+            };
+            row0.push(Span::styled(label, style));
+            row0.push(Span::raw(" "));
+            layout.push(
+                Rect::new(cur_x, area.y, w, 1),
+                ClickAction::SwitchView(view),
+            );
+            cur_x = cur_x.saturating_add(w + 1);
+        }
+    }
+
     let ks_tone = if state.kill_switch_engaged {
         Tone::Danger
     } else {
@@ -221,7 +358,7 @@ fn render_header(frame: &mut Frame, area: Rect, state: &ViewState, theme: &Theme
         crate::state::FeedState::Stale(_) => Tone::Danger,
         crate::state::FeedState::Unknown(_) => Tone::Warn,
     };
-    let row1 = vec![
+    let mut row1 = vec![
         Span::styled(format!("account: {scope}"), theme.style(Tone::Muted)),
         Span::raw("  "),
         Span::styled(
@@ -234,6 +371,22 @@ fn render_header(frame: &mut Frame, area: Rect, state: &ViewState, theme: &Theme
             theme.pill(ks_tone),
         ),
     ];
+    if let Some(brain) = state.agent_brain() {
+        row1.push(Span::raw(" "));
+        let (lbl, tone) = if brain.auto_steer_enabled {
+            (" Agent: AUTO ", Tone::Ok)
+        } else {
+            (" Agent: ADVISORY ", Tone::Warn)
+        };
+        let used: usize = row1.iter().map(|s| s.content.chars().count()).sum();
+        let pill_w = u16::try_from(lbl.chars().count()).unwrap_or(0);
+        let pill_x = text_x.saturating_add(u16::try_from(used).unwrap_or(0));
+        row1.push(Span::styled(lbl, theme.pill(tone)));
+        layout.push(
+            Rect::new(pill_x, area.y + 1, pill_w, 1),
+            ClickAction::SwitchView(ActiveView::AgentBrain),
+        );
+    }
 
     let rule = "─".repeat(usize::from(text_w));
     let header_lines = vec![
@@ -247,7 +400,14 @@ fn render_header(frame: &mut Frame, area: Rect, state: &ViewState, theme: &Theme
     );
 }
 
-fn render_column(frame: &mut Frame, area: Rect, panels: &[Panel], theme: &Theme) {
+fn render_column(
+    frame: &mut Frame,
+    area: Rect,
+    panels: &[Panel],
+    theme: &Theme,
+    state: &ViewState,
+    layout: &mut LayoutMap,
+) {
     let mut y = area.y;
     let bottom = area.y.saturating_add(area.height);
     for panel in panels {
@@ -264,6 +424,63 @@ fn render_column(frame: &mut Frame, area: Rect, panels: &[Panel], theme: &Theme)
             Paragraph::new(panel.lines.clone()).block(panel_block(&panel.title, theme)),
             rect,
         );
+        match panel.tag {
+            PanelTag::Markets => {
+                layout.markets_area = Some(rect);
+                let count = state.telemetry.as_ref().map_or(0, |t| t.markets.len());
+                for idx in 0..count {
+                    let row_y = rect.y + 2 + u16::try_from(idx).unwrap_or(u16::MAX);
+                    if row_y < rect.y + height.saturating_sub(1) {
+                        layout.push(
+                            Rect::new(rect.x + 1, row_y, rect.width.saturating_sub(2), 1),
+                            ClickAction::SelectSymbol(idx),
+                        );
+                    }
+                }
+            }
+            PanelTag::Candles => {
+                layout.push(
+                    Rect::new(rect.x + 1, rect.y, rect.width.saturating_sub(2), 1),
+                    ClickAction::SwitchView(ActiveView::FullscreenChart),
+                );
+            }
+            PanelTag::ActiveStrategies => {
+                layout.push(rect, ClickAction::SwitchView(ActiveView::StrategyLibrary));
+            }
+            PanelTag::AgentSummary => {
+                layout.push(rect, ClickAction::SwitchView(ActiveView::AgentBrain));
+            }
+            PanelTag::StrategyList => {
+                layout.strategy_area = Some(rect);
+                let count = state.strategy_library().len();
+                for idx in 0..count {
+                    let row_y = rect.y + 1 + u16::try_from(idx).unwrap_or(u16::MAX);
+                    if row_y < rect.y + height.saturating_sub(1) {
+                        layout.push(
+                            Rect::new(rect.x + 1, row_y, rect.width.saturating_sub(2), 1),
+                            ClickAction::SelectStrategy(idx),
+                        );
+                    }
+                }
+            }
+            PanelTag::ActiveSlots => {
+                let r1 = rect.y + 1;
+                let r2 = rect.y + 2;
+                if r1 < rect.y + height.saturating_sub(1) {
+                    layout.push(
+                        Rect::new(rect.x + 1, r1, rect.width.saturating_sub(2), 1),
+                        ClickAction::ArmAssignStrategy("strategy_a"),
+                    );
+                }
+                if r2 < rect.y + height.saturating_sub(1) {
+                    layout.push(
+                        Rect::new(rect.x + 1, r2, rect.width.saturating_sub(2), 1),
+                        ClickAction::ArmAssignStrategy("strategy_b"),
+                    );
+                }
+            }
+            PanelTag::None => {}
+        }
         y = y.saturating_add(height);
     }
 }
@@ -278,7 +495,14 @@ fn panel_block<'a>(title: &'a str, theme: &Theme) -> Block<'a> {
         .border_style(theme.border_style())
 }
 
-fn render_footer(frame: &mut Frame, area: Rect, operator: &OperatorUi, theme: &Theme) {
+fn render_footer(
+    frame: &mut Frame,
+    area: Rect,
+    operator: &OperatorUi,
+    active_view: ActiveView,
+    theme: &Theme,
+    layout: &mut LayoutMap,
+) {
     let mut lines: Vec<Line<'static>> = Vec::new();
     if let Some(err) = &operator.error {
         lines.push(Line::from(Span::styled(
@@ -307,6 +531,56 @@ fn render_footer(frame: &mut Frame, area: Rect, operator: &OperatorUi, theme: &T
                 theme.style(Tone::Text),
             ),
         ])),
+        OperatorPrompt::ConfirmSetStrategy {
+            account,
+            strategy_name,
+            ..
+        } => {
+            let slot = if account == "strategy_a" {
+                "Slot A (strategy_a)"
+            } else {
+                "Slot B (strategy_b)"
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("Assign {strategy_name} to {slot}? "),
+                    theme.bold(Tone::Warn),
+                ),
+                Span::styled(
+                    "y=confirm  n/Esc=cancel".to_owned(),
+                    theme.style(Tone::Text),
+                ),
+            ]));
+        }
+        OperatorPrompt::ConfirmSetAutonomy { enabled } => {
+            let msg = if *enabled {
+                "Enable autonomous strategy steering? "
+            } else {
+                "Pause autonomous steering (advisory only)? "
+            };
+            lines.push(Line::from(vec![
+                Span::styled(msg, theme.bold(Tone::Warn)),
+                Span::styled("y=confirm  n/Esc=cancel", theme.style(Tone::Text)),
+            ]));
+        }
+    }
+    if operator.is_prompting() {
+        let prompt_y = area.y + u16::from(!operator.error.is_none());
+        if prompt_y < area.y + area.height {
+            layout.push(
+                Rect::new(area.x, prompt_y, area.width / 2, 1),
+                ClickAction::ConfirmPrompt,
+            );
+            layout.push(
+                Rect::new(
+                    area.x + area.width / 2,
+                    prompt_y,
+                    area.width - area.width / 2,
+                    1,
+                ),
+                ClickAction::CancelPrompt,
+            );
+        }
     }
     if let Some(status) = &operator.status {
         lines.push(Line::from(Span::styled(
@@ -315,10 +589,21 @@ fn render_footer(frame: &mut Frame, area: Rect, operator: &OperatorUi, theme: &T
         )));
     }
     if lines.is_empty() || !operator.is_prompting() {
-        lines.push(Line::from(Span::styled(
-            "Up/Down pair | t 5m/1h | Left/Right account | h halt | c clear | q quit",
-            theme.style(Tone::Muted),
-        )));
+        let hint = match active_view {
+            ActiveView::Dashboard => {
+                "Click or Up/Down pair | f full chart | t tf | s strategies | g agent | h halt | c clear | q quit"
+            }
+            ActiveView::FullscreenChart => {
+                "Click/1-7 overlays | t tf | Up/Down pair | [/] cursor | +/- zoom | f/Esc back | q quit"
+            }
+            ActiveView::StrategyLibrary => {
+                "Click or Up/Down browse | a assign Slot A | b assign Slot B | s/Esc back | h halt | q quit"
+            }
+            ActiveView::AgentBrain => {
+                "Click/Up/Down decisions | n/p news | e toggle Auto-Steer | g/Esc back | h halt | q quit"
+            }
+        };
+        lines.push(Line::from(Span::styled(hint, theme.style(Tone::Muted))));
     }
     lines.truncate(usize::from(area.height));
     frame.render_widget(Paragraph::new(lines), area);
@@ -416,6 +701,7 @@ fn status_panel(state: &ViewState, theme: &Theme, width: usize) -> Panel {
     Panel {
         title: "status".to_owned(),
         lines,
+        tag: PanelTag::None,
     }
 }
 
@@ -448,6 +734,7 @@ fn kill_switch_panel(state: &ViewState, theme: &Theme, width: usize) -> Panel {
     Panel {
         title: "kill switch".to_owned(),
         lines,
+        tag: PanelTag::None,
     }
 }
 
@@ -560,6 +847,672 @@ fn accounts_panel(state: &ViewState, theme: &Theme, width: usize) -> Panel {
     Panel {
         title: "accounts & pnl".to_owned(),
         lines,
+        tag: PanelTag::None,
+    }
+}
+
+fn active_strategies_panel(state: &ViewState, theme: &Theme, width: usize) -> Panel {
+    let active = state.active_strategies();
+    let mut lines = Vec::new();
+    for s in active {
+        let slot = if s.account_id == "strategy_a" {
+            "A"
+        } else if s.account_id == "strategy_b" {
+            "B"
+        } else {
+            "?"
+        };
+        let regime_tone = if s.regime_requirement.contains("None") {
+            Tone::Muted
+        } else if s.regime_requirement.contains("Trend") {
+            Tone::Ok
+        } else {
+            Tone::Warn
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!("[{slot}] "), theme.bold(Tone::Accent)),
+            Span::styled(format!("{}  ", s.name), theme.bold(Tone::Text)),
+            Span::styled(
+                format!("({} · {})", s.timeframe, s.regime_requirement),
+                theme.style(regime_tone),
+            ),
+        ]));
+        if !s.tagline.is_empty() {
+            push_wrapped(
+                &mut lines,
+                &format!("    {}", s.tagline),
+                width,
+                Tone::Muted,
+                theme,
+            );
+        }
+    }
+    Panel {
+        title: "active strategies  [s: library]".to_owned(),
+        lines,
+        tag: PanelTag::ActiveStrategies,
+    }
+}
+
+fn agent_summary_panel(state: &ViewState, theme: &Theme, width: usize) -> Panel {
+    let mut lines = Vec::new();
+    if let Some(brain) = state.agent_brain() {
+        let (mode_lbl, mode_tone) = if brain.auto_steer_enabled {
+            ("AUTONOMOUS", Tone::Ok)
+        } else {
+            ("ADVISORY", Tone::Warn)
+        };
+        let fng = brain.fear_greed.as_ref().map_or_else(
+            || "F&G -".to_owned(),
+            |f| format!("F&G {}/100 ({})", f.value, f.classification),
+        );
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {mode_lbl} "), theme.pill(mode_tone)),
+            Span::raw("  "),
+            Span::styled(
+                format!("News: {}  ", brain.news_bias),
+                theme.bold(Tone::Text),
+            ),
+            Span::styled(fng, theme.style(Tone::Muted)),
+        ]));
+        if let Some(dec) = &brain.latest_decision {
+            push_wrapped(&mut lines, &dec.summary, width, Tone::Text, theme);
+            push_wrapped(
+                &mut lines,
+                &format!(
+                    "Action: {}  ({} headlines)",
+                    dec.action_taken,
+                    brain.headlines.len()
+                ),
+                width,
+                Tone::Muted,
+                theme,
+            );
+        }
+    } else {
+        lines.push(Line::from(Span::styled(
+            "Agent Brain initializing...",
+            theme.style(Tone::Muted),
+        )));
+    }
+    Panel {
+        title: "agent brain  [g: view news & reasoning]".to_owned(),
+        lines,
+        tag: PanelTag::AgentSummary,
+    }
+}
+
+fn render_fullscreen_chart_body(
+    frame: &mut Frame,
+    body: Rect,
+    state: &ViewState,
+    theme: &Theme,
+    layout: &mut LayoutMap,
+) {
+    if body.height < 10 || body.width < 30 {
+        return;
+    }
+
+    let mut row0_spans = Vec::new();
+    let mut cur_x = body.x;
+    if let Some(t) = &state.telemetry {
+        for (idx, m) in t.markets.iter().enumerate() {
+            let lbl = format!(" {} ", m.symbol);
+            let w = u16::try_from(lbl.chars().count()).unwrap_or(0);
+            let style = if idx == state.selected_symbol_idx {
+                theme.pill(Tone::Accent)
+            } else {
+                theme.style(Tone::Muted)
+            };
+            row0_spans.push(Span::styled(lbl, style));
+            row0_spans.push(Span::raw(" "));
+            layout.push(
+                Rect::new(cur_x, body.y, w, 1),
+                ClickAction::SelectSymbol(idx),
+            );
+            cur_x = cur_x.saturating_add(w + 1);
+        }
+    }
+    row0_spans.push(Span::styled("│ ", theme.border_style()));
+    cur_x = cur_x.saturating_add(2);
+
+    for tf in ChartTimeframe::all() {
+        let lbl = format!(" {} ", tf.label());
+        let w = u16::try_from(lbl.chars().count()).unwrap_or(0);
+        let style = if state.chart_timeframe == tf {
+            theme.pill(Tone::Ok)
+        } else {
+            theme.style(Tone::Muted)
+        };
+        row0_spans.push(Span::styled(lbl, style));
+        row0_spans.push(Span::raw(" "));
+        layout.push(
+            Rect::new(cur_x, body.y, w, 1),
+            ClickAction::SetTimeframe(tf),
+        );
+        cur_x = cur_x.saturating_add(w + 1);
+    }
+
+    let back_lbl = " [Back] ";
+    let back_w = u16::try_from(back_lbl.chars().count()).unwrap_or(0);
+    if body.width > cur_x.saturating_sub(body.x) + back_w + 1 {
+        row0_spans.push(Span::styled(back_lbl, theme.bold(Tone::Accent)));
+        layout.push(
+            Rect::new(cur_x, body.y, back_w, 1),
+            ClickAction::SwitchView(ActiveView::Dashboard),
+        );
+    }
+
+    let ind = state.chart_indicators;
+    let chips = [
+        (" 1 EMA ", ind.ema_9_21, IndicatorKind::Ema),
+        (" 2 SMA ", ind.sma_20, IndicatorKind::Sma),
+        (" 3 BB ", ind.bollinger, IndicatorKind::Bollinger),
+        (" 4 DC ", ind.donchian, IndicatorKind::Donchian),
+        (" 5 VOL ", ind.volume, IndicatorKind::Volume),
+        (" 6 RSI ", ind.rsi, IndicatorKind::Rsi),
+        (" 7 MACD ", ind.macd, IndicatorKind::Macd),
+    ];
+    let mut row1_spans = Vec::new();
+    let mut cx1 = body.x;
+    for (lbl, enabled, kind) in chips {
+        let w = u16::try_from(lbl.chars().count()).unwrap_or(0);
+        let style = if enabled {
+            theme.pill(Tone::Accent)
+        } else {
+            theme.style(Tone::Muted)
+        };
+        row1_spans.push(Span::styled(lbl, style));
+        row1_spans.push(Span::raw(" "));
+        layout.push(
+            Rect::new(cx1, body.y + 1, w, 1),
+            ClickAction::ToggleIndicator(kind),
+        );
+        cx1 = cx1.saturating_add(w + 1);
+    }
+    row1_spans.push(Span::styled(
+        format!("  zoom: {} bars", state.chart_zoom_bars),
+        theme.style(Tone::Muted),
+    ));
+
+    frame.render_widget(
+        Paragraph::new(vec![Line::from(row0_spans), Line::from(row1_spans)]),
+        Rect::new(body.x, body.y, body.width, 2),
+    );
+
+    let chart_rect = Rect::new(
+        body.x,
+        body.y + 2,
+        body.width,
+        body.height.saturating_sub(2),
+    );
+    let inner_w = display_width(chart_rect.width);
+    let inner_h = usize::from(chart_rect.height.saturating_sub(4)).max(8);
+    let candles = state.active_candles();
+    let rendered = render_full_chart(
+        &candles,
+        inner_w,
+        inner_h,
+        state.chart_indicators,
+        state.chart_zoom_bars,
+        state.chart_cursor_col,
+        theme,
+    );
+
+    let mut panel_lines = Vec::with_capacity(rendered.lines.len() + 2);
+    panel_lines.push(Line::from(Span::styled(
+        rendered.inspected_summary,
+        theme.bold(Tone::Text),
+    )));
+    if !rendered.indicator_readout.is_empty() {
+        panel_lines.push(Line::from(Span::styled(
+            rendered.indicator_readout,
+            theme.style(Tone::Accent),
+        )));
+    }
+    panel_lines.extend(rendered.lines);
+
+    let sym = state
+        .selected_market()
+        .map_or("Market", |m| m.symbol.as_str());
+    let title = format!(
+        "{sym} {} ({} bars)  —  click/hover crosshair, scroll zoom",
+        state.chart_timeframe.label(),
+        candles.len()
+    );
+    frame.render_widget(
+        Paragraph::new(panel_lines).block(panel_block(&title, theme)),
+        chart_rect,
+    );
+    let plot_inner = Rect::new(
+        chart_rect.x + 1,
+        chart_rect.y + 3,
+        chart_rect.width.saturating_sub(2),
+        chart_rect.height.saturating_sub(4),
+    );
+    layout.chart_plot_area = Some(plot_inner);
+    layout.push(plot_inner, ClickAction::ChartPlotArea { inner: plot_inner });
+}
+
+fn render_agent_brain_body(
+    frame: &mut Frame,
+    body: Rect,
+    state: &ViewState,
+    theme: &Theme,
+    layout: &mut LayoutMap,
+) {
+    if body.height < 8 || body.width < 30 {
+        return;
+    }
+
+    let brain = state.agent_brain();
+    let auto_enabled = brain.is_some_and(|b| b.auto_steer_enabled);
+    let (mode_lbl, mode_tone) = if auto_enabled {
+        (" AUTONOMOUS STEERING: ON ", Tone::Ok)
+    } else {
+        (" AUTONOMOUS STEERING: OFF (ADVISORY) ", Tone::Warn)
+    };
+    let toggle_lbl = if auto_enabled {
+        " [Pause Auto-Steer] "
+    } else {
+        " [Enable Auto-Steer] "
+    };
+    let toggle_w = u16::try_from(toggle_lbl.chars().count()).unwrap_or(0);
+    let mut bar_spans = vec![
+        Span::styled(mode_lbl, theme.pill(mode_tone)),
+        Span::raw("  "),
+    ];
+    let toggle_x = body.x + u16::try_from(mode_lbl.chars().count() + 2).unwrap_or(0);
+    bar_spans.push(Span::styled(toggle_lbl, theme.bold(Tone::Accent)));
+    layout.push(
+        Rect::new(toggle_x, body.y, toggle_w, 1),
+        ClickAction::ArmToggleAutonomy(!auto_enabled),
+    );
+    if let Some(b) = brain {
+        if let Some(fg) = &b.fear_greed {
+            bar_spans.push(Span::raw("  "));
+            let fg_tone = if fg.value <= 25 {
+                Tone::Danger
+            } else if fg.value >= 65 {
+                Tone::Ok
+            } else {
+                Tone::Warn
+            };
+            bar_spans.push(Span::styled(
+                format!(" Fear & Greed: {}/100 ({}) ", fg.value, fg.classification),
+                theme.pill(fg_tone),
+            ));
+        }
+        bar_spans.push(Span::styled(
+            format!("  News Bias: {}  |  {}", b.news_bias, b.analyst_mode),
+            theme.style(Tone::Muted),
+        ));
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(bar_spans)),
+        Rect::new(body.x, body.y, body.width, 1),
+    );
+
+    let main_rect = Rect::new(
+        body.x,
+        body.y + 1,
+        body.width,
+        body.height.saturating_sub(1),
+    );
+    let left_w = if main_rect.width >= TWO_COLUMN_MIN_WIDTH {
+        main_rect.width * 2 / 5
+    } else {
+        main_rect.width
+    };
+    let right_w = main_rect.width.saturating_sub(left_w);
+
+    let news_rect = if main_rect.width >= TWO_COLUMN_MIN_WIDTH {
+        Rect::new(main_rect.x, main_rect.y, left_w, main_rect.height)
+    } else {
+        Rect::new(
+            main_rect.x,
+            main_rect.y,
+            main_rect.width,
+            main_rect.height / 2,
+        )
+    };
+    let mut news_lines = Vec::new();
+    if let Some(b) = brain {
+        if b.headlines.is_empty() {
+            news_lines.push(Line::from(Span::styled(
+                "Fetching CoinDesk & Cointelegraph RSS headlines...",
+                theme.style(Tone::Muted),
+            )));
+        } else {
+            let nw = display_width(news_rect.width);
+            for h in b.headlines.iter().skip(state.news_scroll) {
+                let s_tone = match h.sentiment.as_str() {
+                    "bullish" => Tone::Ok,
+                    "bearish" => Tone::Danger,
+                    _ => Tone::Muted,
+                };
+                let syms = h.symbols.join(",");
+                news_lines.push(Line::from(vec![
+                    Span::styled(format!("[{}] ", h.sentiment), theme.bold(s_tone)),
+                    Span::styled(format!("{} ", h.source), theme.bold(Tone::Accent)),
+                    Span::styled(format!("({syms})"), theme.style(Tone::Muted)),
+                ]));
+                push_wrapped(&mut news_lines, &h.title, nw, Tone::Text, theme);
+            }
+        }
+    } else {
+        news_lines.push(Line::from(Span::styled(
+            "Waiting for Agent Brain telemetry...",
+            theme.style(Tone::Muted),
+        )));
+    }
+    frame.render_widget(
+        Paragraph::new(news_lines).block(panel_block("live market news & intel", theme)),
+        news_rect,
+    );
+    layout.news_area = Some(news_rect);
+
+    let right_rect = if main_rect.width >= TWO_COLUMN_MIN_WIDTH {
+        Rect::new(main_rect.x + left_w, main_rect.y, right_w, main_rect.height)
+    } else {
+        Rect::new(
+            main_rect.x,
+            main_rect.y + news_rect.height,
+            main_rect.width,
+            main_rect.height.saturating_sub(news_rect.height),
+        )
+    };
+    let rw = display_width(right_rect.width);
+    let hist_h = right_rect.height.clamp(5, 10);
+    let detail_h = right_rect.height.saturating_sub(hist_h);
+    let detail_rect = Rect::new(right_rect.x, right_rect.y, right_rect.width, detail_h);
+    let hist_rect = Rect::new(
+        right_rect.x,
+        right_rect.y + detail_h,
+        right_rect.width,
+        hist_h,
+    );
+
+    let mut dec_lines = Vec::new();
+    let selected_dec = brain.and_then(|b| {
+        b.recent_decisions
+            .get(state.selected_decision_idx)
+            .or(b.latest_decision.as_ref())
+    });
+    if let Some(dec) = selected_dec {
+        dec_lines.push(Line::from(vec![
+            Span::styled("Thesis: ", theme.bold(Tone::Accent)),
+            Span::styled(dec.market_bias.clone(), theme.bold(Tone::Text)),
+            Span::styled(
+                format!("  @ {}", dec.timestamp_utc),
+                theme.style(Tone::Muted),
+            ),
+        ]));
+        push_wrapped(&mut dec_lines, &dec.summary, rw, Tone::Text, theme);
+        dec_lines.push(Line::from(""));
+        dec_lines.push(Line::from(Span::styled(
+            "Autonomous Reasoning Trace",
+            theme.bold(Tone::Accent),
+        )));
+        for step in &dec.reasoning_steps {
+            push_wrapped(&mut dec_lines, step, rw, Tone::Text, theme);
+        }
+        dec_lines.push(Line::from(""));
+        dec_lines.push(Line::from(vec![
+            Span::styled("Recommended: ", theme.bold(Tone::Accent)),
+            Span::styled(
+                format!(
+                    "Slot A={}  |  Slot B={}",
+                    dec.recommended_slot_a, dec.recommended_slot_b
+                ),
+                theme.bold(Tone::Ok),
+            ),
+        ]));
+        push_wrapped(
+            &mut dec_lines,
+            &format!("Action Taken: {}", dec.action_taken),
+            rw,
+            Tone::Warn,
+            theme,
+        );
+    } else {
+        dec_lines.push(Line::from(Span::styled(
+            "No agent decision records yet.",
+            theme.style(Tone::Muted),
+        )));
+    }
+    frame.render_widget(
+        Paragraph::new(dec_lines).block(panel_block("autonomous decisioning & steering", theme)),
+        detail_rect,
+    );
+
+    let mut hist_lines = Vec::new();
+    if let Some(b) = brain {
+        for (idx, dec) in b.recent_decisions.iter().enumerate() {
+            let selected = idx == state.selected_decision_idx;
+            let marker = if selected { "> " } else { "  " };
+            let ts = dec.timestamp_utc.get(11..19).unwrap_or(&dec.timestamp_utc);
+            hist_lines.push(Line::from(vec![
+                Span::styled(marker, theme.bold(Tone::Accent)),
+                Span::styled(format!("{ts}  "), theme.style(Tone::Muted)),
+                Span::styled(
+                    dec.action_taken.clone(),
+                    if selected {
+                        theme.surface_highlight()
+                    } else {
+                        theme.style(Tone::Text)
+                    },
+                ),
+            ]));
+            let row_y = hist_rect.y + 1 + u16::try_from(idx).unwrap_or(u16::MAX);
+            if row_y < hist_rect.y + hist_rect.height.saturating_sub(1) {
+                layout.push(
+                    Rect::new(hist_rect.x + 1, row_y, hist_rect.width.saturating_sub(2), 1),
+                    ClickAction::SelectDecision(idx),
+                );
+            }
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(hist_lines).block(panel_block("decision history", theme)),
+        hist_rect,
+    );
+    layout.decisions_area = Some(hist_rect);
+}
+
+fn render_strategy_library_body(
+    frame: &mut Frame,
+    body: Rect,
+    state: &ViewState,
+    theme: &Theme,
+    layout: &mut LayoutMap,
+) {
+    if body.width >= TWO_COLUMN_MIN_WIDTH {
+        let left_width = (body.width * 2 / 5)
+            .max(46)
+            .min(body.width.saturating_sub(30));
+        let right_width = body.width.saturating_sub(left_width);
+        let left_panels = vec![
+            strategy_list_panel(state, theme),
+            active_slots_panel(state, theme, display_width(left_width)),
+        ];
+        let right_panels = vec![strategy_detail_panel(
+            state,
+            theme,
+            display_width(right_width),
+        )];
+        render_column(
+            frame,
+            Rect::new(body.x, body.y, left_width, body.height),
+            &left_panels,
+            theme,
+            state,
+            layout,
+        );
+        render_column(
+            frame,
+            Rect::new(body.x + left_width, body.y, right_width, body.height),
+            &right_panels,
+            theme,
+            state,
+            layout,
+        );
+    } else {
+        let w = display_width(body.width);
+        let panels = vec![
+            strategy_list_panel(state, theme),
+            strategy_detail_panel(state, theme, w),
+            active_slots_panel(state, theme, w),
+        ];
+        render_column(frame, body, &panels, theme, state, layout);
+    }
+}
+
+fn strategy_list_panel(state: &ViewState, theme: &Theme) -> Panel {
+    let lib = state.strategy_library();
+    let mut lines = Vec::new();
+    for (idx, spec) in lib.iter().enumerate() {
+        let selected = idx == state.selected_strategy_idx;
+        let marker = if selected { "> " } else { "  " };
+        let slots = state.slots_for_strategy(&spec.id);
+        let badge = if slots.is_empty() {
+            "    ".to_owned()
+        } else {
+            format!("[{}] ", slots.join(","))
+        };
+        let row_style = if selected {
+            theme.surface_highlight()
+        } else {
+            theme.style(Tone::Text)
+        };
+        let mut spans = vec![
+            Span::styled(marker, theme.bold(Tone::Accent)),
+            Span::styled(
+                badge,
+                if slots.is_empty() {
+                    theme.style(Tone::Muted)
+                } else {
+                    theme.bold(Tone::Ok)
+                },
+            ),
+            Span::styled(format!("{:<21} ", spec.name), row_style),
+            Span::styled(
+                format!("{} · {}", spec.timeframe, spec.regime_requirement),
+                theme.style(Tone::Muted),
+            ),
+        ];
+        if selected {
+            spans.push(Span::raw(" "));
+        }
+        lines.push(Line::from(spans));
+    }
+    Panel {
+        title: "strategy library".to_owned(),
+        lines,
+        tag: PanelTag::StrategyList,
+    }
+}
+
+fn active_slots_panel(state: &ViewState, theme: &Theme, width: usize) -> Panel {
+    let mut lines = Vec::new();
+    for s in state.active_strategies() {
+        let slot = if s.account_id == "strategy_a" {
+            "Slot A"
+        } else {
+            "Slot B"
+        };
+        push_wrapped(
+            &mut lines,
+            &format!("{slot} ({}): {} [{}]", s.account_id, s.name, s.strategy_id),
+            width,
+            Tone::Text,
+            theme,
+        );
+    }
+    push_wrapped(
+        &mut lines,
+        "Press a to assign selected strategy to Slot A, b for Slot B, or s/Esc to return.",
+        width,
+        Tone::Muted,
+        theme,
+    );
+    Panel {
+        title: "active slots  [click slot to assign]".to_owned(),
+        lines,
+        tag: PanelTag::ActiveSlots,
+    }
+}
+
+fn strategy_detail_panel(state: &ViewState, theme: &Theme, width: usize) -> Panel {
+    let Some(spec) = state.selected_strategy() else {
+        return Panel::plain(
+            "how it works",
+            vec![Line::from(Span::styled(
+                "No strategies available",
+                theme.style(Tone::Muted),
+            ))],
+        );
+    };
+    let mut lines = Vec::new();
+    let slots = state.slots_for_strategy(&spec.id);
+    let slot_note = if slots.is_empty() {
+        "Not currently active".to_owned()
+    } else {
+        format!("Active on Slot {}", slots.join(" & "))
+    };
+    lines.push(Line::from(vec![
+        Span::styled(spec.name.clone(), theme.bold(Tone::Accent)),
+        Span::styled(format!("  ({})  ", spec.id), theme.style(Tone::Muted)),
+        Span::styled(
+            format!(" {slot_note} "),
+            if slots.is_empty() {
+                theme.style(Tone::Muted)
+            } else {
+                theme.pill(Tone::Ok)
+            },
+        ),
+    ]));
+    lines.push(Line::from(""));
+
+    let mut add_section = |heading: &str, body: &str, tone: Tone| {
+        lines.push(Line::from(Span::styled(
+            heading.to_owned(),
+            theme.bold(Tone::Accent),
+        )));
+        push_wrapped(&mut lines, body, width, tone, theme);
+        lines.push(Line::from(""));
+    };
+
+    add_section(
+        "Overview",
+        &format!("{} {}", spec.tagline, spec.how_it_works),
+        Tone::Text,
+    );
+    add_section("When it buys", &spec.entry_rules, Tone::Text);
+    add_section("When it exits", &spec.exit_rules, Tone::Text);
+    add_section(
+        "Timeframe, Regime & Order Style",
+        &format!(
+            "Timeframe: {} | Required regime: {} | Order style: {}",
+            spec.timeframe, spec.regime_requirement, spec.order_style
+        ),
+        Tone::Text,
+    );
+    add_section(
+        "Warmup & Parameters",
+        &format!("Warmup: {} | {}", spec.warmup_bars, spec.parameters_summary),
+        Tone::Muted,
+    );
+    add_section(
+        "Risk Guardrails",
+        "Engine risk ceilings (£500/pos, £1,000 gross cap, cost gate, daily loss halt, and kill switch) always override strategy signals.",
+        Tone::Muted,
+    );
+
+    Panel {
+        title: format!("how it works — {}", spec.name),
+        lines,
+        tag: PanelTag::None,
     }
 }
 
@@ -620,23 +1573,21 @@ fn markets_panel(state: &ViewState, theme: &Theme, width: usize) -> Panel {
     Panel {
         title: "markets in scope".to_owned(),
         lines,
+        tag: PanelTag::Markets,
     }
 }
 
 fn chart_panel(state: &ViewState, theme: &Theme, width: usize) -> Panel {
     let Some(market) = state.selected_market() else {
-        return Panel {
-            title: "candles".to_owned(),
-            lines: vec![Line::from(Span::styled(
+        return Panel::plain(
+            "candles",
+            vec![Line::from(Span::styled(
                 "Waiting for candle telemetry from engine",
                 theme.style(Tone::Muted),
             ))],
-        };
+        );
     };
-    let candles = match state.chart_timeframe {
-        ChartTimeframe::M5 => &market.candles_m5,
-        ChartTimeframe::H1 => &market.candles_h1,
-    };
+    let candles = state.active_candles();
     let mut lines = Vec::new();
     let quote_line = format!(
         "Bid {}  Ask {}  Spread {}bp  ADX {}  ATR {}bp  RSI {}",
@@ -655,15 +1606,16 @@ fn chart_panel(state: &ViewState, theme: &Theme, width: usize) -> Panel {
         );
         push_wrapped(&mut lines, &ohlc_line, width, Tone::Text, theme);
     }
-    lines.extend(render_candlestick_lines(candles, width, 11, theme));
+    lines.extend(render_candlestick_lines(&candles, width, 11, theme));
     Panel {
         title: format!(
-            "{} {} ({} bars)",
+            "{} {} ({} bars)  [f: fullscreen]",
             market.symbol,
             state.chart_timeframe.label(),
             candles.len()
         ),
         lines,
+        tag: PanelTag::Candles,
     }
 }
 
@@ -686,6 +1638,7 @@ fn regimes_panel(state: &ViewState, theme: &Theme) -> Panel {
     Panel {
         title: "regimes".to_owned(),
         lines,
+        tag: PanelTag::None,
     }
 }
 
@@ -724,6 +1677,7 @@ fn positions_panel(state: &ViewState, theme: &Theme, width: usize) -> Panel {
     Panel {
         title: "open positions".to_owned(),
         lines,
+        tag: PanelTag::None,
     }
 }
 
@@ -769,6 +1723,7 @@ fn working_orders_panel(state: &ViewState, theme: &Theme, width: usize) -> Panel
     Panel {
         title: "open orders".to_owned(),
         lines,
+        tag: PanelTag::None,
     }
 }
 
@@ -826,6 +1781,7 @@ fn fills_panel(state: &ViewState, theme: &Theme, width: usize) -> Panel {
     Panel {
         title: "fills (UTC, GBP)".to_owned(),
         lines,
+        tag: PanelTag::None,
     }
 }
 
@@ -870,6 +1826,7 @@ fn recent_orders_panel(state: &ViewState, theme: &Theme, width: usize) -> Panel 
     Panel {
         title: "recent orders".to_owned(),
         lines,
+        tag: PanelTag::None,
     }
 }
 
@@ -911,6 +1868,7 @@ fn audit_panel(state: &ViewState, theme: &Theme, width: usize) -> Panel {
     Panel {
         title: "audit log".to_owned(),
         lines,
+        tag: PanelTag::None,
     }
 }
 
@@ -1005,6 +1963,21 @@ pub fn render_plain(state: &ViewState) -> String {
     }
 
     out.push_str(&format!("accounts={}\n", state.accounts_in_scope().len()));
+    for s in state.active_strategies() {
+        if let Some(selected) = &state.selected_account {
+            if &s.account_id != selected {
+                continue;
+            }
+        }
+        out.push_str(&format!(
+            "active_strategy=account={} strategy_id={} name=\"{}\" timeframe=\"{}\" regime=\"{}\"\n",
+            s.account_id,
+            s.strategy_id,
+            escape(&s.name),
+            escape(&s.timeframe),
+            escape(&s.regime_requirement)
+        ));
+    }
     for account in state.accounts_in_scope() {
         out.push_str(&format!(
             "account={} strategy_id={} starting_equity_gbp={} cash_gbp={}\n",

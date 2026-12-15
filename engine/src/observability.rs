@@ -1,15 +1,16 @@
 //! Structured JSON observability, localhost-only health endpoint, and optional webhook.
 
-use crate::domain::FeedStatus;
+use crate::domain::{CandleInterval, FeedStatus, Symbol};
+use crate::indicators::decimal_text;
 use crate::regime::Regime;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{watch, RwLock as AsyncRwLock};
 
 /// Initialize structured JSON tracing (idempotent across tests/restarts).
 pub fn init_json_tracing() {
@@ -78,6 +79,25 @@ pub struct MarketTelemetry {
     pub candles_h1: Vec<TelemetryCandle>,
 }
 
+/// Live active strategy summary for one account slot on `/telemetry`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveStrategyTelemetry {
+    pub account_id: String,
+    pub strategy_id: String,
+    pub name: String,
+    pub timeframe: String,
+    pub regime_requirement: String,
+    pub tagline: String,
+    pub parameters: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CandleQueryResponse {
+    pub symbol: String,
+    pub interval: String,
+    pub candles: Vec<TelemetryCandle>,
+}
+
 /// Read-only loopback telemetry snapshot served on `GET /telemetry`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TelemetrySnapshot {
@@ -85,6 +105,12 @@ pub struct TelemetrySnapshot {
     pub symbols: Vec<String>,
     pub updated_at_utc: String,
     pub markets: Vec<MarketTelemetry>,
+    #[serde(default)]
+    pub active_strategies: Vec<ActiveStrategyTelemetry>,
+    #[serde(default)]
+    pub strategy_library: Vec<crate::strategy::library::StrategySpec>,
+    #[serde(default)]
+    pub agent_brain: Option<crate::agent_brain::AgentBrainSnapshot>,
 }
 
 /// Snapshot of daemon runtime state served by `/health`.
@@ -99,10 +125,14 @@ pub struct HealthSnapshot {
     pub telemetry: Option<TelemetrySnapshot>,
 }
 
+type CandleCache = Arc<AsyncRwLock<HashMap<(String, String), (Instant, Vec<TelemetryCandle>)>>>;
+
 /// Shared mutable health state updated by the daemon and read by `/health`.
 #[derive(Debug, Clone, Default)]
 pub struct HealthState {
     inner: Arc<RwLock<HealthSnapshot>>,
+    live_candle_rest: Arc<RwLock<bool>>,
+    candle_cache: CandleCache,
 }
 
 impl HealthState {
@@ -152,6 +182,13 @@ impl HealthState {
             .telemetry = Some(snapshot);
     }
 
+    pub fn set_live_candle_rest(&self, enabled: bool) {
+        *self
+            .live_candle_rest
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = enabled;
+    }
+
     #[must_use]
     pub fn render_telemetry_body(&self) -> String {
         let s = self.snapshot();
@@ -161,7 +198,10 @@ impl HealthState {
                 "venue": "",
                 "symbols": [],
                 "updated_at_utc": "",
-                "markets": []
+                "markets": [],
+                "active_strategies": [],
+                "strategy_library": [],
+                "agent_brain": null
             })
             .to_string(),
         }
@@ -260,13 +300,17 @@ pub async fn serve_health_endpoint_with_state(
                                 .next()
                                 .and_then(|line| line.split_whitespace().nth(1))
                                 .unwrap_or("/");
-                            let body = if path == "/telemetry" || path.starts_with("/telemetry?") {
-                                health.render_telemetry_body()
+                            let (status_line, body) = if path == "/telemetry"
+                                || path.starts_with("/telemetry?")
+                            {
+                                ("200 OK", health.render_telemetry_body())
+                            } else if path.starts_with("/candles") {
+                                handle_candles_query(&health, path).await
                             } else {
-                                health.render_body()
+                                ("200 OK", health.render_body())
                             };
                             let resp = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
                                 body.len(),
                                 body
                             );
@@ -313,4 +357,114 @@ pub async fn send_alert(
 /// Send an alert only if `alert_webhook_url` is explicitly configured.
 pub async fn maybe_send_alert(cfg: &ObservabilityConfig, message: &str) -> Result<bool, String> {
     send_alert(cfg, "alert", message).await
+}
+
+fn parse_candle_interval_label(raw: &str) -> Option<CandleInterval> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1m" | "m1" => Some(CandleInterval::M1),
+        "5m" | "m5" => Some(CandleInterval::M5),
+        "15m" | "m15" => Some(CandleInterval::M15),
+        "1h" | "h1" => Some(CandleInterval::H1),
+        "4h" | "h4" => Some(CandleInterval::H4),
+        "1d" | "d1" => Some(CandleInterval::D1),
+        _ => None,
+    }
+}
+
+async fn handle_candles_query(health: &HealthState, path: &str) -> (&'static str, String) {
+    let query = path.split_once('?').map_or("", |(_, q)| q);
+    let mut symbol_raw: Option<String> = None;
+    let mut interval_raw: Option<String> = None;
+    for pair in query.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        let decoded = v.replace("%2F", "/").replace("%2f", "/");
+        if k == "symbol" {
+            symbol_raw = Some(decoded);
+        } else if k == "interval" {
+            interval_raw = Some(decoded);
+        }
+    }
+    let Some(sym_str) = symbol_raw else {
+        return (
+            "400 Bad Request",
+            r#"{"error":"missing symbol"}"#.to_owned(),
+        );
+    };
+    let Ok(sym) = Symbol::parse(&sym_str) else {
+        return (
+            "400 Bad Request",
+            r#"{"error":"invalid symbol"}"#.to_owned(),
+        );
+    };
+    let iv_str = interval_raw.unwrap_or_else(|| "5m".to_owned());
+    let Some(iv) = parse_candle_interval_label(&iv_str) else {
+        return (
+            "400 Bad Request",
+            r#"{"error":"invalid interval"}"#.to_owned(),
+        );
+    };
+
+    let cache_key = (sym.as_str().to_owned(), iv_str.clone());
+    {
+        let cache = health.candle_cache.read().await;
+        if let Some((fetched_at, candles)) = cache.get(&cache_key) {
+            if fetched_at.elapsed() < Duration::from_secs(30) {
+                let body = serde_json::to_string(&CandleQueryResponse {
+                    symbol: sym.as_str().to_owned(),
+                    interval: iv_str,
+                    candles: candles.clone(),
+                })
+                .unwrap_or_else(|_| "{}".to_owned());
+                return ("200 OK", body);
+            }
+        }
+    }
+
+    let use_rest = *health
+        .live_candle_rest
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut candles: Vec<TelemetryCandle> = Vec::new();
+    if use_rest {
+        if let Ok(http) = crate::transport::PublicHttpClient::new(5) {
+            let kraken = crate::adapter::kraken::KrakenAdapter::default();
+            if let Ok(bars) = kraken.fetch_ohlc_backfill(&http, &sym, iv, 120).await {
+                candles = bars
+                    .into_iter()
+                    .map(|c| TelemetryCandle {
+                        open_time_utc: c.open_time.to_rfc3339(),
+                        open: decimal_text(c.open),
+                        high: decimal_text(c.high),
+                        low: decimal_text(c.low),
+                        close: decimal_text(c.close),
+                        volume: decimal_text(c.volume),
+                    })
+                    .collect();
+            }
+        }
+    }
+    if candles.is_empty() {
+        let snap = health.snapshot();
+        if let Some(tel) = snap.telemetry {
+            if let Some(mkt) = tel.markets.iter().find(|m| m.symbol == sym.as_str()) {
+                candles = match iv {
+                    CandleInterval::H1 => mkt.candles_h1.clone(),
+                    _ => mkt.candles_m5.clone(),
+                };
+            }
+        }
+    } else {
+        let mut cache = health.candle_cache.write().await;
+        cache.insert(cache_key, (Instant::now(), candles.clone()));
+    }
+
+    let body = serde_json::to_string(&CandleQueryResponse {
+        symbol: sym.as_str().to_owned(),
+        interval: iv_str,
+        candles,
+    })
+    .unwrap_or_else(|_| "{}".to_owned());
+    ("200 OK", body)
 }

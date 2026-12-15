@@ -16,7 +16,7 @@ use crate::strategy::SymbolTradeState;
 use chrono::{DateTime, NaiveDate, Utc};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use rust_decimal::Decimal;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -198,6 +198,53 @@ impl PaperLedger {
             ],
         )?;
         Ok(())
+    }
+
+    /// Persist the active strategy ID for an account slot (and its shadow mirror
+    /// if present).
+    pub fn set_account_strategy(
+        &self,
+        account_id: &str,
+        strategy_id: &str,
+    ) -> Result<(), LedgerError> {
+        let now = chrono::Utc::now().to_rfc3339();
+        let updated = self.conn.execute(
+            "UPDATE paper_accounts SET strategy_id = ?2, updated_at_utc = ?3 WHERE account_id = ?1",
+            params![account_id, strategy_id, now],
+        )?;
+        if updated == 0 {
+            self.ensure_account(account_id, Decimal::new(1000, 0))?;
+            self.conn.execute(
+                "UPDATE paper_accounts SET strategy_id = ?2, updated_at_utc = ?3 WHERE account_id = ?1",
+                params![account_id, strategy_id, now],
+            )?;
+        }
+        let shadow_id = match account_id {
+            "strategy_a" => Some("strategy_a_shadow"),
+            "strategy_b" => Some("strategy_b_shadow"),
+            _ => None,
+        };
+        if let Some(shadow) = shadow_id {
+            self.conn.execute(
+                "UPDATE paper_accounts SET strategy_id = ?2, updated_at_utc = ?3 WHERE account_id = ?1",
+                params![shadow, strategy_id, now],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Load the configured `strategy_id` for each account in `paper_accounts`.
+    pub fn load_account_strategies(&self) -> Result<HashMap<String, String>, LedgerError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT account_id, strategy_id FROM paper_accounts")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (acct, strat) = row?;
+            out.insert(acct, strat);
+        }
+        Ok(out)
     }
 
     pub fn record_kill_switch(

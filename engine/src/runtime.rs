@@ -1,6 +1,10 @@
 //! 24/7 paper-only runtime supervisor, recovery, and graceful shutdown.
 
 use crate::adapter::{AdapterRegistry, MarketDataAdapter};
+use crate::agent_brain::{
+    fetch_public_market_intel, load_autonomy_enabled, save_autonomy_enabled, AgentBrain,
+    FearGreedReading, NewsHeadline,
+};
 use crate::agent_client::{
     estimate_api_cost_gbp, filtered_quantity, FeatureSnapshotV1, OpenAiMetaFilterClient,
     SignalDocumentV1, SpoolQueue,
@@ -20,15 +24,17 @@ use crate::live::{
     engine_preflight, live_routing_disabled_message, startup_kill_switch, LiveVenue,
 };
 use crate::observability::{
-    init_json_tracing, send_alert, serve_health_endpoint_with_state, HealthState, MarketTelemetry,
-    ObservabilityConfig, TelemetryCandle, TelemetrySnapshot,
+    init_json_tracing, send_alert, serve_health_endpoint_with_state, ActiveStrategyTelemetry,
+    HealthState, MarketTelemetry, ObservabilityConfig, TelemetryCandle, TelemetrySnapshot,
 };
 use crate::paper_broker::{PaperFill, PaperFillBroker};
 use crate::regime::{Regime, RegimeRouter};
 use crate::report::{compute_report, render_markdown, DailyDayInput};
 use crate::risk::{Allowlist, DailyControlsConfig, ProfitLockMode, RiskManager, SharedOrderBudget};
-use crate::strategy::range_mean_reversion::RangeMeanReversionStrategy;
-use crate::strategy::trend_breakout::TrendBreakoutStrategy;
+use crate::strategy::library::{
+    build_strategy, default_strategy_for_account, normalize_strategy_id, resolve_strategy_spec,
+    strategy_catalog,
+};
 use crate::strategy::{
     route_intent_to_paper_broker, strategy_configured_event, CandleAggregator, ClosedCandle,
     Intent, IntentKind, Strategy,
@@ -204,6 +210,54 @@ pub fn cli_clear(db_path: &Path, reason: &str) -> Result<(), String> {
     ledger.clear_error_halts().map_err(|e| e.to_string())
 }
 
+/// Operator CLI: `set-strategy --account <strategy_a|strategy_b> --strategy <id>`.
+pub fn cli_set_strategy(db_path: &Path, account: &str, strategy: &str) -> Result<String, String> {
+    if !crate::strategy::library::ASSIGNABLE_ACCOUNTS.contains(&account) {
+        return Err(format!(
+            "unsupported account {account:?}; expected one of {}",
+            crate::strategy::library::ASSIGNABLE_ACCOUNTS.join(", ")
+        ));
+    }
+    let spec = crate::strategy::library::resolve_strategy_spec(strategy).ok_or_else(|| {
+        let valid: Vec<String> = crate::strategy::library::strategy_catalog()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        format!(
+            "unknown strategy {strategy:?}; expected one of: {}",
+            valid.join(", ")
+        )
+    })?;
+    let ledger = PaperLedger::open(db_path).map_err(|e| e.to_string())?;
+    ledger
+        .set_account_strategy(account, &spec.id)
+        .map_err(|e| e.to_string())?;
+    Ok(format!("{account} set to {} ({})", spec.name, spec.id))
+}
+
+/// Operator CLI: `strategies`.
+#[must_use]
+pub fn cli_list_strategies() -> String {
+    let mut out = String::new();
+    for spec in crate::strategy::library::strategy_catalog() {
+        out.push_str(&format!(
+            "{:<22} {:<22} [{} · {}] - {}\n",
+            spec.id, spec.name, spec.timeframe, spec.regime_requirement, spec.tagline
+        ));
+    }
+    out
+}
+
+/// Operator CLI: `set-autonomy --enabled <true|false>`.
+pub fn cli_set_autonomy(db_path: &Path, enabled: bool) -> Result<String, String> {
+    save_autonomy_enabled(db_path, enabled)?;
+    Ok(if enabled {
+        "autonomous strategy steering ENABLED".to_owned()
+    } else {
+        "autonomous strategy steering PAUSED (advisory only)".to_owned()
+    })
+}
+
 fn push_telemetry_candle(
     hist: &mut HashMap<(Symbol, CandleInterval), Vec<ClosedCandle>>,
     candle: &ClosedCandle,
@@ -236,6 +290,32 @@ fn to_telemetry_candles(candles: &[ClosedCandle]) -> Vec<TelemetryCandle> {
         .collect()
 }
 
+fn build_active_strategy_telemetry(
+    slots: &[(&str, &str, &dyn Strategy)],
+) -> Vec<ActiveStrategyTelemetry> {
+    slots
+        .iter()
+        .map(|(account_id, canonical_id, strat)| {
+            let spec = resolve_strategy_spec(canonical_id);
+            ActiveStrategyTelemetry {
+                account_id: (*account_id).to_owned(),
+                strategy_id: (*canonical_id).to_owned(),
+                name: spec
+                    .as_ref()
+                    .map_or_else(|| (*canonical_id).to_owned(), |s| s.name.clone()),
+                timeframe: spec
+                    .as_ref()
+                    .map_or_else(|| "-".to_owned(), |s| s.timeframe.clone()),
+                regime_requirement: spec
+                    .as_ref()
+                    .map_or_else(|| "-".to_owned(), |s| s.regime_requirement.clone()),
+                tagline: spec.map_or_else(String::new, |s| s.tagline),
+                parameters: strat.parameters_summary(),
+            }
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_telemetry_snapshot(
     venue: &str,
@@ -246,6 +326,8 @@ fn build_telemetry_snapshot(
     routers: &HashMap<Symbol, RegimeRouter>,
     bars: &HashMap<(Symbol, CandleInterval), Vec<OhlcBar>>,
     candle_history: &HashMap<(Symbol, CandleInterval), Vec<ClosedCandle>>,
+    active_slots: &[(&str, &str, &dyn Strategy)],
+    agent_brain: Option<&AgentBrain>,
 ) -> TelemetrySnapshot {
     let markets = symbols
         .iter()
@@ -302,7 +384,71 @@ fn build_telemetry_snapshot(
         symbols: symbols.iter().map(|s| s.as_str().to_owned()).collect(),
         updated_at_utc: Utc::now().to_rfc3339(),
         markets,
+        active_strategies: build_active_strategy_telemetry(active_slots),
+        strategy_library: strategy_catalog(),
+        agent_brain: agent_brain.map(AgentBrain::snapshot),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_hot_swap_slot(
+    acct: &str,
+    db_strategies: &HashMap<String, String>,
+    active_id: &mut String,
+    primary: &mut Box<dyn Strategy>,
+    shadow: &mut Box<dyn Strategy>,
+    fx: &GbpFxRates,
+    hot_swap_seq: &mut u64,
+    candle_history: &HashMap<(Symbol, CandleInterval), Vec<ClosedCandle>>,
+    ledger: &PaperLedger,
+    audit: &mut MemoryAuditLog,
+) -> bool {
+    let Some(raw) = db_strategies.get(acct) else {
+        return false;
+    };
+    let Some(new_id) = normalize_strategy_id(raw) else {
+        return false;
+    };
+    if new_id == active_id.as_str() {
+        return false;
+    }
+    let Ok(mut new_primary) = build_strategy(new_id, fx.clone()) else {
+        return false;
+    };
+    let Ok(mut new_shadow) = build_strategy(new_id, fx.clone()) else {
+        return false;
+    };
+
+    new_primary.rehydrate_symbol_states(primary.symbol_states());
+    new_shadow.rehydrate_symbol_states(shadow.symbol_states());
+    new_primary.seed_seq(*hot_swap_seq);
+    new_shadow.seed_seq(*hot_swap_seq);
+    *hot_swap_seq = hot_swap_seq.saturating_add(1_000);
+
+    let mut replay: Vec<&ClosedCandle> = candle_history.values().flat_map(|v| v.iter()).collect();
+    replay.sort_by_key(|c| c.open_time);
+    for c in replay {
+        new_primary.warmup_candle(c);
+        new_shadow.warmup_candle(c);
+    }
+
+    let old_id = active_id.clone();
+    *primary = new_primary;
+    *shadow = new_shadow;
+    *active_id = new_id.to_owned();
+    audit.append(strategy_configured_event(
+        primary.as_ref(),
+        Utc::now().to_rfc3339(),
+    ));
+    persist_strategy_states(ledger, acct, primary.as_ref());
+    persist_strategy_states(ledger, shadow_account_for(acct), shadow.as_ref());
+    tracing::info!(
+        account = acct,
+        old_strategy = %old_id,
+        new_strategy = new_id,
+        "hot-swapped active strategy"
+    );
+    true
 }
 
 /// Event UTC timestamp used for daily rollover and stuck-order age checks.
@@ -1037,22 +1183,8 @@ pub async fn run_daemon_until_shutdown(
         )
     };
 
-    let mut strat_a = TrendBreakoutStrategy::new_with_fx(
-        crate::strategy::trend_breakout::TrendBreakoutConfig::default(),
-        fx.clone(),
-    );
-    let mut strat_b = RangeMeanReversionStrategy::new_with_fx(
-        crate::strategy::range_mean_reversion::RangeMeanReversionConfig::default(),
-        fx.clone(),
-    );
-    let mut strat_a_shadow = TrendBreakoutStrategy::new_with_fx(
-        crate::strategy::trend_breakout::TrendBreakoutConfig::default(),
-        fx.clone(),
-    );
-    let mut strat_b_shadow = RangeMeanReversionStrategy::new_with_fx(
-        crate::strategy::range_mean_reversion::RangeMeanReversionConfig::default(),
-        fx.clone(),
-    );
+    let mut active_id_a = default_strategy_for_account("strategy_a").to_owned();
+    let mut active_id_b = default_strategy_for_account("strategy_b").to_owned();
 
     let broker_a = Arc::new(PaperFillBroker::new_for_account(
         "strategy_a",
@@ -1102,6 +1234,12 @@ pub async fn run_daemon_until_shutdown(
     let mut shadow_ks_b = KillSwitch::clear("shadow local").map_err(|e| e.to_string())?;
     let mut kill_switch;
 
+    let mut strat_a: Box<dyn Strategy>;
+    let mut strat_b: Box<dyn Strategy>;
+    let mut strat_a_shadow: Box<dyn Strategy>;
+    let mut strat_b_shadow: Box<dyn Strategy>;
+    let mut hot_swap_seq: u64;
+
     {
         let l = ledger.lock().await;
         for acct in [
@@ -1113,8 +1251,33 @@ pub async fn run_daemon_until_shutdown(
             l.ensure_account(acct, starting_equity)
                 .map_err(|e| e.to_string())?;
         }
+        let db_strategies = l.load_account_strategies().map_err(|e| e.to_string())?;
+        if let Some(raw_a) = db_strategies.get("strategy_a") {
+            if let Some(canon_a) = normalize_strategy_id(raw_a) {
+                active_id_a = canon_a.to_owned();
+            }
+            if raw_a != &active_id_a {
+                l.set_account_strategy("strategy_a", &active_id_a)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        if let Some(raw_b) = db_strategies.get("strategy_b") {
+            if let Some(canon_b) = normalize_strategy_id(raw_b) {
+                active_id_b = canon_b.to_owned();
+            }
+            if raw_b != &active_id_b {
+                l.set_account_strategy("strategy_b", &active_id_b)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        strat_a = build_strategy(&active_id_a, fx.clone())?;
+        strat_b = build_strategy(&active_id_b, fx.clone())?;
+        strat_a_shadow = build_strategy(&active_id_a, fx.clone())?;
+        strat_b_shadow = build_strategy(&active_id_b, fx.clone())?;
+
         let rec = l.recover().map_err(|e| e.to_string())?;
         kill_switch = rec.kill_switch;
+        hot_swap_seq = rec.next_seq.saturating_add(1_000);
 
         let cash_of = |acct: &str| {
             rec.accounts
@@ -1179,16 +1342,10 @@ pub async fn run_daemon_until_shutdown(
         rm_a.orders_today = seeded_orders;
         rm_b.orders_today = seeded_orders;
         for (acct, strat) in [
-            ("strategy_a", &mut strat_a as &mut dyn Strategy),
-            ("strategy_b", &mut strat_b as &mut dyn Strategy),
-            (
-                STRATEGY_A_SHADOW_ACCOUNT,
-                &mut strat_a_shadow as &mut dyn Strategy,
-            ),
-            (
-                STRATEGY_B_SHADOW_ACCOUNT,
-                &mut strat_b_shadow as &mut dyn Strategy,
-            ),
+            ("strategy_a", strat_a.as_mut()),
+            ("strategy_b", strat_b.as_mut()),
+            (STRATEGY_A_SHADOW_ACCOUNT, strat_a_shadow.as_mut()),
+            (STRATEGY_B_SHADOW_ACCOUNT, strat_b_shadow.as_mut()),
         ] {
             let states = l.load_strategy_states(acct).map_err(|e| e.to_string())?;
             strat.rehydrate_symbol_states(states);
@@ -1381,29 +1538,62 @@ pub async fn run_daemon_until_shutdown(
     let mut stale_alerted = false;
     let mut stuck_alerted = false;
     let start_ts = Utc::now().to_rfc3339();
-    audit.append(strategy_configured_event(&strat_a, start_ts.clone()));
-    audit.append(strategy_configured_event(&strat_b, start_ts));
+    audit.append(strategy_configured_event(
+        strat_a.as_ref(),
+        start_ts.clone(),
+    ));
+    audit.append(strategy_configured_event(strat_b.as_ref(), start_ts));
     let rt_cost_bps = fee_schedule.round_trip_cost_bps();
+
+    health.set_live_candle_rest(cfg.venue == "kraken" && cfg.ws_url_override.is_none());
+    let analyst_mode = if agent_cfg.mode == AgentMode::MetaFilter {
+        format!("Built-in Analyst + Meta-Filter ({})", agent_cfg.model)
+    } else {
+        "Built-in Market & News Analyst".to_owned()
+    };
+    let mut agent_brain = AgentBrain::new(load_autonomy_enabled(&cfg.db_path), analyst_mode);
+    let (intel_tx, mut intel_rx) =
+        mpsc::channel::<(Option<FearGreedReading>, Vec<NewsHeadline>)>(4);
+    if cfg.ws_url_override.is_none() {
+        let mut intel_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                let intel = fetch_public_market_intel().await;
+                if intel_tx.send(intel).await.is_err() {
+                    break;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(300)) => {}
+                    _ = intel_shutdown.changed() => {
+                        if *intel_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+    let mut brain_tick_counter: u64 = 0;
 
     // Persist an initial equity snapshot + daily_stats row and publish initial
     // telemetry so ballast-tui displays live equity and warmed charts immediately.
     {
         let mut init_accounts: Vec<(&str, &PaperFillBroker, &RiskManager, &dyn Strategy)> = vec![
-            ("strategy_a", &broker_a, &rm_a, &strat_a as &dyn Strategy),
-            ("strategy_b", &broker_b, &rm_b, &strat_b as &dyn Strategy),
+            ("strategy_a", &broker_a, &rm_a, strat_a.as_ref()),
+            ("strategy_b", &broker_b, &rm_b, strat_b.as_ref()),
         ];
         if shadow_active {
             init_accounts.push((
                 STRATEGY_A_SHADOW_ACCOUNT,
                 &broker_a_shadow,
                 &rm_a_shadow,
-                &strat_a_shadow as &dyn Strategy,
+                strat_a_shadow.as_ref(),
             ));
             init_accounts.push((
                 STRATEGY_B_SHADOW_ACCOUNT,
                 &broker_b_shadow,
                 &rm_b_shadow,
-                &strat_b_shadow as &dyn Strategy,
+                strat_b_shadow.as_ref(),
             ));
         }
         flush_day_stats(
@@ -1419,7 +1609,7 @@ pub async fn run_daemon_until_shutdown(
         )
         .await;
     }
-    health.set_telemetry(build_telemetry_snapshot(
+    let initial_snap = build_telemetry_snapshot(
         &cfg.venue,
         &cfg.symbols,
         &last_prices,
@@ -1428,7 +1618,22 @@ pub async fn run_daemon_until_shutdown(
         &routers,
         &bars,
         &candle_history,
-    ));
+        &[
+            ("strategy_a", active_id_a.as_str(), strat_a.as_ref()),
+            ("strategy_b", active_id_b.as_str(), strat_b.as_ref()),
+        ],
+        None,
+    );
+    let _ = agent_brain.evaluate(
+        &initial_snap.markets,
+        &active_id_a,
+        &active_id_b,
+        Utc::now().to_rfc3339(),
+        false,
+    );
+    let mut initial_snap = initial_snap;
+    initial_snap.agent_brain = Some(agent_brain.snapshot());
+    health.set_telemetry(initial_snap);
 
     let mut ks_poll_tick = tokio::time::interval(Duration::from_secs(1));
     ks_poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1441,7 +1646,205 @@ pub async fn run_daemon_until_shutdown(
                     break;
                 }
             }
+            Some((fng, headlines)) = intel_rx.recv() => {
+                agent_brain.update_intel(fng, headlines, Utc::now().to_rfc3339());
+                let snap = build_telemetry_snapshot(
+                    &cfg.venue,
+                    &cfg.symbols,
+                    &last_prices,
+                    &best_quotes,
+                    &spreads,
+                    &routers,
+                    &bars,
+                    &candle_history,
+                    &[
+                        ("strategy_a", active_id_a.as_str(), strat_a.as_ref()),
+                        ("strategy_b", active_id_b.as_str(), strat_b.as_ref()),
+                    ],
+                    None,
+                );
+                let (_, steer) = agent_brain.evaluate(
+                    &snap.markets,
+                    &active_id_a,
+                    &active_id_b,
+                    Utc::now().to_rfc3339(),
+                    true,
+                );
+                if let Some((target_a, target_b)) = steer {
+                    let l = ledger.lock().await;
+                    let _ = l.set_account_strategy("strategy_a", &target_a);
+                    let _ = l.set_account_strategy("strategy_b", &target_b);
+                    if let Ok(db_strategies) = l.load_account_strategies() {
+                        maybe_hot_swap_slot(
+                            "strategy_a",
+                            &db_strategies,
+                            &mut active_id_a,
+                            &mut strat_a,
+                            &mut strat_a_shadow,
+                            &fx,
+                            &mut hot_swap_seq,
+                            &candle_history,
+                            &l,
+                            &mut audit,
+                        );
+                        maybe_hot_swap_slot(
+                            "strategy_b",
+                            &db_strategies,
+                            &mut active_id_b,
+                            &mut strat_b,
+                            &mut strat_b_shadow,
+                            &fx,
+                            &mut hot_swap_seq,
+                            &candle_history,
+                            &l,
+                            &mut audit,
+                        );
+                    }
+                }
+                let mut snap = build_telemetry_snapshot(
+                    &cfg.venue,
+                    &cfg.symbols,
+                    &last_prices,
+                    &best_quotes,
+                    &spreads,
+                    &routers,
+                    &bars,
+                    &candle_history,
+                    &[
+                        ("strategy_a", active_id_a.as_str(), strat_a.as_ref()),
+                        ("strategy_b", active_id_b.as_str(), strat_b.as_ref()),
+                    ],
+                    Some(&agent_brain),
+                );
+                snap.agent_brain = Some(agent_brain.snapshot());
+                health.set_telemetry(snap);
+                last_telemetry_at = Instant::now();
+            }
             _ = ks_poll_tick.tick() => {
+                brain_tick_counter = brain_tick_counter.saturating_add(1);
+                let autonomy_now = load_autonomy_enabled(&cfg.db_path);
+                let autonomy_changed = autonomy_now != agent_brain.auto_steer_enabled;
+                agent_brain.auto_steer_enabled = autonomy_now;
+
+                let mut strategy_swapped = false;
+                {
+                    let l = ledger.lock().await;
+                    if let Ok(db_strategies) = l.load_account_strategies() {
+                        let swapped_a = maybe_hot_swap_slot(
+                            "strategy_a",
+                            &db_strategies,
+                            &mut active_id_a,
+                            &mut strat_a,
+                            &mut strat_a_shadow,
+                            &fx,
+                            &mut hot_swap_seq,
+                            &candle_history,
+                            &l,
+                            &mut audit,
+                        );
+                        let swapped_b = maybe_hot_swap_slot(
+                            "strategy_b",
+                            &db_strategies,
+                            &mut active_id_b,
+                            &mut strat_b,
+                            &mut strat_b_shadow,
+                            &fx,
+                            &mut hot_swap_seq,
+                            &candle_history,
+                            &l,
+                            &mut audit,
+                        );
+                        if swapped_a {
+                            agent_brain.note_manual_override(
+                                "strategy_a",
+                                &active_id_a,
+                                Utc::now().to_rfc3339(),
+                            );
+                        }
+                        if swapped_b {
+                            agent_brain.note_manual_override(
+                                "strategy_b",
+                                &active_id_b,
+                                Utc::now().to_rfc3339(),
+                            );
+                        }
+                        strategy_swapped = swapped_a || swapped_b;
+                    }
+                }
+                if brain_tick_counter.is_multiple_of(60) {
+                    let snap = build_telemetry_snapshot(
+                        &cfg.venue,
+                        &cfg.symbols,
+                        &last_prices,
+                        &best_quotes,
+                        &spreads,
+                        &routers,
+                        &bars,
+                        &candle_history,
+                        &[
+                            ("strategy_a", active_id_a.as_str(), strat_a.as_ref()),
+                            ("strategy_b", active_id_b.as_str(), strat_b.as_ref()),
+                        ],
+                        None,
+                    );
+                    let (_, steer) = agent_brain.evaluate(
+                        &snap.markets,
+                        &active_id_a,
+                        &active_id_b,
+                        Utc::now().to_rfc3339(),
+                        true,
+                    );
+                    if let Some((target_a, target_b)) = steer {
+                        let l = ledger.lock().await;
+                        let _ = l.set_account_strategy("strategy_a", &target_a);
+                        let _ = l.set_account_strategy("strategy_b", &target_b);
+                        if let Ok(db_strategies) = l.load_account_strategies() {
+                            let _ = maybe_hot_swap_slot(
+                                "strategy_a",
+                                &db_strategies,
+                                &mut active_id_a,
+                                &mut strat_a,
+                                &mut strat_a_shadow,
+                                &fx,
+                                &mut hot_swap_seq,
+                                &candle_history,
+                                &l,
+                                &mut audit,
+                            );
+                            let _ = maybe_hot_swap_slot(
+                                "strategy_b",
+                                &db_strategies,
+                                &mut active_id_b,
+                                &mut strat_b,
+                                &mut strat_b_shadow,
+                                &fx,
+                                &mut hot_swap_seq,
+                                &candle_history,
+                                &l,
+                                &mut audit,
+                            );
+                        }
+                    }
+                    strategy_swapped = true;
+                }
+                if strategy_swapped || autonomy_changed {
+                    health.set_telemetry(build_telemetry_snapshot(
+                        &cfg.venue,
+                        &cfg.symbols,
+                        &last_prices,
+                        &best_quotes,
+                        &spreads,
+                        &routers,
+                        &bars,
+                        &candle_history,
+                        &[
+                            ("strategy_a", active_id_a.as_str(), strat_a.as_ref()),
+                            ("strategy_b", active_id_b.as_str(), strat_b.as_ref()),
+                        ],
+                        Some(&agent_brain),
+                    ));
+                    last_telemetry_at = Instant::now();
+                }
                 if !kill_switch.is_engaged() {
                     let db_engaged = {
                         let l = ledger.lock().await;
@@ -1454,25 +1857,25 @@ pub async fn run_daemon_until_shutdown(
                                         "strategy_a",
                                         &broker_a,
                                         &mut rm_a,
-                                        &mut strat_a as &mut dyn Strategy,
+                                        strat_a.as_mut(),
                                     ),
                                     (
                                         "strategy_b",
                                         &broker_b,
                                         &mut rm_b,
-                                        &mut strat_b as &mut dyn Strategy,
+                                        strat_b.as_mut(),
                                     ),
                                     (
                                         STRATEGY_A_SHADOW_ACCOUNT,
                                         &broker_a_shadow,
                                         &mut rm_a_shadow,
-                                        &mut strat_a_shadow as &mut dyn Strategy,
+                                        strat_a_shadow.as_mut(),
                                     ),
                                     (
                                         STRATEGY_B_SHADOW_ACCOUNT,
                                         &broker_b_shadow,
                                         &mut rm_b_shadow,
-                                        &mut strat_b_shadow as &mut dyn Strategy,
+                                        strat_b_shadow.as_mut(),
                                     ),
                                 ] {
                                     let n = force_flatten_account(
@@ -1496,7 +1899,7 @@ pub async fn run_daemon_until_shutdown(
                                             "operator kill switch detected; force-flattened open longs"
                                         );
                                     }
-                                    persist_strategy_states(&l, acct, &*strat);
+                                    persist_strategy_states(&l, acct, strat);
                                 }
                                 Some(kill_switch.reason().to_owned())
                             }
@@ -1538,21 +1941,21 @@ pub async fn run_daemon_until_shutdown(
                             &RiskManager,
                             &dyn Strategy,
                         )> = vec![
-                            ("strategy_a", &broker_a, &rm_a, &strat_a as &dyn Strategy),
-                            ("strategy_b", &broker_b, &rm_b, &strat_b as &dyn Strategy),
+                            ("strategy_a", &broker_a, &rm_a, strat_a.as_ref()),
+                            ("strategy_b", &broker_b, &rm_b, strat_b.as_ref()),
                         ];
                         if shadow_active {
                             flush_accounts.push((
                                 STRATEGY_A_SHADOW_ACCOUNT,
                                 &broker_a_shadow,
                                 &rm_a_shadow,
-                                &strat_a_shadow as &dyn Strategy,
+                                strat_a_shadow.as_ref(),
                             ));
                             flush_accounts.push((
                                 STRATEGY_B_SHADOW_ACCOUNT,
                                 &broker_b_shadow,
                                 &rm_b_shadow,
-                                &strat_b_shadow as &dyn Strategy,
+                                strat_b_shadow.as_ref(),
                             ));
                         }
                         flush_day_stats(
@@ -1629,18 +2032,10 @@ pub async fn run_daemon_until_shutdown(
                 // Process fills for both independent £1,000 accounts.
                 let mut had_fill = false;
                 for (acct, brk, strat) in [
-                    ("strategy_a", &broker_a, &mut strat_a as &mut dyn Strategy),
-                    ("strategy_b", &broker_b, &mut strat_b as &mut dyn Strategy),
-                    (
-                        STRATEGY_A_SHADOW_ACCOUNT,
-                        &broker_a_shadow,
-                        &mut strat_a_shadow as &mut dyn Strategy,
-                    ),
-                    (
-                        STRATEGY_B_SHADOW_ACCOUNT,
-                        &broker_b_shadow,
-                        &mut strat_b_shadow as &mut dyn Strategy,
-                    ),
+                    ("strategy_a", &broker_a, strat_a.as_mut()),
+                    ("strategy_b", &broker_b, strat_b.as_mut()),
+                    (STRATEGY_A_SHADOW_ACCOUNT, &broker_a_shadow, strat_a_shadow.as_mut()),
+                    (STRATEGY_B_SHADOW_ACCOUNT, &broker_b_shadow, strat_b_shadow.as_mut()),
                 ] {
                     let fills = brk.on_market_event(&ev);
                     let cancels = brk.take_cancelled_orders();
@@ -1732,13 +2127,13 @@ pub async fn run_daemon_until_shutdown(
                             "strategy_a",
                             &broker_a,
                             &mut rm_a,
-                            &mut strat_a as &mut dyn Strategy,
+                            strat_a.as_mut(),
                         ),
                         (
                             "strategy_b",
                             &broker_b,
                             &mut rm_b,
-                            &mut strat_b as &mut dyn Strategy,
+                            strat_b.as_mut(),
                         ),
                     ] {
                         let open_exp = open_exposure_gbp(brk.as_ref(), &last_prices, &fx);
@@ -1789,7 +2184,7 @@ pub async fn run_daemon_until_shutdown(
                             broker_a_shadow.as_ref(),
                             &shadow_brokers,
                             &mut rm_a_shadow,
-                            &mut strat_a_shadow,
+                            strat_a_shadow.as_mut(),
                             &mut shadow_ks_a,
                             &allowlist,
                             &kill_switch,
@@ -1809,7 +2204,7 @@ pub async fn run_daemon_until_shutdown(
                             broker_b_shadow.as_ref(),
                             &shadow_brokers,
                             &mut rm_b_shadow,
-                            &mut strat_b_shadow,
+                            strat_b_shadow.as_mut(),
                             &mut shadow_ks_b,
                             &allowlist,
                             &kill_switch,
@@ -1864,8 +2259,8 @@ pub async fn run_daemon_until_shutdown(
                         let mut shadow_copies: HashMap<String, (Intent, FeatureSnapshotV1)> =
                             HashMap::new();
                         for (acct, brk, rm, strat) in [
-                            ("strategy_a", &broker_a, &mut rm_a, &mut strat_a as &mut dyn Strategy),
-                            ("strategy_b", &broker_b, &mut rm_b, &mut strat_b as &mut dyn Strategy),
+                            ("strategy_a", &broker_a, &mut rm_a, strat_a.as_mut()),
+                            ("strategy_b", &broker_b, &mut rm_b, strat_b.as_mut()),
                         ] {
                             let open_exp = open_exposure_gbp(brk.as_ref(), &last_prices, &fx);
                             let equity = brk.quote_cash() + open_exp;
@@ -1995,7 +2390,7 @@ pub async fn run_daemon_until_shutdown(
                                 broker_a_shadow.as_ref(),
                                 &shadow_brokers,
                                 &mut rm_a_shadow,
-                                &mut strat_a_shadow,
+                                strat_a_shadow.as_mut(),
                                 &mut shadow_ks_a,
                                 shadow_copies.get("strategy_a"),
                                 meta_client.as_ref(),
@@ -2020,7 +2415,7 @@ pub async fn run_daemon_until_shutdown(
                                 broker_b_shadow.as_ref(),
                                 &shadow_brokers,
                                 &mut rm_b_shadow,
-                                &mut strat_b_shadow,
+                                strat_b_shadow.as_mut(),
                                 &mut shadow_ks_b,
                                 shadow_copies.get("strategy_b"),
                                 meta_client.as_ref(),
@@ -2046,21 +2441,21 @@ pub async fn run_daemon_until_shutdown(
                             &RiskManager,
                             &dyn Strategy,
                         )> = vec![
-                            ("strategy_a", &broker_a, &rm_a, &strat_a as &dyn Strategy),
-                            ("strategy_b", &broker_b, &rm_b, &strat_b as &dyn Strategy),
+                            ("strategy_a", &broker_a, &rm_a, strat_a.as_ref()),
+                            ("strategy_b", &broker_b, &rm_b, strat_b.as_ref()),
                         ];
                         if shadow_active {
                             live_accounts.push((
                                 STRATEGY_A_SHADOW_ACCOUNT,
                                 &broker_a_shadow,
                                 &rm_a_shadow,
-                                &strat_a_shadow as &dyn Strategy,
+                                strat_a_shadow.as_ref(),
                             ));
                             live_accounts.push((
                                 STRATEGY_B_SHADOW_ACCOUNT,
                                 &broker_b_shadow,
                                 &rm_b_shadow,
-                                &strat_b_shadow as &dyn Strategy,
+                                strat_b_shadow.as_ref(),
                             ));
                         }
                         flush_day_stats(
@@ -2084,6 +2479,11 @@ pub async fn run_daemon_until_shutdown(
                             &routers,
                             &bars,
                             &candle_history,
+                            &[
+                                ("strategy_a", active_id_a.as_str(), strat_a.as_ref()),
+                                ("strategy_b", active_id_b.as_str(), strat_b.as_ref()),
+                            ],
+                            Some(&agent_brain),
                         ));
                         last_telemetry_at = Instant::now();
                     }
@@ -2094,21 +2494,21 @@ pub async fn run_daemon_until_shutdown(
                         &RiskManager,
                         &dyn Strategy,
                     )> = vec![
-                        ("strategy_a", &broker_a, &rm_a, &strat_a as &dyn Strategy),
-                        ("strategy_b", &broker_b, &rm_b, &strat_b as &dyn Strategy),
+                        ("strategy_a", &broker_a, &rm_a, strat_a.as_ref()),
+                        ("strategy_b", &broker_b, &rm_b, strat_b.as_ref()),
                     ];
                     if shadow_active {
                         live_accounts.push((
                             STRATEGY_A_SHADOW_ACCOUNT,
                             &broker_a_shadow,
                             &rm_a_shadow,
-                            &strat_a_shadow as &dyn Strategy,
+                            strat_a_shadow.as_ref(),
                         ));
                         live_accounts.push((
                             STRATEGY_B_SHADOW_ACCOUNT,
                             &broker_b_shadow,
                             &rm_b_shadow,
-                            &strat_b_shadow as &dyn Strategy,
+                            strat_b_shadow.as_ref(),
                         ));
                     }
                     flush_day_stats(
@@ -2135,6 +2535,11 @@ pub async fn run_daemon_until_shutdown(
                         &routers,
                         &bars,
                         &candle_history,
+                        &[
+                            ("strategy_a", active_id_a.as_str(), strat_a.as_ref()),
+                            ("strategy_b", active_id_b.as_str(), strat_b.as_ref()),
+                        ],
+                        Some(&agent_brain),
                     ));
                     last_telemetry_at = Instant::now();
                 }
@@ -2149,10 +2554,10 @@ pub async fn run_daemon_until_shutdown(
                         || [&broker_a, &broker_b, &broker_a_shadow, &broker_b_shadow]
                             .into_iter()
                             .zip([
-                                &strat_a as &dyn Strategy,
-                                &strat_b as &dyn Strategy,
-                                &strat_a_shadow as &dyn Strategy,
-                                &strat_b_shadow as &dyn Strategy,
+                                strat_a.as_ref(),
+                                strat_b.as_ref(),
+                                strat_a_shadow.as_ref(),
+                                strat_b_shadow.as_ref(),
                             ])
                             .any(|(brk, strat)| {
                                 let has_open_buy = crate::broker::Broker::open_orders(brk.as_ref())
@@ -2176,25 +2581,25 @@ pub async fn run_daemon_until_shutdown(
                                 "strategy_a",
                                 &broker_a,
                                 &mut rm_a,
-                                &mut strat_a as &mut dyn Strategy,
+                                strat_a.as_mut(),
                             ),
                             (
                                 "strategy_b",
                                 &broker_b,
                                 &mut rm_b,
-                                &mut strat_b as &mut dyn Strategy,
+                                strat_b.as_mut(),
                             ),
                             (
                                 STRATEGY_A_SHADOW_ACCOUNT,
                                 &broker_a_shadow,
                                 &mut rm_a_shadow,
-                                &mut strat_a_shadow as &mut dyn Strategy,
+                                strat_a_shadow.as_mut(),
                             ),
                             (
                                 STRATEGY_B_SHADOW_ACCOUNT,
                                 &broker_b_shadow,
                                 &mut rm_b_shadow,
-                                &mut strat_b_shadow as &mut dyn Strategy,
+                                strat_b_shadow.as_mut(),
                             ),
                         ] {
                             let n = force_flatten_account(
@@ -2261,21 +2666,21 @@ pub async fn run_daemon_until_shutdown(
     // Flush the current UTC day's snapshots, daily_stats, and optional
     // JSON/Markdown report on graceful shutdown.
     let mut flush_accounts: Vec<(&str, &PaperFillBroker, &RiskManager, &dyn Strategy)> = vec![
-        ("strategy_a", &broker_a, &rm_a, &strat_a as &dyn Strategy),
-        ("strategy_b", &broker_b, &rm_b, &strat_b as &dyn Strategy),
+        ("strategy_a", &broker_a, &rm_a, strat_a.as_ref()),
+        ("strategy_b", &broker_b, &rm_b, strat_b.as_ref()),
     ];
     if shadow_active {
         flush_accounts.push((
             STRATEGY_A_SHADOW_ACCOUNT,
             &broker_a_shadow,
             &rm_a_shadow,
-            &strat_a_shadow as &dyn Strategy,
+            strat_a_shadow.as_ref(),
         ));
         flush_accounts.push((
             STRATEGY_B_SHADOW_ACCOUNT,
             &broker_b_shadow,
             &rm_b_shadow,
-            &strat_b_shadow as &dyn Strategy,
+            strat_b_shadow.as_ref(),
         ));
     }
     flush_day_stats(

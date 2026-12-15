@@ -467,3 +467,194 @@ fn pixel_art_ballast_badge_renders_across_all_color_depths() {
         );
     }
 }
+
+#[test]
+fn active_strategies_and_interactive_strategy_library_render_plain_english_guides() {
+    let (state, _dir, _db) = fixture_state();
+    let mut app = App::new(state, Duration::from_millis(1000));
+
+    let dash = render_text(&app.state, 160, 48);
+    assert!(
+        dash.contains("active strategies  [s: library]"),
+        "dashboard missing active strategies panel:\n{dash}"
+    );
+    assert!(
+        dash.contains("Trend Breakout"),
+        "missing Trend Breakout:\n{dash}"
+    );
+    assert!(
+        dash.contains("Range Mean Reversion"),
+        "missing Range Mean Reversion:\n{dash}"
+    );
+
+    // Press `s` to open Strategy Library.
+    app.handle_key(KeyCode::Char('s'), KeyModifiers::NONE);
+    assert_eq!(
+        app.state.active_view,
+        ballast_tui::ActiveView::StrategyLibrary
+    );
+    let lib1 = render_text(&app.state, 160, 48);
+    for expected in [
+        "strategy library",
+        "how it works — Trend Breakout",
+        "Overview",
+        "When it buys",
+        "When it exits",
+        "Risk Guardrails",
+    ] {
+        assert!(
+            lib1.contains(expected),
+            "library missing {expected:?}:\n{lib1}"
+        );
+    }
+
+    // Browse down to Range Mean Reversion and EMA Momentum.
+    app.handle_key(KeyCode::Down, KeyModifiers::NONE);
+    let lib2 = render_text(&app.state, 160, 48);
+    assert!(
+        lib2.contains("how it works — Range Mean Reversion"),
+        "Down must advance strategy guide:\n{lib2}"
+    );
+
+    // Esc returns to Dashboard without quitting.
+    app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+    assert!(!app.should_quit);
+    assert_eq!(app.state.active_view, ballast_tui::ActiveView::Dashboard);
+}
+
+#[test]
+fn fullscreen_chart_agent_brain_and_mouse_clicks_work_end_to_end() {
+    use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+    let (mut state, _dir, _db) = fixture_state();
+    let telemetry: ballast_tui::health::TelemetryReport = serde_json::from_str(
+        r#"{
+          "venue": "kraken",
+          "symbols": ["BTC/GBP", "ETH/GBP"],
+          "updated_at_utc": "2026-12-15T13:00:00Z",
+          "markets": [
+            {
+              "symbol": "BTC/GBP",
+              "last": "64185.0",
+              "regime": "Trend",
+              "m5_bars": 2,
+              "h1_bars": 1,
+              "candles_m5": [
+                {"open_time_utc": "2026-12-15T12:50:00Z", "open": "64000", "high": "64150", "low": "63950", "close": "64100", "volume": "1.0"},
+                {"open_time_utc": "2026-12-15T12:55:00Z", "open": "64100", "high": "64200", "low": "64050", "close": "64185", "volume": "1.2"}
+              ],
+              "candles_h1": []
+            },
+            {
+              "symbol": "ETH/GBP",
+              "last": "2850.5",
+              "regime": "Range",
+              "m5_bars": 1,
+              "h1_bars": 0,
+              "candles_m5": [
+                {"open_time_utc": "2026-12-15T12:55:00Z", "open": "2840", "high": "2860", "low": "2835", "close": "2850.5", "volume": "5.0"}
+              ],
+              "candles_h1": []
+            }
+          ],
+          "agent_brain": {
+            "auto_steer_enabled": true,
+            "analyst_mode": "Built-in Market & News Analyst",
+            "updated_at_utc": "2026-12-15T14:00:00Z",
+            "fear_greed": {"value": 24, "classification": "Extreme Fear", "updated_utc": "1797292800"},
+            "news_bias": "Bullish",
+            "headlines": [
+              {"published_utc": "Tue, 15 Dec 2026", "source": "CoinDesk", "title": "Bitcoin ETF inflows surge", "symbols": ["BTC"], "sentiment": "bullish"}
+            ],
+            "latest_decision": {
+              "timestamp_utc": "2026-12-15T14:00:00Z",
+              "source": "Built-in Market & News Analyst",
+              "market_bias": "Bullish",
+              "summary": "Balanced tape with bullish BTC news.",
+              "news_takeaway": "1 bullish headline.",
+              "regime_diagnosis": "1/2 Trend, 1/2 Range",
+              "reasoning_steps": ["1. Macro & News: Bullish", "2. Tape: Mixed"],
+              "recommended_slot_a": "trend_breakout",
+              "recommended_slot_b": "range_mean_reversion",
+              "action_taken": "Keeping current slots"
+            },
+            "recent_decisions": [
+              {
+                "timestamp_utc": "2026-12-15T14:00:00Z",
+                "source": "Built-in Market & News Analyst",
+                "market_bias": "Bullish",
+                "summary": "Balanced tape with bullish BTC news.",
+                "news_takeaway": "1 bullish headline.",
+                "regime_diagnosis": "1/2 Trend, 1/2 Range",
+                "reasoning_steps": ["1. Macro & News: Bullish", "2. Tape: Mixed"],
+                "recommended_slot_a": "trend_breakout",
+                "recommended_slot_b": "range_mean_reversion",
+                "action_taken": "Keeping current slots"
+              }
+            ]
+          }
+        }"#,
+    )
+    .unwrap();
+    state.apply_telemetry(Some(telemetry));
+    let mut app = App::new(state, Duration::from_millis(1000));
+    let theme = Theme::from_depth(ColorDepth::Mono);
+
+    // Render Dashboard and capture LayoutMap.
+    let mut terminal = Terminal::new(TestBackend::new(160, 48)).unwrap();
+    terminal
+        .draw(|frame| {
+            app.layout = ballast_tui::render_ui_with_layout(frame, &app.state, &theme);
+        })
+        .unwrap();
+
+    // Click the 2nd row in `markets in scope` to switch to ETH/GBP.
+    let markets_rect = app.layout.markets_area.expect("markets_area registered");
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: markets_rect.x + 2,
+        row: markets_rect.y + 3,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.state.selected_symbol_idx, 1);
+
+    // Switch to Fullscreen Chart (`f`), toggle MACD (`7`), switch to `15m` (`t` -> H1, `t` -> M15).
+    app.handle_key(KeyCode::Char('f'), KeyModifiers::NONE);
+    assert_eq!(
+        app.state.active_view,
+        ballast_tui::ActiveView::FullscreenChart
+    );
+    app.handle_key(KeyCode::Char('7'), KeyModifiers::NONE);
+    assert!(app.state.chart_indicators.macd);
+    app.handle_key(KeyCode::Char('t'), KeyModifiers::NONE);
+    app.handle_key(KeyCode::Char('t'), KeyModifiers::NONE);
+    assert_eq!(app.state.chart_timeframe, ballast_tui::ChartTimeframe::M15);
+
+    terminal
+        .draw(|frame| {
+            app.layout = ballast_tui::render_ui_with_layout(frame, &app.state, &theme);
+        })
+        .unwrap();
+    let chart_screen = buffer_text(&terminal);
+    assert!(chart_screen.contains("15m"), "{chart_screen}");
+    assert!(chart_screen.contains("7 MACD"), "{chart_screen}");
+
+    // Switch to Agent Brain (`g`).
+    app.handle_key(KeyCode::Char('g'), KeyModifiers::NONE);
+    assert_eq!(app.state.active_view, ballast_tui::ActiveView::AgentBrain);
+    terminal
+        .draw(|frame| {
+            app.layout = ballast_tui::render_ui_with_layout(frame, &app.state, &theme);
+        })
+        .unwrap();
+    let agent_screen = buffer_text(&terminal);
+    assert!(
+        agent_screen.contains("Bitcoin ETF inflows surge"),
+        "{agent_screen}"
+    );
+    assert!(
+        agent_screen.contains("Autonomous Reasoning Trace"),
+        "{agent_screen}"
+    );
+    assert!(agent_screen.contains("Extreme Fear"), "{agent_screen}");
+}
