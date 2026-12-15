@@ -593,7 +593,14 @@ async fn daemon_trips_error_streak_on_repeated_disconnects_and_persists_event() 
     };
     let daemon = tokio::spawn(async move { run_daemon_until_shutdown(cfg, rx).await });
 
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // A socket with no market data does not reset reconnect backoff.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    while tokio::time::Instant::now() < deadline {
+        if cli_status(&db).is_ok_and(|s| s.contains("kill_switch_engaged=true")) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let _ = tx.send(true);
     daemon.await.unwrap().unwrap();
 

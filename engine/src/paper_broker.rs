@@ -15,6 +15,7 @@ use crate::broker::{
 };
 use crate::domain::{BookLevel, FeedStatus, InstrumentMeta, MarketEvent, Symbol, UtcTimestamp};
 use crate::fx::GbpFxRates;
+use crate::risk::DailyControlsConfig;
 use crate::signal::Side;
 use chrono::{DateTime, Duration, Utc};
 use rust_decimal::prelude::ToPrimitive;
@@ -182,6 +183,7 @@ struct SimInner {
     instruments: HashMap<String, InstrumentMeta>,
     books: HashMap<String, OrderBookState>,
     last_prices: HashMap<String, Decimal>,
+    last_trades: HashMap<Symbol, MarketEvent>,
     /// EWMA of absolute print-to-print returns in bps, per symbol.
     realized_vol_bps: HashMap<String, Decimal>,
     orders: BTreeMap<String, PaperOrderState>,
@@ -237,6 +239,7 @@ impl PaperFillBroker {
                 instruments: HashMap::new(),
                 books: HashMap::new(),
                 last_prices: HashMap::new(),
+                last_trades: HashMap::new(),
                 realized_vol_bps: HashMap::new(),
                 orders: BTreeMap::new(),
                 client_id_index: HashMap::new(),
@@ -304,6 +307,7 @@ impl PaperFillBroker {
         st.inventory = positions;
         st.books.clear();
         st.last_prices.clear();
+        st.last_trades.clear();
         st.realized_vol_bps.clear();
         st.fills.clear();
         st.orders.clear();
@@ -424,6 +428,13 @@ impl PaperFillBroker {
                 quantity,
                 is_buyer_maker,
             } if *price > Decimal::ZERO && *quantity > Decimal::ZERO => {
+                // A repeated frame must not replenish a partially used print.
+                if st.last_trades.get(symbol).is_some_and(|prior| {
+                    prior == event || matches!(prior, MarketEvent::Trade {timestamp: last, ..} if last > timestamp)
+                }) {
+                    return new_fills;
+                }
+                st.last_trades.insert(symbol.clone(), event.clone());
                 observe_price(&mut st, symbol.as_str(), *price);
                 let maker = if *is_buyer_maker {
                     Side::Buy
@@ -620,6 +631,12 @@ fn cancel_entries(st: &mut SimInner, symbol: Option<&str>) {
     }
 }
 
+fn fresh_book(book: &OrderBookState, at: UtcTimestamp) -> bool {
+    let age = at - book.timestamp;
+    age >= Duration::zero()
+        && age.num_seconds() < DailyControlsConfig::default().stale_feed_halt_seconds
+}
+
 /// Walk only displayed depth. A failed order must not consume liquidity.
 fn try_fill_market_from_book(
     st: &mut SimInner,
@@ -629,7 +646,7 @@ fn try_fill_market_from_book(
 ) -> Option<PaperFill> {
     let ord = st.orders.get(oid)?.clone();
     let rem = ord.qty - ord.filled_qty;
-    let Some(book) = st.books.get(sym).filter(|b| b.timestamp <= ts) else {
+    let Some(book) = st.books.get(sym).filter(|b| fresh_book(b, ts)) else {
         if ord.req.time_in_force != TimeInForce::Gtc {
             mark_cancelled(st, oid);
         }
@@ -692,7 +709,11 @@ fn try_fill_limit_on_trade(
     already_filled: Decimal,
 ) -> Option<PaperFill> {
     let ord = st.orders.get(oid)?.clone();
-    if st.books.get(&ord.req.symbol)?.timestamp > ts {
+    let book = st.books.get(&ord.req.symbol)?;
+    if !fresh_book(book, ts) {
+        if ts >= book.timestamp {
+            mark_cancelled(st, oid);
+        }
         return None;
     }
     let rem = ord.qty - ord.filled_qty;
@@ -1008,6 +1029,11 @@ impl Broker for PaperFillBroker {
                     "post_only limit requires an active order book".to_owned(),
                 ));
             };
+            if book.bids.is_empty() || book.asks.is_empty() {
+                return Err(BrokerError::Rejected(
+                    "post_only requires a two-sided book".to_owned(),
+                ));
+            }
             if let Some(limit) = req.limit_price {
                 let crosses = match req.side {
                     Side::Buy => book.asks.first().is_some_and(|a| limit >= a.price),

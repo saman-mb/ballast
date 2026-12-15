@@ -246,3 +246,52 @@ fn pause_cancels_entries_without_removing_working_exits() {
     brk.cancel_entries(Some("BTC/GBP"));
     assert_eq!(brk.open_orders().unwrap()[0].side, Side::Sell);
 }
+
+#[test]
+fn a_repeat_print_cannot_fill_the_same_partial_entry_again() {
+    let brk = broker();
+    brk.submit(&limit("a")).unwrap();
+    assert_eq!(brk.on_market_event(&print(2, true, 2)).len(), 1);
+    assert!(brk.on_market_event(&print(2, true, 2)).is_empty());
+    assert_eq!(brk.position_qty("BTC/GBP"), Decimal::ONE);
+}
+
+#[test]
+fn stale_depth_and_one_sided_books_cannot_authorize_new_fills() {
+    let brk = broker();
+    brk.submit(&market("old", Side::Buy, "1")).unwrap();
+    assert!(brk.on_market_event(&print(86400, false, 10)).is_empty());
+    assert!(brk.open_orders().unwrap().is_empty());
+
+    let mut no_asks = book();
+    if let MarketEvent::BookSnapshot {
+        asks,
+        sequence,
+        timestamp,
+        ..
+    } = &mut no_asks
+    {
+        asks.clear();
+        *sequence = 2;
+        *timestamp = time(86401);
+    }
+    brk.on_market_event(&no_asks);
+    let mut order = limit("unchecked");
+    order.created_at_utc = Some(time(86401));
+    assert!(brk.submit(&order).is_err());
+}
+
+#[test]
+fn stale_and_out_of_order_book_updates_do_not_create_fills() {
+    let brk = broker();
+    brk.submit(&market("a", Side::Buy, "1")).unwrap();
+    brk.on_market_event(&MarketEvent::BookDelta {
+        symbol: symbol(),
+        timestamp: time(2),
+        sequence: 3,
+        bids: vec![],
+        asks: vec![level(101, 100)],
+    });
+    assert!(brk.on_market_event(&print(3, false, 100)).is_empty());
+    assert_eq!(brk.take_cancelled_orders().len(), 1);
+}

@@ -442,7 +442,7 @@ async fn single_decision_shares_one_trace_id_across_meta_filter_and_accept_logs(
                         "interval": "h1",
                         "open_time": t_open.to_rfc3339(),
                         "close_time": t_close.to_rfc3339(),
-                        "open": (close - 50).to_string(),
+                        "open": (close - 30).to_string(),
                         "high": (close + 40).to_string(),
                         "low": (close - 40).to_string(),
                         "close": close.to_string(),
@@ -473,7 +473,7 @@ async fn single_decision_shares_one_trace_id_across_meta_filter_and_accept_logs(
                         serde_json::json!({
                             "event_type": "book_snapshot",
                             "symbol": "BTC/GBP",
-                            "timestamp": (t_close + ChronoDur::seconds(20)).to_rfc3339(),
+                            "timestamp": (t_close + ChronoDur::seconds(3599)).to_rfc3339(),
                             "bids": [{"price": (close - 50).to_string(), "quantity": "5"}],
                             "asks": [{"price": (close + 205).to_string(), "quantity": "5"}],
                             "sequence": 1
@@ -495,7 +495,7 @@ async fn single_decision_shares_one_trace_id_across_meta_filter_and_accept_logs(
                     "timestamp": t_fill.to_rfc3339(),
                     "price": "53000",
                     "quantity": "10",
-                    "is_buyer_maker": false
+                    "is_buyer_maker": true
                 })
                 .to_string()
                 .into(),
@@ -524,6 +524,7 @@ async fn single_decision_shares_one_trace_id_across_meta_filter_and_accept_logs(
         let current = String::from_utf8_lossy(&logs.0.lock().unwrap()).to_string();
         if (current.contains("order accepted") || current.contains("intent rejected"))
             && current.contains("paper fill")
+            && current.contains("meta_filter failed")
         {
             break;
         }
