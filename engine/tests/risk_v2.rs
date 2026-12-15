@@ -370,3 +370,62 @@ fn shared_order_budget_enforces_combined_rate_cap_across_accounts() {
     assert_eq!(rm_a.effective_orders_today(), 0);
     assert!(rm_b.check_new_entry(snap, 200).is_ok());
 }
+
+/// The reviewed fee file must carry published retail spot tiers, not a
+/// cheaper-book placeholder: Kraken Pro starter pays 40 bps maker / 80 bps
+/// taker, Coinbase Advanced UK entry tier pays 25 / 50, and Binance standard
+/// spot stays 10 / 10 with no BNB discount.
+#[test]
+fn fee_schedule_examples_match_published_retail_tiers() {
+    use ballast_engine::paper_broker::VenueFeeSchedule;
+    use rust_decimal::Decimal;
+
+    let fees = load_fees_yaml(Path::new("../config/fees.example.yaml")).unwrap();
+    let kraken = fees.get("kraken").expect("kraken tier is reviewed config");
+    assert_eq!(kraken.maker_bps, Decimal::new(40, 0));
+    assert_eq!(kraken.taker_bps, Decimal::new(80, 0));
+
+    let coinbase = fees
+        .get("coinbase_advanced")
+        .expect("coinbase advanced tier is reviewed config");
+    assert_eq!(coinbase.maker_bps, Decimal::new(25, 0));
+    assert_eq!(coinbase.taker_bps, Decimal::new(50, 0));
+
+    let binance = fees
+        .get("binance")
+        .expect("binance tier is reviewed config");
+    assert_eq!(binance.maker_bps, Decimal::new(10, 0));
+    assert_eq!(binance.taker_bps, Decimal::new(10, 0));
+
+    // Paper mirrors the primary venue (Kraken) so soak accounting and the
+    // backtest harness price the same book.
+    assert_eq!(fees.get("paper"), Some(kraken));
+    let _ = VenueFeeSchedule::default();
+}
+
+/// The cost gate must price a marketable round trip: taker on both legs plus
+/// the venue slippage allowance and an adverse-selection buffer. Maker-only
+/// accounting describes a book no retail account gets.
+#[test]
+fn round_trip_cost_includes_taker_slippage_and_adverse_selection() {
+    use ballast_engine::paper_broker::{VenueFeeSchedule, ADVERSE_SELECTION_BPS_PER_LEG};
+    use rust_decimal::Decimal;
+
+    let schedule = VenueFeeSchedule {
+        maker_bps: Decimal::new(25, 0),
+        taker_bps: Decimal::new(40, 0),
+        default_slippage_bps: Decimal::new(5, 0),
+    };
+    // 2 * (40 taker + 5 slippage + 5 adverse selection) = 100 bps.
+    assert_eq!(ADVERSE_SELECTION_BPS_PER_LEG, 5);
+    assert_eq!(schedule.round_trip_cost_bps(), 100);
+    // Strictly worse than the old maker * 2 = 50 bps placeholder.
+    assert!(schedule.round_trip_cost_bps() > 50);
+    // A zero-slippage fixture still pays taker + adverse selection on both legs.
+    let zero_slip = VenueFeeSchedule {
+        maker_bps: Decimal::ZERO,
+        taker_bps: Decimal::ZERO,
+        default_slippage_bps: Decimal::ZERO,
+    };
+    assert_eq!(zero_slip.round_trip_cost_bps(), 10);
+}

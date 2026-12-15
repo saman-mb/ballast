@@ -7,7 +7,7 @@
 use crate::broker::OrderType;
 use crate::domain::{CandleInterval, Symbol, UtcTimestamp};
 use crate::fx::GbpFxRates;
-use crate::indicators::{adx, atr, donchian, OhlcBar};
+use crate::indicators::{adx, atr, bps_between, donchian, OhlcBar};
 use crate::regime::Regime;
 use crate::signal::Side;
 use crate::strategy::{ClosedCandle, Intent, IntentKind, Strategy, SymbolTradeState};
@@ -297,6 +297,18 @@ impl Strategy for TrendBreakoutStrategy {
             return None;
         }
 
+        // Measured-move target: how far price has travelled off the base of
+        // each channel it just broke, in bps of that base. This is the entry's
+        // own expectancy estimate, so the cost gate prices a real breakout
+        // rather than a fixed claim that any market can satisfy.
+        let expected_move_bps = [prev_dc_fast, prev_dc_slow]
+            .into_iter()
+            .flatten()
+            .filter(|channel| candle.close > channel.upper)
+            .filter_map(|channel| bps_between(channel.lower, candle.close))
+            .max()
+            .unwrap_or(0);
+
         // Volatility-targeted sizing capped by RiskLimits (£500 / 50,000p).
         // Non-GBP quotes convert to GBP so risk budget and cap are GBP terms.
         let fx_rate = self.fx.gbp_per_quote_unit(&candle.symbol);
@@ -331,7 +343,7 @@ impl Strategy for TrendBreakoutStrategy {
             limit_price,
             post_only,
             quantity: qty,
-            expected_move_bps: 250,
+            expected_move_bps,
             candle_close_utc: candle.close_time,
         })
     }

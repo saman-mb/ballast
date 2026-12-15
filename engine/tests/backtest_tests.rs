@@ -244,7 +244,13 @@ fn replay_routes_regime_per_symbol_not_globally() {
     let sol = Symbol::parse("SOL/USD").unwrap();
     let mut events = Vec::new();
     for i in 0..16 {
-        let btc_close = Decimal::from(50_000 + i * 150);
+        // 420 GBP/bar keeps the fast Donchian channel wide enough that the
+        // measured move clears the real 2.5 x round-trip cost gate, while ATR
+        // stays well below the 500 bps chaos cutoff.
+        let btc_close = Decimal::from(50_000 + i * 420);
+        // Books post before each candle so a post-only entry priced at the
+        // candle close never crosses a stale top of book.
+        events.push(tight_book(&btc, i, btc_close));
         events.push(h1_candle(
             &btc,
             i,
@@ -256,6 +262,8 @@ fn replay_routes_regime_per_symbol_not_globally() {
         events.push(tight_tick(&btc, i, btc_close));
 
         let sol_close = Decimal::from(100 + i * 10);
+        // SOL's book never matters: its own ATR keeps it in Chaos.
+        events.push(tight_book(&sol, i, sol_close));
         events.push(h1_candle(
             &sol,
             i,
@@ -265,13 +273,6 @@ fn replay_routes_regime_per_symbol_not_globally() {
             sol_close,
         ));
         events.push(tight_tick(&sol, i, sol_close));
-        if i == 4 {
-            // Books let post-only maker entries through the paper broker.
-            // BTC's book sits above the first breakout limit; SOL's never
-            // matters because SOL never leaves Chaos.
-            events.push(tight_book(&btc, i, Decimal::from(51_000)));
-            events.push(tight_book(&sol, i, Decimal::from(250)));
-        }
     }
 
     let fx = ballast_engine::fx::GbpFxRates::new();
@@ -441,4 +442,86 @@ fn replay_converts_non_gbp_notional_for_risk_and_sizing() {
     assert_eq!(kpis_ident.total_fills, 1);
     // The FX-converted run buys more units for the same GBP cap.
     assert!(kpis_fx.ending_cash_gbp < kpis_ident.ending_cash_gbp);
+}
+
+/// The replay's cost gate prices taker fees, venue slippage, and adverse
+/// selection on both legs. A 303 bps measured-move breakout clears a legacy
+/// maker-only placeholder but is rejected against Kraken's 40/80 bps book.
+#[test]
+fn replay_cost_gate_prices_taker_fees_slippage_and_adverse_selection() {
+    let btc = Symbol::parse("BTC/GBP").unwrap();
+    let mut events = Vec::new();
+    for i in 0..11i64 {
+        let close = Decimal::from(50_000 + i * 100);
+        let low = if i < 10 {
+            close - Decimal::new(500, 0)
+        } else {
+            close - Decimal::new(10, 0)
+        };
+        // Book first so the post-only entry at the candle close is accepted by
+        // the broker (it only reaches submit once the risk gates pass).
+        events.push(tight_book(&btc, i, close));
+        events.push(h1_candle(
+            &btc,
+            i,
+            close - Decimal::new(20, 0),
+            close + Decimal::new(10, 0),
+            low,
+            close,
+        ));
+        events.push(tight_tick(&btc, i, close));
+    }
+    let fx = ballast_engine::fx::GbpFxRates::new();
+    // 10-bar slow channel so the breakout's measured move is 303 bps: above
+    // the legacy 125 bps gate and below the retail 450 bps gate.
+    let cfg = TrendBreakoutConfig {
+        fast_lookback: 4,
+        slow_lookback: 10,
+        adx_period: 4,
+        adx_min: Decimal::new(10, 0),
+        atr_period: 4,
+        max_hold_bars: 3,
+        ..TrendBreakoutConfig::default()
+    };
+
+    let legacy_placeholder = VenueFeeSchedule {
+        maker_bps: Decimal::new(25, 0),
+        taker_bps: Decimal::ZERO,
+        default_slippage_bps: Decimal::ZERO,
+    };
+    let mut s_legacy = TrendBreakoutStrategy::new(cfg.clone());
+    let (_, rows_legacy) = run_deterministic_replay(
+        &events,
+        &mut s_legacy,
+        Decimal::new(1000, 0),
+        legacy_placeholder,
+        &fx,
+    );
+    let legacy_entry = rows_legacy
+        .first()
+        .expect("the wide-channel breakout emits an intent");
+    // 181 bps (the 4-bar fast channel) clears the legacy 125 bps gate, so the
+    // entry is accepted and no further intents are emitted in that run.
+    assert_eq!(legacy_entry.snapshot.expected_move_bps, 181);
+    assert!(legacy_entry.accepted, "legacy placeholder clears 181 bps");
+
+    let retail = VenueFeeSchedule {
+        maker_bps: Decimal::new(40, 0),
+        taker_bps: Decimal::new(80, 0),
+        default_slippage_bps: Decimal::new(5, 0),
+    };
+    let mut s_retail = TrendBreakoutStrategy::new(cfg);
+    let (_, rows_retail) =
+        run_deterministic_replay(&events, &mut s_retail, Decimal::new(1000, 0), retail, &fx);
+    let retail_entry = rows_retail
+        .iter()
+        .find(|r| r.snapshot.expected_move_bps >= 300)
+        .expect("the 10-bar breakout still emits an intent");
+    assert_eq!(retail_entry.snapshot.expected_move_bps, 303);
+    // 2 * (80 taker + 5 slippage + 5 adverse selection) = 180 bps.
+    assert_eq!(retail_entry.snapshot.round_trip_cost_bps, 180);
+    assert!(
+        !retail_entry.accepted,
+        "303 bps must not clear 2.5 x 180 bps retail round trip"
+    );
 }

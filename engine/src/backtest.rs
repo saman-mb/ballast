@@ -159,9 +159,7 @@ pub fn run_deterministic_replay(
             let pos = broker.position_qty(candle.symbol.as_str());
 
             if let Some(intent) = strategy.on_closed_candle(&candle, regime, pos, current_equity) {
-                let round_trip_cost_bps = (fee_schedule.maker_bps * Decimal::TWO)
-                    .to_i64()
-                    .unwrap_or(50);
+                let round_trip_cost_bps = fee_schedule.round_trip_cost_bps();
 
                 let snap = FeatureSnapshotV1 {
                     feature_schema_version: 1,

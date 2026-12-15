@@ -774,9 +774,7 @@ pub async fn run_daemon_until_shutdown(
         strategy_id: strat_b.id().to_owned(),
         parameters: strat_b.parameters_summary(),
     });
-    let rt_cost_bps = (fee_schedule.maker_bps * Decimal::TWO)
-        .to_i64()
-        .unwrap_or(50);
+    let rt_cost_bps = fee_schedule.round_trip_cost_bps();
 
     loop {
         tokio::select! {

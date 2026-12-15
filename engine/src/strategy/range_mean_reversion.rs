@@ -12,7 +12,7 @@
 use crate::broker::OrderType;
 use crate::domain::{CandleInterval, Symbol, UtcTimestamp};
 use crate::fx::GbpFxRates;
-use crate::indicators::{bollinger, rsi, z_score};
+use crate::indicators::{bollinger, bps_between, rsi, z_score};
 use crate::regime::Regime;
 use crate::signal::Side;
 use crate::strategy::{ClosedCandle, Intent, IntentKind, Strategy, SymbolTradeState};
@@ -274,13 +274,10 @@ impl Strategy for RangeMeanReversionStrategy {
             return None;
         }
 
-        let expected_move_bps = (((bb.mid - candle.close) / candle.close)
-            * Decimal::new(10_000, 0))
-        .to_string()
-        .split('.')
-        .next()
-        .and_then(|s| s.parse::<i64>().ok())
-        .unwrap_or(0);
+        // Reversion target: the distance back to the band mid, in whole bps of
+        // the entry close. The cost gate prices this against taker fees,
+        // slippage, and adverse selection, so a shallow dip is rejected.
+        let expected_move_bps = bps_between(candle.close, bb.mid).unwrap_or(0);
 
         // Non-GBP quotes convert to GBP so the notional target is GBP terms.
         let fx_rate = self.fx.gbp_per_quote_unit(&candle.symbol);

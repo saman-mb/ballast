@@ -394,3 +394,52 @@ fn strategy_b_rehydrated_state_keeps_hard_and_time_stops_without_warmup() {
         )
         .is_none());
 }
+
+/// Strategy B's expected move is the reversion distance to the band mid, in
+/// whole basis points, computed from the same close the gate will price.
+#[test]
+fn strategy_b_expected_move_is_the_band_mid_reversion_distance() {
+    use ballast_engine::regime::Regime;
+    use ballast_engine::strategy::range_mean_reversion::{
+        RangeMeanReversionConfig, RangeMeanReversionStrategy,
+    };
+    use ballast_engine::strategy::{ClosedCandle, IntentKind, Strategy};
+    use ballast_engine::{CandleInterval, Symbol};
+    use chrono::{Duration, TimeZone, Utc};
+    use rust_decimal::Decimal;
+
+    let cfg = RangeMeanReversionConfig {
+        bb_period: 5,
+        rsi_period: 5,
+        max_hold_bars: 3,
+        ..RangeMeanReversionConfig::default()
+    };
+    let mut s = RangeMeanReversionStrategy::new(cfg);
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+    let mut entry = None;
+    for (i, close) in [100i64, 100, 100, 100, 100, 96].into_iter().enumerate() {
+        let open_time = t0 + Duration::minutes(i as i64 * 5);
+        let c = ClosedCandle {
+            symbol: Symbol::parse("BTC/GBP").unwrap(),
+            interval: CandleInterval::M5,
+            open_time,
+            close_time: open_time + Duration::minutes(5),
+            open: Decimal::from(close),
+            high: Decimal::from(close) + Decimal::new(1, 1),
+            low: Decimal::from(close) - Decimal::new(1, 1),
+            close: Decimal::from(close),
+            volume: Decimal::new(5, 0),
+        };
+        if let Some(intent) =
+            s.on_closed_candle(&c, Regime::Range, Decimal::ZERO, Decimal::new(1000, 0))
+        {
+            if intent.kind == IntentKind::EnterLong {
+                entry = Some(intent.expected_move_bps);
+            }
+        }
+    }
+    let expected_move = entry.expect("dip below the lower band emits an entry");
+    // Last five closes: [100,100,100,100,96] -> mid 99.2, stdev 1.6, lower 96.0.
+    // (99.2 - 96) / 96 * 10,000 = 333.33 bps -> truncated to 333.
+    assert_eq!(expected_move, 333);
+}

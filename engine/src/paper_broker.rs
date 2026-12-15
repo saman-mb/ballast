@@ -15,6 +15,7 @@ use crate::domain::{BookLevel, InstrumentMeta, MarketEvent, Symbol, UtcTimestamp
 use crate::fx::GbpFxRates;
 use crate::signal::Side;
 use chrono::{DateTime, Duration, Utc};
+use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use rust_decimal::RoundingStrategy;
 use serde::{Deserialize, Serialize};
@@ -22,11 +23,30 @@ use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
 use std::sync::Mutex;
 
+/// Adverse-selection allowance charged on each leg of a marketable round trip:
+/// a paper fill at the touch still pays for the book moving before the order
+/// lands. Kept alongside the fee schedule because it is a fill-model cost, not
+/// a risk ceiling.
+pub const ADVERSE_SELECTION_BPS_PER_LEG: i64 = 5;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VenueFeeSchedule {
     pub maker_bps: Decimal,
     pub taker_bps: Decimal,
     pub default_slippage_bps: Decimal,
+}
+
+impl VenueFeeSchedule {
+    /// Pessimistic cost of getting in and back out in basis points: both legs
+    /// pay taker fees, the venue slippage allowance, and the adverse-selection
+    /// buffer. The cost gate compares a signal's expected move with this, so a
+    /// fixed taker fallback and a marketable stop are priced in.
+    #[must_use]
+    pub fn round_trip_cost_bps(&self) -> i64 {
+        let adverse_selection = Decimal::from(ADVERSE_SELECTION_BPS_PER_LEG);
+        let per_leg = self.taker_bps + self.default_slippage_bps + adverse_selection;
+        (per_leg * Decimal::TWO).to_i64().unwrap_or(0)
+    }
 }
 
 impl Default for VenueFeeSchedule {

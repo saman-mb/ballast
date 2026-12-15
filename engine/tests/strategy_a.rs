@@ -534,3 +534,112 @@ fn strategy_a_rehydrated_state_keeps_hard_and_time_stops_without_warmup() {
         )
         .is_none());
 }
+
+fn candle_with(idx: i64, high: i64, low: i64, close: i64) -> ClosedCandle {
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap() + Duration::hours(idx);
+    ClosedCandle {
+        symbol: Symbol::parse("BTC/GBP").unwrap(),
+        interval: CandleInterval::H1,
+        open_time: t0,
+        close_time: t0 + Duration::hours(1),
+        open: Decimal::from(close),
+        high: Decimal::from(high),
+        low: Decimal::from(low),
+        close: Decimal::from(close),
+        volume: Decimal::new(10, 0),
+    }
+}
+
+/// `expected_move_bps` must be the breakout's own measured move (the channel
+/// it broke, base to close), not a hardcoded 250 that a calm market can
+/// "clear" while paying retail taker fees.
+#[test]
+fn strategy_a_expected_move_is_the_broken_channel_measured_move() {
+    let cfg = TrendBreakoutConfig {
+        fast_lookback: 5,
+        slow_lookback: 10,
+        adx_period: 5,
+        adx_min: Decimal::new(10, 0),
+        atr_period: 5,
+        max_hold_bars: 3,
+        ..TrendBreakoutConfig::default()
+    };
+    let mut s = TrendBreakoutStrategy::new(cfg.clone());
+
+    // Ten rising bars, each with a 500-point wick below the close, so the
+    // 10-bar Donchian channel spans 49,500..50,910. Early warmup breakouts are
+    // rejected so the strategy stays flat into the bar under test.
+    for i in 0..10i64 {
+        let close = 50_000 + i * 100;
+        let c = candle_with(i, close + 10, close - 500, close);
+        if let Some(intent) =
+            s.on_closed_candle(&c, Regime::Trend, Decimal::ZERO, Decimal::new(1000, 0))
+        {
+            s.on_reject(&intent.symbol, intent.kind);
+        }
+    }
+    // Breakout bar closes at 50,950 above the 50,910 upper band.
+    let breakout = candle_with(10, 50_960, 50_940, 50_950);
+    let intent = s
+        .on_closed_candle(
+            &breakout,
+            Regime::Trend,
+            Decimal::ZERO,
+            Decimal::new(1000, 0),
+        )
+        .expect("breakout bar emits an entry");
+    assert_eq!(intent.kind, IntentKind::EnterLong);
+    // (50,950 - 49,500) / 49,500 * 10,000 = 292 bps.
+    assert_eq!(intent.expected_move_bps, 292);
+    assert_ne!(
+        intent.expected_move_bps, 250,
+        "the 250 bps placeholder must be gone"
+    );
+}
+
+/// A calm breakout has a narrow channel and therefore a tiny measured move; a
+/// volatile breakout has a wide one. The cost gate can then reject the calm
+/// entry against retail fees instead of being handed a fixed 250 bps claim.
+#[test]
+fn strategy_a_expected_move_scales_with_channel_volatility() {
+    let cfg = TrendBreakoutConfig {
+        fast_lookback: 5,
+        slow_lookback: 10,
+        adx_period: 5,
+        adx_min: Decimal::new(10, 0),
+        atr_period: 5,
+        max_hold_bars: 3,
+        ..TrendBreakoutConfig::default()
+    };
+    let run = |wick: i64| -> Option<i64> {
+        let mut s = TrendBreakoutStrategy::new(cfg.clone());
+        for i in 0..10i64 {
+            let close = 50_000 + i * 100;
+            let c = candle_with(i, close + 10, close - wick, close);
+            if let Some(intent) =
+                s.on_closed_candle(&c, Regime::Trend, Decimal::ZERO, Decimal::new(1000, 0))
+            {
+                s.on_reject(&intent.symbol, intent.kind);
+            }
+        }
+        let breakout = candle_with(10, 50_960, 50_940, 50_950);
+        s.on_closed_candle(
+            &breakout,
+            Regime::Trend,
+            Decimal::ZERO,
+            Decimal::new(1000, 0),
+        )
+        .map(|i| i.expected_move_bps)
+    };
+    let calm = run(20).expect("calm breakout still emits an intent");
+    let volatile = run(2_000).expect("volatile breakout still emits an intent");
+    // Calm: (50,950 - 49,980) / 49,980 * 10,000 = 194 bps, below the old fixed
+    // 250 claim and far below Kraken's 2.5 x 180 bps gate.
+    assert!((150..250).contains(&calm), "calm measured move: {calm}");
+    // Volatile: (50,950 - 48,000) / 48,000 * 10,000 = 614 bps, which clears it.
+    assert!(
+        volatile > 450,
+        "volatile measured move clears the gate: {volatile}"
+    );
+    assert!(volatile > calm);
+}

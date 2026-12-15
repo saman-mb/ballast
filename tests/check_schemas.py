@@ -32,6 +32,14 @@ RISK_YAML_LINES = (
 
 ALLOWLIST_SYMBOLS = ("BTC/USD", "ETH/USD", "BTC/GBP", "ETH/GBP", "SOL/USD")
 
+# Published retail spot entry tiers: the exact YAML block each venue must keep.
+FEE_TIER_BLOCKS = (
+    'kraken:\n    maker_bps: "40"\n    taker_bps: "80"',
+    'coinbase_advanced:\n    maker_bps: "25"\n    taker_bps: "50"',
+    'binance:\n    maker_bps: "10"\n    taker_bps: "10"',
+    'paper:\n    maker_bps: "40"\n    taker_bps: "80"',
+)
+
 
 def load_json(path: Path) -> object:
     with path.open(encoding="utf-8") as handle:
@@ -69,6 +77,14 @@ def check_allowlist_pairs() -> None:
             raise SystemExit(
                 f"config/allowlist.example.yaml should list {symbol} twice, found {found}"
             )
+
+
+def check_fee_schedule_alignment() -> None:
+    """Reject a fee file that drifts back to a cheaper-than-retail book."""
+    text = (ROOT / "config" / "fees.example.yaml").read_text(encoding="utf-8")
+    for block in FEE_TIER_BLOCKS:
+        if block not in text:
+            raise SystemExit(f"config/fees.example.yaml is missing the reviewed tier {block!r}")
 
 
 def main() -> None:
@@ -126,6 +142,7 @@ def main() -> None:
 
     check_risk_yaml_alignment()
     check_allowlist_pairs()
+    check_fee_schedule_alignment()
 
     # Validate versioned agent schemas and concrete instances (kept separate from SCHEMA_FILES).
     feat_schema = compile_schema(ROOT / "agent" / "schemas" / "feature-snapshot-v1.schema.json")
