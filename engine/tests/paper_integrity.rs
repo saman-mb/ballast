@@ -145,3 +145,104 @@ fn the_last_sell_can_close_partial_fill_dust_without_shorting() {
     );
     assert_eq!(brk.position_qty("BTC/GBP"), Decimal::ZERO);
 }
+
+#[test]
+fn maker_buy_requires_a_seller_and_shares_print_volume_with_other_orders() {
+    let brk = broker();
+    brk.submit(&limit("a")).unwrap();
+    brk.submit(&limit("b")).unwrap();
+    assert!(brk.on_market_event(&print(2, false, 4)).is_empty());
+    let fills = brk.on_market_event(&print(3, true, 6));
+    assert_eq!(fills.len(), 2);
+    assert_eq!(fills[0].quantity, Decimal::TWO);
+    assert_eq!(fills[1].quantity, Decimal::ONE);
+    let mut tiny = print(4, true, 1);
+    if let MarketEvent::Trade { quantity, .. } = &mut tiny {
+        *quantity = Decimal::new(2, 10);
+    }
+    assert_eq!(brk.on_market_event(&tiny)[0].quantity, Decimal::new(1, 10));
+}
+
+#[test]
+fn market_orders_use_each_level_once_and_wait_for_new_depth() {
+    let brk = broker();
+    brk.submit(&market("a", Side::Buy, "0.7")).unwrap();
+    brk.submit(&market("b", Side::Buy, "1")).unwrap();
+    let fills = brk.on_market_event(&print(2, false, 100));
+    assert_eq!(fills.len(), 2);
+    assert_eq!(fills[0].quantity, Decimal::new(7, 1));
+    assert_eq!(fills[1].quantity, Decimal::new(3, 1));
+    brk.submit(&market("c", Side::Buy, "1")).unwrap();
+    assert!(brk.on_market_event(&print(3, false, 100)).is_empty());
+    assert_eq!(brk.take_cancelled_orders().len(), 2);
+    brk.on_market_event(&MarketEvent::BookDelta {
+        symbol: symbol(),
+        timestamp: time(4),
+        sequence: 2,
+        bids: vec![],
+        asks: vec![level(101, 1)],
+    });
+    brk.submit(&market("d", Side::Buy, "1")).unwrap();
+    assert_eq!(
+        brk.on_market_event(&print(5, false, 1))[0].quantity,
+        Decimal::ONE
+    );
+}
+
+#[test]
+fn a_tick_or_historical_print_is_not_executable_market_depth() {
+    let brk = PaperFillBroker::new("paper", Decimal::from(10000), VenueFeeSchedule::default());
+    for (n, event) in [
+        MarketEvent::Tick {
+            symbol: symbol(),
+            timestamp: time(2),
+            bid: 99.into(),
+            ask: 101.into(),
+            last: 100.into(),
+        },
+        print(3, false, 100),
+    ]
+    .iter()
+    .enumerate()
+    {
+        brk.submit(&market(&format!("buy{n}"), Side::Buy, "1"))
+            .unwrap();
+        assert!(brk.on_market_event(event).is_empty());
+        assert!(brk.open_orders().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn unknown_fx_and_failed_debits_do_not_leave_working_orders() {
+    let brk = broker();
+    let mut buy = market("usd", Side::Buy, "1");
+    buy.symbol = "BTC/USD".into();
+    assert!(brk.submit(&buy).is_err());
+    brk.set_gbp_fx_rate(Decimal::ZERO);
+    assert!(brk.submit(&buy).is_err());
+    brk.set_gbp_fx_rate(Decimal::new(8, 1));
+    buy.symbol = "BTC/EUR".into();
+    assert!(brk.submit(&buy).is_err());
+
+    let poor = PaperFillBroker::new("paper", Decimal::ONE, VenueFeeSchedule::default());
+    poor.on_market_event(&book());
+    poor.submit(&market("poor", Side::Buy, "1")).unwrap();
+    assert!(poor.on_market_event(&print(3, false, 1)).is_empty());
+    assert!(poor.open_orders().unwrap().is_empty());
+    assert_eq!(poor.take_cancelled_orders().len(), 1);
+}
+
+#[test]
+fn pause_cancels_entries_without_removing_working_exits() {
+    let brk = broker();
+    brk.submit(&limit("pause")).unwrap();
+    brk.cancel_entries(None);
+    brk.cancel_entries(None);
+    assert_eq!(brk.take_cancelled_orders().len(), 1);
+    assert!(brk.on_market_event(&print(3, true, 4)).is_empty());
+    brk.submit(&market("reopen", Side::Buy, "1")).unwrap();
+    brk.on_market_event(&print(4, false, 1));
+    brk.submit(&market("reduce", Side::Sell, "1")).unwrap();
+    brk.cancel_entries(Some("BTC/GBP"));
+    assert_eq!(brk.open_orders().unwrap()[0].side, Side::Sell);
+}

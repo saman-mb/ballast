@@ -1,3 +1,6 @@
+#[path = "support/paper_depth.rs"]
+mod paper_depth;
+
 use ballast_engine::paper_broker::{PaperFillBroker, VenueFeeSchedule};
 use ballast_engine::{
     BookLevel, Broker, BrokerError, InstrumentMeta, MarketEvent, OrderRequest, OrderStatus,
@@ -16,7 +19,7 @@ fn paper_broker_no_look_ahead_and_l2_market_walk_with_slippage() {
         VenueFeeSchedule::default(),
     );
     broker.set_latency_ms(0);
-    let sym = Symbol::parse("BTC/USD").unwrap();
+    let sym = Symbol::parse("BTC/GBP").unwrap();
     let t0 = Utc.with_ymd_and_hms(2026, 12, 12, 18, 0, 0).unwrap();
 
     broker.on_market_event(&MarketEvent::BookSnapshot {
@@ -39,7 +42,7 @@ fn paper_broker_no_look_ahead_and_l2_market_walk_with_slippage() {
         sequence: 1,
     });
 
-    let mut req = OrderRequest::market("cid-1", "BTC/USD", Side::Buy, "2");
+    let mut req = OrderRequest::market("cid-1", "BTC/GBP", Side::Buy, "2");
     req.created_at_utc = Some(t0);
     let ack = broker.submit(&req).unwrap();
     assert_eq!(ack.status, OrderStatus::Open);
@@ -65,7 +68,7 @@ fn paper_broker_no_look_ahead_and_l2_market_walk_with_slippage() {
     assert_eq!(fills_next.len(), 1);
     assert!(fills_next[0].price > Decimal::new(10_050, 0));
     assert!(fills_next[0].fee_amount > Decimal::ZERO);
-    assert_eq!(broker.position_qty("BTC/USD"), Decimal::new(2, 0));
+    assert_eq!(broker.position_qty("BTC/GBP"), Decimal::new(2, 0));
 
     // Terminal order cannot be cancelled.
     assert!(matches!(
@@ -82,7 +85,7 @@ fn paper_broker_tif_fok_and_ioc_respect_available_depth() {
         VenueFeeSchedule::default(),
     );
     broker.set_latency_ms(0);
-    let sym = Symbol::parse("BTC/USD").unwrap();
+    let sym = Symbol::parse("BTC/GBP").unwrap();
     let t0 = Utc.with_ymd_and_hms(2026, 12, 12, 18, 0, 0).unwrap();
 
     broker.on_market_event(&MarketEvent::BookSnapshot {
@@ -96,7 +99,7 @@ fn paper_broker_tif_fok_and_ioc_respect_available_depth() {
         sequence: 1,
     });
 
-    let mut fok = OrderRequest::market("cid-fok", "BTC/USD", Side::Buy, "2");
+    let mut fok = OrderRequest::market("cid-fok", "BTC/GBP", Side::Buy, "2");
     fok.time_in_force = TimeInForce::Fok;
     fok.created_at_utc = Some(t0);
     broker.submit(&fok).unwrap();
@@ -110,7 +113,7 @@ fn paper_broker_tif_fok_and_ioc_respect_available_depth() {
     assert!(fills_fok.is_empty());
     assert!(broker.open_orders().unwrap().is_empty());
 
-    let mut ioc = OrderRequest::market("cid-ioc", "BTC/USD", Side::Buy, "2");
+    let mut ioc = OrderRequest::market("cid-ioc", "BTC/GBP", Side::Buy, "2");
     ioc.time_in_force = TimeInForce::Ioc;
     ioc.created_at_utc = Some(t0);
     broker.submit(&ioc).unwrap();
@@ -134,13 +137,13 @@ fn paper_broker_limit_trade_through_latency_partial_post_only_and_idempotency() 
         VenueFeeSchedule::default(),
     );
     broker.set_latency_ms(100);
-    let sym = Symbol::parse("BTC/USD").unwrap();
+    let sym = Symbol::parse("BTC/GBP").unwrap();
     let t0 = Utc.with_ymd_and_hms(2026, 12, 12, 18, 0, 0).unwrap();
 
     // Post-only with no book snapshot is rejected.
     let no_book = OrderRequest {
         client_order_id: "cid-nobook".to_owned(),
-        symbol: "BTC/USD".to_owned(),
+        symbol: "BTC/GBP".to_owned(),
         side: Side::Buy,
         order_type: OrderType::Limit,
         time_in_force: TimeInForce::Gtc,
@@ -171,7 +174,7 @@ fn paper_broker_limit_trade_through_latency_partial_post_only_and_idempotency() 
     // Post-only crossing ask is rejected.
     let crossing = OrderRequest {
         client_order_id: "cid-post-fail".to_owned(),
-        symbol: "BTC/USD".to_owned(),
+        symbol: "BTC/GBP".to_owned(),
         side: Side::Buy,
         order_type: OrderType::Limit,
         time_in_force: TimeInForce::Gtc,
@@ -188,7 +191,7 @@ fn paper_broker_limit_trade_through_latency_partial_post_only_and_idempotency() 
     // Valid maker limit at 9995.
     let maker = OrderRequest {
         client_order_id: "cid-maker".to_owned(),
-        symbol: "BTC/USD".to_owned(),
+        symbol: "BTC/GBP".to_owned(),
         side: Side::Buy,
         order_type: OrderType::Limit,
         time_in_force: TimeInForce::Gtc,
@@ -240,7 +243,7 @@ fn paper_broker_enforces_instrument_minimums_and_long_only_inventory() {
         Decimal::new(10_000, 0),
         VenueFeeSchedule::default(),
     );
-    let sym = Symbol::parse("BTC/USD").unwrap();
+    let sym = Symbol::parse("BTC/GBP").unwrap();
     broker.register_instrument(InstrumentMeta {
         symbol: sym.clone(),
         order_min: Decimal::from_str("0.001").unwrap(),
@@ -256,20 +259,20 @@ fn paper_broker_enforces_instrument_minimums_and_long_only_inventory() {
         last: Decimal::new(10_005, 0),
     });
 
-    let too_small = OrderRequest::market("cid-small", "BTC/USD", Side::Buy, "0.0005");
+    let too_small = OrderRequest::market("cid-small", "BTC/GBP", Side::Buy, "0.0005");
     assert!(matches!(
         broker.submit(&too_small),
         Err(BrokerError::Rejected(_))
     ));
 
     // Market order below cost_min (0.005 * 10010 = 50.05 < 100) rejected.
-    let below_cost = OrderRequest::market("cid-cost", "BTC/USD", Side::Buy, "0.005");
+    let below_cost = OrderRequest::market("cid-cost", "BTC/GBP", Side::Buy, "0.005");
     assert!(matches!(
         broker.submit(&below_cost),
         Err(BrokerError::Rejected(_))
     ));
 
-    let short_sell = OrderRequest::market("cid-short", "BTC/USD", Side::Sell, "0.01");
+    let short_sell = OrderRequest::market("cid-short", "BTC/GBP", Side::Sell, "0.01");
     assert!(matches!(
         broker.submit(&short_sell),
         Err(BrokerError::Rejected(_))
@@ -283,7 +286,8 @@ proptest! {
         broker.set_latency_ms(0);
         let qty = Decimal::new(qty_millis as i64, 3);
         let t0 = Utc.with_ymd_and_hms(2026, 12, 12, 18, 0, 0).unwrap();
-        let mut req = OrderRequest::market("same-id", "BTC/USD", Side::Buy, qty.to_string());
+        broker.on_market_event(&paper_depth::snapshot("BTC/GBP", t0, 1000, 1001));
+        let mut req = OrderRequest::market("same-id", "BTC/GBP", Side::Buy, qty.to_string());
         req.created_at_utc = Some(t0);
 
         let a1 = broker.submit(&req).unwrap();
@@ -291,7 +295,7 @@ proptest! {
         prop_assert_eq!(a1.broker_order_id, a2.broker_order_id);
 
         let fills = broker.on_market_event(&MarketEvent::Tick {
-            symbol: Symbol::parse("BTC/USD").unwrap(),
+            symbol: Symbol::parse("BTC/GBP").unwrap(),
             timestamp: t0 + Duration::seconds(1),
             bid: Decimal::new(1000, 0),
             ask: Decimal::new(1001, 0),
@@ -299,7 +303,7 @@ proptest! {
         });
         prop_assert_eq!(fills.len(), 1);
         prop_assert!(fills[0].fee_amount >= Decimal::ZERO);
-        prop_assert!(broker.position_qty("BTC/USD") >= Decimal::ZERO);
+        prop_assert!(broker.position_qty("BTC/GBP") >= Decimal::ZERO);
     }
 }
 
@@ -422,7 +426,7 @@ fn paper_broker_reports_ioc_zero_fill_and_remainder_cancellations() {
         VenueFeeSchedule::default(),
     );
     broker.set_latency_ms(0);
-    let sym = Symbol::parse("BTC/USD").unwrap();
+    let sym = Symbol::parse("BTC/GBP").unwrap();
     let t0 = Utc.with_ymd_and_hms(2026, 12, 12, 18, 0, 0).unwrap();
 
     // Zero-fill IOC against an empty bid/ask side cancels and is reported.
@@ -433,7 +437,7 @@ fn paper_broker_reports_ioc_zero_fill_and_remainder_cancellations() {
         asks: vec![],
         sequence: 1,
     });
-    let mut zero_req = OrderRequest::market("cid-zero", "BTC/USD", Side::Buy, "1");
+    let mut zero_req = OrderRequest::market("cid-zero", "BTC/GBP", Side::Buy, "1");
     zero_req.created_at_utc = Some(t0);
     let zero_ack = broker.submit(&zero_req).unwrap();
     let zero_fills = broker.on_market_event(&MarketEvent::Tick {
@@ -448,7 +452,7 @@ fn paper_broker_reports_ioc_zero_fill_and_remainder_cancellations() {
     assert_eq!(cancels.len(), 1);
     assert_eq!(cancels[0].broker_order_id, zero_ack.broker_order_id);
     assert_eq!(cancels[0].client_order_id, "cid-zero");
-    assert_eq!(cancels[0].symbol, "BTC/USD");
+    assert_eq!(cancels[0].symbol, "BTC/GBP");
     assert_eq!(cancels[0].side, Side::Buy);
     assert!(broker.take_cancelled_orders().is_empty());
 
@@ -466,7 +470,7 @@ fn paper_broker_reports_ioc_zero_fill_and_remainder_cancellations() {
         }],
         sequence: 2,
     });
-    let mut rem_req = OrderRequest::market("cid-rem", "BTC/USD", Side::Buy, "2");
+    let mut rem_req = OrderRequest::market("cid-rem", "BTC/GBP", Side::Buy, "2");
     rem_req.created_at_utc = Some(t0 + Duration::seconds(2));
     let rem_ack = broker.submit(&rem_req).unwrap();
     let rem_fills = broker.on_market_event(&MarketEvent::Tick {
@@ -491,10 +495,11 @@ fn paper_broker_default_latency_is_nonzero_and_configurable() {
         Decimal::new(100_000, 0),
         VenueFeeSchedule::default(),
     );
-    let sym = Symbol::parse("BTC/USD").unwrap();
+    let sym = Symbol::parse("BTC/GBP").unwrap();
     let t0 = Utc.with_ymd_and_hms(2026, 12, 12, 18, 0, 0).unwrap();
 
-    let mut req = OrderRequest::market("cid-default-latency", "BTC/USD", Side::Buy, "0.01");
+    broker.on_market_event(&paper_depth::snapshot("BTC/GBP", t0, 9990, 10000));
+    let mut req = OrderRequest::market("cid-default-latency", "BTC/GBP", Side::Buy, "0.01");
     req.created_at_utc = Some(t0);
     broker.submit(&req).unwrap();
 
@@ -522,7 +527,8 @@ fn paper_broker_default_latency_is_nonzero_and_configurable() {
         VenueFeeSchedule::default(),
     );
     tuned.set_latency_ms(200);
-    let mut req2 = OrderRequest::market("cid-tuned-latency", "BTC/USD", Side::Buy, "0.01");
+    tuned.on_market_event(&paper_depth::snapshot("BTC/GBP", t0, 9990, 10000));
+    let mut req2 = OrderRequest::market("cid-tuned-latency", "BTC/GBP", Side::Buy, "0.01");
     req2.created_at_utc = Some(t0);
     tuned.submit(&req2).unwrap();
     let not_yet = tuned.on_market_event(&MarketEvent::Tick {
@@ -559,6 +565,7 @@ fn paper_broker_books_non_gbp_cash_at_fx_rate_and_gbp_at_identity() {
     let broker = PaperFillBroker::new("kraken", Decimal::new(100_000, 0), fees.clone());
     broker.set_latency_ms(0);
     broker.set_gbp_fx_rate(Decimal::from_str("0.79").unwrap());
+    broker.on_market_event(&paper_depth::snapshot("BTC/USD", t0, 9990, 10000));
     let mut req = OrderRequest::market("cid-fx-usd", "BTC/USD", Side::Buy, "1");
     req.created_at_utc = Some(t0);
     broker.submit(&req).unwrap();
@@ -587,6 +594,7 @@ fn paper_broker_books_non_gbp_cash_at_fx_rate_and_gbp_at_identity() {
     let broker_gbp = PaperFillBroker::new("kraken", Decimal::new(100_000, 0), fees.clone());
     broker_gbp.set_latency_ms(0);
     broker_gbp.set_gbp_fx_rate(Decimal::from_str("0.79").unwrap());
+    broker_gbp.on_market_event(&paper_depth::snapshot("BTC/GBP", t0, 999, 1000));
     let mut req_gbp = OrderRequest::market("cid-fx-gbp", "BTC/GBP", Side::Buy, "1");
     req_gbp.created_at_utc = Some(t0);
     broker_gbp.submit(&req_gbp).unwrap();
@@ -617,6 +625,7 @@ fn paper_broker_books_non_gbp_cash_at_fx_rate_and_gbp_at_identity() {
     let broker_map = PaperFillBroker::new("kraken", Decimal::new(100_000, 0), fees);
     broker_map.set_latency_ms(0);
     broker_map.set_gbp_fx_rates(rates);
+    broker_map.on_market_event(&paper_depth::snapshot("BTC/USD", t0, 1990, 2000));
     let mut req_map = OrderRequest::market("cid-fx-map", "BTC/USD", Side::Buy, "1");
     req_map.created_at_utc = Some(t0);
     broker_map.submit(&req_map).unwrap();
@@ -648,6 +657,7 @@ fn paper_broker_reports_stuck_open_orders_after_max_age() {
         VenueFeeSchedule::default(),
     );
     broker.set_latency_ms(0);
+    broker.set_gbp_fx_rate(Decimal::new(79, 2));
     let t0 = Utc.with_ymd_and_hms(2026, 12, 12, 18, 0, 0).unwrap();
     let limit = OrderRequest {
         client_order_id: "cid-stuck".to_owned(),

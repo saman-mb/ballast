@@ -1,3 +1,6 @@
+#[path = "support/paper_depth.rs"]
+mod paper_depth;
+
 use ballast_engine::adapter::mock::FixtureMockAdapter;
 use ballast_engine::paper_broker::{PaperFillBroker, VenueFeeSchedule};
 use ballast_engine::regime::Regime;
@@ -28,6 +31,10 @@ async fn e2e_fake_ws_to_paper_fill_and_sqlite_persistence() {
         let mut ws = accept_async(stream).await.unwrap();
         let _ = ws.next().await;
         let t0 = Utc::now() + Duration::seconds(2);
+        let book = paper_depth::snapshot("BTC/GBP", t0 - Duration::seconds(1), 50_000, 50_010);
+        ws.send(Message::Text(serde_json::to_string(&book).unwrap().into()))
+            .await
+            .unwrap();
         let tick = serde_json::json!({
             "event_type": "tick",
             "symbol": "BTC/GBP",
@@ -326,6 +333,7 @@ fn e2e_non_gbp_fill_books_gbp_cash_and_ledger_matches_broker() {
             &mut audit,
         )
         .unwrap();
+    broker.on_market_event(&paper_depth::snapshot("SOL/USD", t0, 99, 100));
     let fills = broker.on_market_event(&MarketEvent::Tick {
         symbol: sol,
         timestamp: t0 + Duration::seconds(1),
@@ -372,6 +380,10 @@ async fn e2e_fake_ws_duplicate_market_event_yields_one_fill_and_one_ledger_row()
         let mut ws = accept_async(stream).await.unwrap();
         let _ = ws.next().await;
         let t0 = Utc::now() + Duration::seconds(2);
+        let book = paper_depth::snapshot("BTC/GBP", t0 - Duration::seconds(1), 50_000, 50_010);
+        ws.send(Message::Text(serde_json::to_string(&book).unwrap().into()))
+            .await
+            .unwrap();
         let tick = serde_json::json!({
             "event_type": "tick",
             "symbol": "BTC/GBP",

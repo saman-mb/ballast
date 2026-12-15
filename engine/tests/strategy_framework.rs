@@ -1,3 +1,6 @@
+#[path = "support/paper_depth.rs"]
+mod paper_depth;
+
 use ballast_engine::agent_client::{
     read_spool_signals, FeatureSnapshotV1, MetaFilterAction, MetaFilterResponseV1,
     OpenAiMetaFilterClient,
@@ -372,6 +375,7 @@ fn kill_switch_engaged_blocks_entries_but_allows_exits_and_reductions() {
         &enter, &allowlist, &ks_clear, &mut rm, &broker, &mut audit, 50, 0, 10_000, 0,
     )
     .unwrap();
+    broker.on_market_event(&paper_depth::snapshot("BTC/GBP", t0, 49_990, 50_000));
     let trade_open = MarketEvent::Trade {
         symbol: sym.clone(),
         timestamp: t0 + chrono::Duration::seconds(10),
@@ -412,7 +416,7 @@ fn kill_switch_engaged_blocks_entries_but_allows_exits_and_reductions() {
         expected_move_bps: 0,
         candle_close_utc: t0 + chrono::Duration::seconds(20),
     };
-    route_intent_to_paper_broker(
+    let exit_id = route_intent_to_paper_broker(
         &exit,
         &allowlist,
         &ks_engaged,
@@ -426,7 +430,8 @@ fn kill_switch_engaged_blocks_entries_but_allows_exits_and_reductions() {
     )
     .unwrap();
 
-    // And an open long can be reduced after the switch trips.
+    // Cancel the full reservation before checking an alternative reduction.
+    ballast_engine::Broker::cancel(&broker, &exit_id).unwrap();
     let reduce = Intent {
         intent_id: "ks-reduce-1".to_owned(),
         symbol: sym.clone(),
@@ -501,6 +506,7 @@ fn force_flatten_is_idempotent_when_an_exit_is_already_pending() {
         &enter, &allowlist, &ks_clear, &mut rm, &broker, &mut audit, 50, 0, 10_000, 0,
     )
     .unwrap();
+    broker.on_market_event(&paper_depth::snapshot("BTC/GBP", t0, 49_990, 50_000));
     let trade_open = MarketEvent::Trade {
         symbol: sym.clone(),
         timestamp: t0 + chrono::Duration::seconds(10),
