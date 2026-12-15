@@ -424,7 +424,7 @@ impl ReadOnlyLedger {
             .conn
             .prepare(
                 "SELECT account_id, recorded_at_utc, equity_gbp
-                 FROM equity_snapshots ORDER BY recorded_at_utc ASC, rowid ASC",
+                 FROM (SELECT rowid AS seq, * FROM equity_snapshots ORDER BY rowid DESC LIMIT 8192) ORDER BY recorded_at_utc ASC, seq ASC",
             )
             .map_err(|e| format!("prepare equity snapshots query failed: {e}"))?;
         let rows = stmt

@@ -278,7 +278,7 @@ fn render_header(
     let scope = state
         .selected_account
         .clone()
-        .unwrap_or_else(|| "all accounts".to_owned());
+        .unwrap_or_else(|| "controls".to_owned());
     if area.height < 3 || area.width < 90 {
         let mut spans = vec![
             Span::styled("ballast", theme.bold(Tone::Accent)),
@@ -554,9 +554,9 @@ fn render_footer(
         }
         OperatorPrompt::ConfirmSetAutonomy { enabled } => {
             let msg = if *enabled {
-                "Enable autonomous strategy steering? "
+                "Enable shadow experiments? "
             } else {
-                "Pause autonomous steering (advisory only)? "
+                "Pause shadow experiments? "
             };
             lines.push(Line::from(vec![
                 Span::styled(msg, theme.bold(Tone::Warn)),
@@ -565,7 +565,7 @@ fn render_footer(
         }
     }
     if operator.is_prompting() {
-        let prompt_y = area.y + u16::from(!operator.error.is_none());
+        let prompt_y = area.y + u16::from(operator.error.is_some());
         if prompt_y < area.y + area.height {
             layout.push(
                 Rect::new(area.x, prompt_y, area.width / 2, 1),
@@ -1282,7 +1282,7 @@ fn render_agent_brain_body(
         )));
     }
     frame.render_widget(
-        Paragraph::new(dec_lines).block(panel_block("autonomous decisioning & steering", theme)),
+        Paragraph::new(dec_lines).block(panel_block("shadow decisions", theme)),
         detail_rect,
     );
 

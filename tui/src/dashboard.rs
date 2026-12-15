@@ -79,11 +79,12 @@ pub fn summarize(state: &ViewState) -> Result<AccountSummary, String> {
             }
         }
     }
-    let equity: Option<Decimal> = if latest_equity.is_empty() {
-        None
-    } else {
-        Some(latest_equity.values().map(|(_, equity)| *equity).sum())
-    };
+    let equity: Option<Decimal> =
+        if latest_equity.is_empty() || latest_equity.len() != accounts.len() {
+            None
+        } else {
+            Some(latest_equity.values().map(|(_, equity)| *equity).sum())
+        };
     let snapshotted_cash: Decimal = accounts
         .iter()
         .filter(|a| latest_equity.contains_key(&a.account_id))
@@ -116,14 +117,21 @@ pub fn equity_curve(state: &ViewState) -> Result<EquityCurve, String> {
             }
         }
         None => {
-            let mut by_time: BTreeMap<String, Decimal> = BTreeMap::new();
-            for snapshot in &state.equity_snapshots {
-                let equity = parse_decimal("equity_snapshots.equity_gbp", &snapshot.equity_gbp)?;
-                *by_time
-                    .entry(snapshot.recorded_at_utc.clone())
-                    .or_insert(Decimal::ZERO) += equity;
+            // Each account is written separately. Emit only after every control
+            // has supplied a fresh mark so the curve never shows a partial portfolio.
+            let accounts = state.accounts_in_scope();
+            let mut batch = BTreeMap::new();
+            for row in &state.equity_snapshots {
+                if !accounts.iter().any(|a| a.account_id == row.account_id) {
+                    continue;
+                }
+                let equity = parse_decimal("equity_snapshots.equity_gbp", &row.equity_gbp)?;
+                batch.insert(&row.account_id, equity);
+                if batch.len() == accounts.len() {
+                    points.push(batch.values().copied().sum::<Decimal>().to_string());
+                    batch.clear();
+                }
             }
-            points.extend(by_time.values().map(|value| value.to_string()));
         }
     }
     if points.len() > MAX_CURVE_POINTS {
@@ -359,5 +367,20 @@ mod tests {
         let all = summarize(&state).unwrap();
         assert_eq!(all.equity_gbp.as_deref(), Some("2000.00"));
         assert_eq!(all.exposure_gbp.as_deref(), Some("-6.894321"));
+    }
+
+    #[test]
+    fn controls_exclude_shadow_cash_and_pair_asynchronous_marks() {
+        let mut state = state_with_decimal_fixture();
+        let mut shadow = state.accounts[0].clone();
+        shadow.account_id = "news_a".to_string();
+        state.accounts.push(shadow);
+        for row in &mut state.equity_snapshots {
+            if row.account_id == "strategy_b" {
+                row.recorded_at_utc.push('1');
+            }
+        }
+        assert_eq!(summarize(&state).unwrap().cash_gbp, "2006.894321");
+        assert_eq!(equity_curve(&state).unwrap().points_gbp, vec!["2000.00"; 3]);
     }
 }

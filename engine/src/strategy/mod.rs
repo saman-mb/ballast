@@ -221,7 +221,7 @@ pub struct H1Rollup {
 
 impl H1Rollup {
     /// Feed a closed `M5` candle. Returns a completed `H1` candle when the
-    /// `:55` bar closes or when a new UTC hour begins after a complete hour.
+    /// `:55` bar closes and all preceding bars are present.
     pub fn push_m5(&mut self, candle: &ClosedCandle) -> Option<ClosedCandle> {
         if candle.interval != CandleInterval::M5 {
             return None;
@@ -230,23 +230,14 @@ impl H1Rollup {
         let bucket_secs = ts - ts.rem_euclid(3_600);
         let bucket_start = Utc.timestamp_opt(bucket_secs, 0).single()?;
         let bucket_end = bucket_start + chrono::Duration::seconds(3_600);
-        let mut emitted = None;
+        if ts.rem_euclid(300) != 0
+            || candle.close_time != candle.open_time + chrono::Duration::minutes(5)
+        {
+            return None;
+        }
 
         if let Some(prev) = self.buckets.get(&candle.symbol) {
             if bucket_start > prev.open_time {
-                if prev.started_at_open {
-                    emitted = Some(ClosedCandle {
-                        symbol: candle.symbol.clone(),
-                        interval: CandleInterval::H1,
-                        open_time: prev.open_time,
-                        close_time: prev.open_time + chrono::Duration::seconds(3_600),
-                        open: prev.open,
-                        high: prev.high,
-                        low: prev.low,
-                        close: prev.close,
-                        volume: prev.volume,
-                    });
-                }
                 self.buckets.remove(&candle.symbol);
             } else if bucket_start < prev.open_time {
                 return None;
@@ -255,8 +246,10 @@ impl H1Rollup {
 
         if let Some(entry) = self.buckets.get_mut(&candle.symbol) {
             if candle.open_time <= entry.last_m5_open_time {
-                return emitted;
+                return None;
             }
+            entry.started_at_open &=
+                candle.open_time == entry.last_m5_open_time + chrono::Duration::minutes(5);
             entry.last_m5_open_time = candle.open_time;
             entry.high = entry.high.max(candle.high);
             entry.low = entry.low.min(candle.low);
@@ -281,8 +274,8 @@ impl H1Rollup {
         if candle.close_time >= bucket_end {
             let done = self.buckets.remove(&candle.symbol);
             if let Some(done) = done {
-                if done.started_at_open && emitted.is_none() {
-                    emitted = Some(ClosedCandle {
+                if done.started_at_open {
+                    return Some(ClosedCandle {
                         symbol: candle.symbol.clone(),
                         interval: CandleInterval::H1,
                         open_time: done.open_time,
@@ -297,7 +290,7 @@ impl H1Rollup {
             }
         }
 
-        emitted
+        None
     }
 }
 
@@ -428,7 +421,7 @@ mod tests {
     }
 
     #[test]
-    fn h1_rollup_emits_on_55_bar_skips_partial_hour_and_flushes_on_rollover() {
+    fn h1_rollup_emits_on_55_bar_rejects_partial_hours_and_gaps() {
         let sym = Symbol::parse("BTC/GBP").unwrap();
         let mut rollup = H1Rollup::default();
 
@@ -468,20 +461,18 @@ mod tests {
         assert_eq!(h1.close, Decimal::new(160, 0));
         assert_eq!(h1.volume, Decimal::new(25, 0));
 
-        // Missed :55 bar still flushes 12:00..12:50 when 13:00 arrives.
-        for m in (0..=50).step_by(5) {
-            assert!(rollup
-                .push_m5(&m5_candle(&sym, 12, m, 200, 210, 195, 205, 1))
-                .is_none());
+        for (hour, missing) in [(12, 55), (13, 25)] {
+            for minute in (0..=55).step_by(5).filter(|m| *m != missing) {
+                assert!(
+                    rollup
+                        .push_m5(&m5_candle(&sym, hour, minute, 100, 105, 95, 102, 1))
+                        .is_none(),
+                    "missing bar {missing}"
+                );
+            }
         }
-        let rolled = rollup
-            .push_m5(&m5_candle(&sym, 13, 0, 300, 305, 295, 302, 4))
-            .expect("13:00 flushes previous hour");
-        assert_eq!(
-            rolled.open_time,
-            Utc.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap()
-        );
-        assert_eq!(rolled.close, Decimal::new(205, 0));
-        assert_eq!(rolled.volume, Decimal::new(11, 0));
+        assert!(rollup
+            .push_m5(&m5_candle(&sym, 14, 0, 100, 105, 95, 102, 1))
+            .is_none());
     }
 }

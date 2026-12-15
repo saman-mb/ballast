@@ -460,7 +460,9 @@ fn event_timestamp(ev: &MarketEvent) -> Option<chrono::DateTime<Utc>> {
         | MarketEvent::BookDelta { timestamp, .. }
         | MarketEvent::Status { timestamp, .. }
         | MarketEvent::Heartbeat { timestamp } => Some(*timestamp),
-        MarketEvent::Candle { close_time, .. } => Some(*close_time),
+        MarketEvent::Candle {
+            close_time, closed, ..
+        } => closed.then_some(*close_time),
     }
 }
 
@@ -641,7 +643,7 @@ fn submit_intent_to_paper(
     entry_feature: Option<&EntryFeatureRecord>,
 ) -> bool {
     let mut scoped_intent = intent.clone();
-    if acct.ends_with("_shadow") && !scoped_intent.intent_id.starts_with(&format!("{acct}-")) {
+    if !scoped_intent.intent_id.starts_with(&format!("{acct}-")) {
         scoped_intent.intent_id = format!("{acct}-{}", scoped_intent.intent_id);
     }
     let effective_switch = if matches!(scoped_intent.kind, crate::strategy::IntentKind::EnterLong) {
@@ -2698,4 +2700,82 @@ pub async fn run_daemon_until_shutdown(
 
     let _ = ws_handle.await;
     Ok(())
+}
+
+#[cfg(test)]
+mod safety_tests {
+    use super::*;
+
+    #[test]
+    fn unclosed_candle_cannot_advance_session() {
+        let ts = Utc::now();
+        let candle = MarketEvent::Candle {
+            symbol: Symbol::parse("BTC/GBP").unwrap(),
+            interval: CandleInterval::H1,
+            open_time: ts,
+            close_time: ts + chrono::Duration::hours(1),
+            open: Decimal::ONE,
+            high: Decimal::ONE,
+            low: Decimal::ONE,
+            close: Decimal::ONE,
+            volume: Decimal::ZERO,
+            closed: false,
+        };
+        assert!(event_timestamp(&candle).is_none());
+    }
+
+    #[test]
+    fn identical_primary_intents_have_distinct_durable_orders() {
+        let ledger = PaperLedger::open_in_memory().unwrap();
+        let mut audit = MemoryAuditLog::new();
+        let ks = KillSwitch::clear("fixture").unwrap();
+        ledger
+            .record_kill_switch(&ks, "fixture", &mut audit)
+            .unwrap();
+        for acct in ["strategy_a", "strategy_b"] {
+            ledger.ensure_account(acct, Decimal::from(1000)).unwrap();
+            let mut strat = build_strategy("trend_breakout", GbpFxRates::new()).unwrap();
+            let mut rm = RiskManager::new(
+                crate::risk::RiskLimits::scaffold_defaults(),
+                DailyControlsConfig::default(),
+                Utc::now().date_naive(),
+            );
+            let broker = PaperFillBroker::new_for_account(
+                acct,
+                "paper",
+                Decimal::from(1000),
+                Default::default(),
+            );
+            let intent = Intent {
+                intent_id: "stra-ent-1".into(),
+                symbol: Symbol::parse("BTC/GBP").unwrap(),
+                kind: IntentKind::EnterLong,
+                order_type: crate::broker::OrderType::Limit,
+                limit_price: Some(Decimal::from(100)),
+                post_only: false,
+                quantity: Decimal::ONE,
+                expected_move_bps: 1000,
+                candle_close_utc: Utc::now(),
+            };
+            let ok = submit_intent_to_paper(
+                &intent,
+                acct,
+                strat.as_mut(),
+                &Allowlist::example_liquid_crypto(),
+                &ks,
+                &mut rm,
+                &broker,
+                &ledger,
+                &mut audit,
+                &GbpFxRates::new(),
+                100,
+                Decimal::ZERO,
+                Decimal::from(100),
+                "test",
+                None,
+            );
+            assert!(ok);
+        }
+        assert_eq!(ledger.recover().unwrap().open_orders.len(), 2);
+    }
 }

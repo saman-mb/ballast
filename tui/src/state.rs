@@ -149,6 +149,10 @@ impl Default for ViewState {
     }
 }
 
+fn control(id: &str) -> bool {
+    matches!(id, "strategy_a" | "strategy_b")
+}
+
 impl ViewState {
     #[must_use]
     pub fn new() -> Self {
@@ -541,7 +545,11 @@ impl ViewState {
     #[must_use]
     pub fn accounts_in_scope(&self) -> Vec<&AccountView> {
         match &self.selected_account {
-            None => self.accounts.iter().collect(),
+            None => self
+                .accounts
+                .iter()
+                .filter(|a| control(&a.account_id))
+                .collect(),
             Some(id) => self
                 .accounts
                 .iter()
@@ -555,7 +563,7 @@ impl ViewState {
         self.positions
             .iter()
             .filter(|p| match &self.selected_account {
-                None => true,
+                None => control(&p.account_id),
                 Some(id) => &p.account_id == id,
             })
             .filter(|p| match Decimal::from_str(&p.quantity) {
@@ -570,7 +578,7 @@ impl ViewState {
         self.working_orders
             .iter()
             .filter(|o| match &self.selected_account {
-                None => true,
+                None => control(&o.account_id),
                 Some(id) => &o.account_id == id,
             })
             .collect()
@@ -581,7 +589,7 @@ impl ViewState {
         self.recent_fills
             .iter()
             .filter(|f| match &self.selected_account {
-                None => true,
+                None => f.account_id.as_deref().is_some_and(control),
                 Some(id) => f.account_id.as_deref() == Some(id.as_str()),
             })
             .collect()
@@ -590,7 +598,13 @@ impl ViewState {
     #[must_use]
     pub fn fills_in_scope_count(&self) -> usize {
         match &self.selected_account {
-            None => self.fills,
+            None if self.accounts.iter().all(|a| control(&a.account_id)) => self.fills,
+            None => self
+                .fill_counts_by_account
+                .iter()
+                .filter(|(id, _)| control(id))
+                .map(|(_, count)| *count)
+                .sum(),
             Some(id) => self.fill_counts_by_account.get(id).copied().unwrap_or(0),
         }
     }
@@ -600,7 +614,7 @@ impl ViewState {
         self.recent_orders
             .iter()
             .filter(|o| match &self.selected_account {
-                None => true,
+                None => o.account_id.as_deref().is_some_and(control),
                 Some(id) => o.account_id.as_deref() == Some(id.as_str()),
             })
             .collect()
