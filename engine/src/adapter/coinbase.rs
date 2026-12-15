@@ -36,7 +36,7 @@ struct PendingCandle {
 pub struct CoinbaseAdapter {
     last_candle_fetch: Option<Instant>,
     pending_candles: Mutex<HashMap<String, PendingCandle>>,
-    book_sequence: Mutex<Option<u64>>,
+    wire_sequence: Mutex<Option<u64>>,
 }
 
 impl Clone for CoinbaseAdapter {
@@ -44,7 +44,7 @@ impl Clone for CoinbaseAdapter {
         Self {
             last_candle_fetch: self.last_candle_fetch,
             pending_candles: Mutex::new(HashMap::new()),
-            book_sequence: Mutex::new(None),
+            wire_sequence: Mutex::new(None),
         }
     }
 }
@@ -55,7 +55,7 @@ impl CoinbaseAdapter {
         Self {
             last_candle_fetch: None,
             pending_candles: Mutex::new(HashMap::new()),
-            book_sequence: Mutex::new(None),
+            wire_sequence: Mutex::new(None),
         }
     }
 
@@ -199,7 +199,7 @@ impl MarketDataAdapter for CoinbaseAdapter {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        *self.book_sequence.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.wire_sequence.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     fn parse_ws_message(&self, raw: &str) -> Result<Vec<MarketEvent>, AdapterError> {
@@ -215,21 +215,19 @@ impl MarketDataAdapter for CoinbaseAdapter {
             .transpose()?
             .unwrap_or_else(Utc::now);
 
-        if channel == "heartbeats" {
-            return Ok(vec![MarketEvent::Heartbeat { timestamp: ts }]);
-        }
-
-        // Coinbase sequences the whole level2 channel, across all products.
-        if matches!(channel, "l2_data" | "level2") {
-            let mut previous = self.book_sequence.lock().unwrap_or_else(|e| e.into_inner());
+        // The public endpoint increments sequence_num across the whole socket,
+        // including subscription acknowledgements, trades and heartbeats.
+        {
+            let mut previous = self.wire_sequence.lock().unwrap_or_else(|e| e.into_inner());
             if previous
                 .is_some_and(|n| n.checked_add(1) != msg.sequence_num || msg.sequence_num.is_none())
             {
-                return Err(AdapterError::Desync(
-                    "Coinbase level2 sequence gap".to_owned(),
-                ));
+                return Err(AdapterError::Desync("Coinbase stream sequence gap".into()));
             }
             *previous = msg.sequence_num;
+        }
+        if channel == "heartbeats" {
+            return Ok(vec![MarketEvent::Heartbeat { timestamp: ts }]);
         }
 
         let mut out = Vec::new();

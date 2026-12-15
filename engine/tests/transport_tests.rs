@@ -310,7 +310,7 @@ async fn book_resync_gates_deltas_per_symbol_until_snapshot() {
 }
 
 #[tokio::test]
-async fn book_resync_hook_reseeds_snapshot_before_each_connection() {
+async fn book_resync_hook_seeds_after_subscribing_on_every_connection() {
     use ballast_engine::transport::BookResync;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -332,9 +332,14 @@ async fn book_resync_hook_reseeds_snapshot_before_each_connection() {
     });
 
     let hook_calls = Arc::new(AtomicUsize::new(0));
+    let sessions = conns.clone();
     let hook_calls_c = Arc::clone(&hook_calls);
     let resync = BookResync::new(move || {
         let calls = Arc::clone(&hook_calls_c);
+        assert!(
+            sessions.load(Ordering::SeqCst) > calls.load(Ordering::SeqCst),
+            "the WebSocket must be open before snapshots so intervening depth can be buffered"
+        );
         async move {
             let n = calls.fetch_add(1, Ordering::SeqCst);
             if n == 0 {
@@ -387,7 +392,7 @@ async fn book_resync_hook_reseeds_snapshot_before_each_connection() {
     let _ = handle.await;
     assert_eq!(
         snapshots, 2,
-        "each connection must be preceded by a resync snapshot"
+        "each successful resync must publish its snapshot"
     );
     assert!(hook_calls.load(Ordering::SeqCst) >= 3);
     assert!(conns.load(Ordering::SeqCst) >= 2);

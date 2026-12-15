@@ -105,8 +105,16 @@ impl BinanceAdapter {
         let mut events = Vec::with_capacity(symbols.len());
         for sym in symbols {
             let url = self.depth_snapshot_url(rest_base, sym, limit)?;
+            // WebSocket deltas can arrive during the REST response. Its local
+            // completion time is later than their venue timestamps. Use the
+            // request start as a conservative bound on snapshot freshness.
+            let requested = Utc::now();
             let body = http.get_text(&url).await?;
-            events.push(self.parse_depth_snapshot_json(sym, &body)?);
+            let mut snapshot = self.parse_depth_snapshot_json(sym, &body)?;
+            if let MarketEvent::BookSnapshot { timestamp, .. } = &mut snapshot {
+                *timestamp = requested;
+            }
+            events.push(snapshot);
         }
         Ok(events)
     }

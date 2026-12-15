@@ -243,7 +243,7 @@ pub type BookResyncFuture = Pin<Box<dyn Future<Output = Result<Vec<MarketEvent>,
 type BookResyncFn = Arc<dyn Fn() -> BookResyncFuture + Send + Sync>;
 
 /// Hook that re-fetches order-book snapshots (e.g. REST `/api/v3/depth`)
-/// before each WebSocket connection attempt when `require_book_resync` is set.
+/// after subscribing to each new socket when `require_book_resync` is set.
 #[derive(Clone)]
 pub struct BookResync {
     hook: BookResyncFn,
@@ -312,50 +312,6 @@ pub async fn run_public_ws_loop(
         }
 
         adapter.reset_session();
-        // Re-seed snapshots before every connection attempt (including inner
-        // reconnects). A failed seed is retried with backoff rather than
-        // connecting with an unseeded/stale book.
-        let mut preloaded_snapshots: Vec<MarketEvent> = Vec::new();
-        if config.require_book_resync {
-            if let Some(resync) = &config.book_resync {
-                let fetched = tokio::select! {
-                    r = resync.fetch() => Some(r),
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
-                            return;
-                        }
-                        None
-                    }
-                };
-                let Some(fetched) = fetched else { continue };
-                match fetched {
-                    Ok(events) => preloaded_snapshots = events,
-                    Err(err) => {
-                        tracing::warn!(error = %err, "book resync failed; retrying before connecting");
-                        send_status(
-                            &events_tx,
-                            FeedStatus::Reconnecting,
-                            format!("book resync failed: {err}"),
-                        )
-                        .await;
-                        let delay = config
-                            .backoff
-                            .delay_for_attempt(attempt, u64::from(attempt).wrapping_mul(17));
-                        attempt = attempt.saturating_add(1);
-                        tokio::select! {
-                            _ = sleep(delay) => {}
-                            _ = shutdown_rx.changed() => {
-                                if *shutdown_rx.borrow() {
-                                    return;
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                }
-            }
-        }
-
         match connect_async(&config.url).await {
             Ok((ws_stream, _)) => {
                 let (mut write, mut read) = ws_stream.split();
@@ -373,6 +329,51 @@ pub async fn run_public_ws_loop(
                 }
 
                 if sub_ok {
+                    // Subscribe first. The socket buffers deltas during the bounded
+                    // REST read. The adapter discards updates covered by its snapshot
+                    // and requires the first newer range to bridge its lastUpdateId.
+                    let mut preloaded_snapshots: Vec<MarketEvent> = Vec::new();
+                    if config.require_book_resync {
+                        if let Some(resync) = &config.book_resync {
+                            let fetched = tokio::select! {
+                                r = resync.fetch() => Some(r),
+                                _ = shutdown_rx.changed() => {
+                                    if *shutdown_rx.borrow() {
+                                        return;
+                                    }
+                                    None
+                                }
+                            };
+                            let Some(fetched) = fetched else { continue };
+                            match fetched {
+                                Ok(events) => preloaded_snapshots = events,
+                                Err(err) => {
+                                    tracing::warn!(error = %err, "book resync failed; resubscribing after backoff");
+                                    send_status(
+                                        &events_tx,
+                                        FeedStatus::Reconnecting,
+                                        format!("book resync failed: {err}"),
+                                    )
+                                    .await;
+                                    let delay = config.backoff.delay_for_attempt(
+                                        attempt,
+                                        u64::from(attempt).wrapping_mul(17),
+                                    );
+                                    attempt = attempt.saturating_add(1);
+                                    tokio::select! {
+                                        _ = sleep(delay) => {}
+                                        _ = shutdown_rx.changed() => {
+                                            if *shutdown_rx.borrow() {
+                                                return;
+                                            }
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+
                     let mut watchdog =
                         HeartbeatWatchdog::new(config.ping_interval, config.stale_timeout);
                     let mut feed = MarketIntegrity::default();
@@ -464,6 +465,7 @@ pub async fn run_public_ws_loop(
                                                 }
                                             }
                                             Err(AdapterError::Desync(reason)) => {
+                                                tracing::warn!(%reason,"market feed out of sequence, resubscribing");
                                                 let _ = events_tx.send(MarketEvent::Status {
                                                     timestamp: chrono::Utc::now(),
                                                     status: FeedStatus::Reconnecting,
