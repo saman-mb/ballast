@@ -775,8 +775,110 @@ async fn approved_shadow_entry_exceeding_risk_limits_is_rejected_without_touchin
     );
 }
 
+async fn spawn_raw_http_server(
+    status: &'static str,
+    body: &'static str,
+    delay_ms: u64,
+) -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_server = Arc::clone(&hits);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let hits = Arc::clone(&hits_server);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                hits.fetch_add(1, Ordering::SeqCst);
+                if delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    (addr, hits)
+}
+
+fn agent_yaml_with_timeout(
+    dir: &Path,
+    mode: &str,
+    base_url: &str,
+    spool_dir: &str,
+    timeout_ms: u64,
+) -> PathBuf {
+    let path = dir.join("agent.yaml");
+    let contents = format!(
+        "mode: {mode}\nbase_url: \"{base_url}/v1\"\nmodel: \"shadow-test\"\napi_key_env: \"\"\nspool_dir: \"{spool_dir}\"\nfeature_schema_version: 1\ntimeout_ms: {timeout_ms}\napi_cost_label: \"local\"\napi_cost_table:\n  local: \"0\"\n"
+    );
+    std::fs::write(&path, contents).unwrap();
+    path
+}
+
+async fn assert_shadow_flat_and_control_trading(db: &Path, hits: &Arc<AtomicUsize>) {
+    assert!(
+        hits.load(Ordering::SeqCst) >= 1,
+        "fixture must hit the endpoint"
+    );
+    assert!(
+        count_account_fills(db, "strategy_a") >= 1,
+        "control account must keep trading on agent failure"
+    );
+    assert_eq!(
+        account_count(db, "orders", "strategy_a_shadow"),
+        0,
+        "agent failure must produce a flat outcome with no shadow order"
+    );
+    assert_eq!(
+        count_account_fills(db, "strategy_a_shadow"),
+        0,
+        "agent failure must produce no shadow fill"
+    );
+    let conn = rusqlite::Connection::open(db).unwrap();
+    let (engaged, _): (i32, String) = conn
+        .query_row(
+            "SELECT engaged, reason FROM kill_switch_events ORDER BY rowid DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        engaged, 0,
+        "agent failure must not engage the global kill switch"
+    );
+    let control_halted: i64 = conn
+        .query_row(
+            "SELECT manual_or_error_halted FROM risk_state WHERE account_id = 'strategy_a'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(control_halted, 0, "control risk state must not be halted");
+    let veto_rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM risk_rejections WHERE code = 'meta_filter_veto'
+             AND signal_id LIKE 'strategy_a_shadow-%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        veto_rows >= 1,
+        "flat failure must be recorded as an audited meta_filter_veto"
+    );
+}
+
 #[tokio::test]
-async fn api_error_on_shadow_path_fails_open_without_halting_primary() {
+async fn api_error_on_shadow_path_is_flat_without_halting_primary() {
     let dir = tempdir().unwrap();
     let (mock_addr, hits) = spawn_meta_filter_error_server().await;
     let db = dir.path().join("api_error.sqlite");
@@ -790,44 +892,210 @@ async fn api_error_on_shadow_path_fails_open_without_halting_primary() {
         "0",
     );
     run_fixture(&db, agent, None, ws).await;
-    assert!(hits.load(Ordering::SeqCst) >= 1);
+    assert_shadow_flat_and_control_trading(&db, &hits).await;
+}
+
+#[tokio::test]
+async fn timeout_connection_failure_and_invalid_json_each_produce_a_flat_outcome() {
+    let dir = tempdir().unwrap();
+
+    // Invalid JSON body.
+    let (bad_json_addr, bad_json_hits) =
+        spawn_raw_http_server("200 OK", "not-json-at-all", 0).await;
+
+    // Timeout: response arrives after the configured 200 ms timeout.
+    let (slow_addr, slow_hits) = spawn_raw_http_server(
+        "200 OK",
+        "{\"choices\":[{\"message\":{\"content\":\"{}\"}}]}",
+        600,
+    )
+    .await;
+
+    // Connection failure: bind then drop so the port refuses connections.
+    let dead_addr = {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        listener.local_addr().unwrap()
+    };
+
+    let cases: [(&str, SocketAddr, Arc<AtomicUsize>, u64); 3] = [
+        ("invalid_json", bad_json_addr, bad_json_hits, 500),
+        ("timeout", slow_addr, slow_hits, 200),
+        (
+            "connection_failure",
+            dead_addr,
+            Arc::new(AtomicUsize::new(0)),
+            300,
+        ),
+    ];
+
+    for (name, addr, hits, timeout_ms) in cases {
+        let case_dir = dir.path().join(name);
+        std::fs::create_dir_all(&case_dir).unwrap();
+        let db = case_dir.join(format!("{name}.sqlite"));
+        cli_clear(&db, name).unwrap();
+        let ws = spawn_strategy_a_ws_fixture().await;
+        let agent = agent_yaml_with_timeout(
+            &case_dir,
+            "meta_filter",
+            &format!("http://{addr}"),
+            "agent/spool",
+            timeout_ms,
+        );
+        run_fixture(&db, agent, None, ws).await;
+
+        if name == "connection_failure" {
+            assert!(
+                count_account_fills(&db, "strategy_a") >= 1,
+                "control account must keep trading on connection failure"
+            );
+            assert_eq!(account_count(&db, "orders", "strategy_a_shadow"), 0);
+            assert_eq!(count_account_fills(&db, "strategy_a_shadow"), 0);
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            let veto_rows: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM risk_rejections WHERE code = 'meta_filter_veto'
+                     AND signal_id LIKE 'strategy_a_shadow-%'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(veto_rows >= 1, "connection failure must be recorded");
+        } else {
+            assert_shadow_flat_and_control_trading(&db, &hits).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn spool_mode_writes_schema_valid_signals_without_http_and_recovers_corrupt_files() {
+    use ballast_engine::agent_client::SignalDocumentV1;
+
+    let dir = tempdir().unwrap();
+    let (mock_addr, hits) = spawn_meta_filter_server("approve", "1", 10, 5).await;
+    let db = dir.path().join("spool.sqlite");
+    let spool_dir = dir.path().join("spool");
+    std::fs::create_dir_all(&spool_dir).unwrap();
+    std::fs::write(dir.path().join("spool-seed.json"), "{}").unwrap();
+    // Seed corrupt and abandoned files to prove recovery is fail-open.
+    std::fs::write(spool_dir.join("corrupt.json"), "not-json").unwrap();
+    std::fs::write(spool_dir.join(".abandoned.tmp"), "{partial").unwrap();
+
+    cli_clear(&db, "spool fixture").unwrap();
+    let ws = spawn_strategy_a_ws_fixture().await;
+    let agent = agent_yaml_with_timeout(
+        dir.path(),
+        "spool",
+        &format!("http://{mock_addr}"),
+        spool_dir.to_str().unwrap(),
+        500,
+    );
+    run_fixture(&db, agent, None, ws).await;
+
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "spool mode opens no socket");
     assert!(
         count_account_fills(&db, "strategy_a") >= 1,
-        "control must still fill"
+        "control account keeps trading in spool mode"
     );
+    assert_eq!(account_count(&db, "orders", "strategy_a_shadow"), 0);
+    assert_eq!(count_account_fills(&db, "strategy_a_shadow"), 0);
+    assert!(!spool_dir.join(".abandoned.tmp").exists());
     assert!(
-        count_account_fills(&db, "strategy_a_shadow") >= 1,
-        "shadow path must fail open and place the unfiltered entry"
+        spool_dir.join("rejected").exists(),
+        "corrupt spool entries are quarantined"
+    );
+
+    let mut valid_files: Vec<PathBuf> = std::fs::read_dir(&spool_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("json"))
+        .collect();
+    valid_files.sort();
+    assert!(
+        !valid_files.is_empty(),
+        "spool mode must write at least one signal document"
+    );
+    for path in valid_files {
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let doc: SignalDocumentV1 = serde_json::from_str(&raw).unwrap();
+        doc.validate().unwrap();
+        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        for required in [
+            "signal_id",
+            "emitted_at",
+            "source",
+            "venue",
+            "symbol",
+            "base_asset",
+            "quote_asset",
+            "side",
+            "intent",
+            "confidence",
+            "horizon",
+            "rationale",
+        ] {
+            assert!(value.get(required).is_some(), "missing {required} in {raw}");
+        }
+        assert_eq!(value["source"], "strategy");
+        assert_eq!(value["venue"], "paper");
+        assert_eq!(value["symbol"], "BTC/GBP");
+    }
+}
+
+#[tokio::test]
+async fn scale_up_above_strategy_intent_is_rejected_with_no_shadow_order() {
+    let dir = tempdir().unwrap();
+    let (mock_addr, hits) = spawn_meta_filter_server("scale", "1.5", 100, 50).await;
+    let db = dir.path().join("scale_up.sqlite");
+    cli_clear(&db, "scale up fixture").unwrap();
+    let ws = spawn_strategy_a_ws_fixture().await;
+    let agent = agent_yaml(
+        dir.path(),
+        "meta_filter",
+        &format!("http://{mock_addr}"),
+        "local",
+        "0",
+    );
+    run_fixture(&db, agent, None, ws).await;
+    assert_shadow_flat_and_control_trading(&db, &hits).await;
+}
+
+#[tokio::test]
+async fn api_key_is_never_written_to_sqlite_or_control_rows() {
+    let dir = tempdir().unwrap();
+    let (mock_addr, hits) = spawn_meta_filter_server("approve", "1", 100, 50).await;
+    let db = dir.path().join("api_key.sqlite");
+    cli_clear(&db, "api key fixture").unwrap();
+    let ws = spawn_strategy_a_ws_fixture().await;
+    let agent = dir.path().join("agent.yaml");
+    let key_var = "BALLAST_TEST_SHADOW_API_KEY";
+    let secret = "fixture-model-key-not-real-0123456789";
+    std::env::set_var(key_var, secret);
+    std::fs::write(
+        &agent,
+        format!(
+            "mode: meta_filter\nbase_url: \"http://{mock_addr}/v1\"\nmodel: \"shadow-test\"\napi_key_env: \"{key_var}\"\nspool_dir: \"agent/spool\"\nfeature_schema_version: 1\ntimeout_ms: 500\napi_cost_label: \"local\"\napi_cost_table:\n  local: \"0\"\n"
+        ),
+    )
+    .unwrap();
+    run_fixture(&db, agent, None, ws).await;
+    std::env::remove_var(key_var);
+
+    assert!(hits.load(Ordering::SeqCst) >= 1);
+    let db_bytes = std::fs::read(&db).unwrap();
+    let haystack = String::from_utf8_lossy(&db_bytes);
+    assert!(
+        !haystack.contains(secret),
+        "model API key must never be persisted in SQLite"
     );
     let conn = rusqlite::Connection::open(&db).unwrap();
-    let (engaged, _): (i32, String) = conn
-        .query_row(
-            "SELECT engaged, reason FROM kill_switch_events ORDER BY rowid DESC LIMIT 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
+    let signal_rows: Vec<String> = conn
+        .prepare("SELECT raw_json || '|' || rationale FROM signals")
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
         .unwrap();
-    assert_eq!(
-        engaged, 0,
-        "shadow HTTP failure must not engage the global kill switch"
-    );
-    let control_halted: i64 = conn
-        .query_row(
-            "SELECT manual_or_error_halted FROM risk_state WHERE account_id = 'strategy_a'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(control_halted, 0, "control risk state must not be halted");
-    let shadow_rows: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM risk_state WHERE account_id = 'strategy_a_shadow'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert!(
-        shadow_rows >= 1,
-        "shadow risk state is tracked on its own account"
-    );
+    for row in signal_rows {
+        assert!(!row.contains(secret), "signal row leaked key: {row}");
+    }
 }

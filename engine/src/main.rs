@@ -65,6 +65,9 @@ enum Command {
     CheckAgent {
         #[arg(long, default_value = "config/agent.example.yaml")]
         config: PathBuf,
+        /// Explicitly probe base_url even when mode is off.
+        #[arg(long)]
+        probe: bool,
     },
     /// Generate a daily consistency report from SQLite.
     Report {
@@ -161,7 +164,7 @@ async fn main() {
                 std::process::exit(1);
             }
         }
-        Command::CheckAgent { config } => {
+        Command::CheckAgent { config, probe } => {
             let cfg = match load_agent_config_yaml(&config) {
                 Ok(c) => c,
                 Err(err) => {
@@ -169,22 +172,17 @@ async fn main() {
                     std::process::exit(1);
                 }
             };
-            let client = match OpenAiMetaFilterClient::new(cfg) {
+            let client = match OpenAiMetaFilterClient::new(cfg.clone()) {
                 Ok(c) => c,
                 Err(err) => {
                     eprintln!("client error: {err}");
                     std::process::exit(1);
                 }
             };
-            match client.check_agent().await {
-                Ok(res) => println!(
-                    "check-agent ok: action={:?} rationale={}",
-                    res.action, res.rationale
-                ),
-                Err(err) => {
-                    eprintln!("check-agent failed: {err}");
-                    std::process::exit(1);
-                }
+            let report = client.check_agent_report(probe).await;
+            println!("{}", report.render(&cfg.base_url));
+            if !report.disabled && (!report.reachable || !report.schema_valid) {
+                std::process::exit(1);
             }
         }
         Command::Report { db, account } => {

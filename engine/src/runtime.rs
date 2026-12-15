@@ -3,6 +3,7 @@
 use crate::adapter::{AdapterRegistry, MarketDataAdapter};
 use crate::agent_client::{
     estimate_api_cost_gbp, filtered_quantity, FeatureSnapshotV1, OpenAiMetaFilterClient,
+    SignalDocumentV1, SpoolQueue,
 };
 use crate::audit::{AuditEvent, MemoryAuditLog};
 use crate::config::{
@@ -642,10 +643,9 @@ async fn process_shadow_candle(
                                 trace_id = trace_id,
                                 account = account_id,
                                 error = %err,
-                                "meta_filter response invalid; continuing fail-safe"
+                                "meta_filter response invalid; flat decision with no entry"
                             );
-                            let now_s = Utc::now().to_rfc3339();
-                            shadow_rm.record_error(shadow_local_ks, audit, &now_s);
+                            blocked_detail = Some(format!("invalid meta_filter response: {err}"));
                         }
                     }
                 }
@@ -654,10 +654,9 @@ async fn process_shadow_candle(
                         trace_id = trace_id,
                         account = account_id,
                         error = %err,
-                        "meta_filter failed; continuing fail-safe"
+                        "meta_filter failed; flat decision with no entry"
                     );
-                    let now_s = Utc::now().to_rfc3339();
-                    shadow_rm.record_error(shadow_local_ks, audit, &now_s);
+                    blocked_detail = Some(format!("meta_filter failed: {err}"));
                 }
             }
 
@@ -1108,6 +1107,15 @@ pub async fn run_daemon_until_shutdown(
         None
     };
     let shadow_active = meta_client.is_some();
+    let spool_queue = if agent_cfg.mode == AgentMode::Spool {
+        let queue = SpoolQueue::default_dir(agent_cfg.resolved_spool_dir());
+        if let Err(err) = queue.recover() {
+            tracing::warn!(error = %err, "spool recovery failed; continuing fail-open");
+        }
+        Some(queue)
+    } else {
+        None
+    };
 
     // Regime is judged per symbol: one router and one spread sample each.
     let mut routers: HashMap<Symbol, RegimeRouter> = HashMap::new();
@@ -1488,6 +1496,21 @@ pub async fn run_daemon_until_shutdown(
                                 indicators: feature_indicators.clone(),
                             };
                             if matches!(intent.kind, IntentKind::EnterLong) {
+                                if let Some(queue) = &spool_queue {
+                                    let doc = SignalDocumentV1::from_intent(
+                                        &intent,
+                                        strat.id(),
+                                        None,
+                                    );
+                                    if let Err(err) = queue.enqueue(&doc) {
+                                        tracing::warn!(
+                                            trace_id = %trace_id,
+                                            account = acct,
+                                            error = %err,
+                                            "spool enqueue failed; continuing fail-open"
+                                        );
+                                    }
+                                }
                                 let shadow_acct = shadow_account_for(acct);
                                 let mut shadow_intent = intent.clone();
                                 shadow_intent.intent_id =

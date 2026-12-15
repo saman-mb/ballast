@@ -10,7 +10,7 @@ use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 /// Where the engine is allowed to act.
@@ -55,6 +55,7 @@ pub enum AgentMode {
 
 /// Optional OpenAI-compatible or spool agent configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct AgentConfig {
     pub mode: AgentMode,
     pub base_url: String,
@@ -118,6 +119,71 @@ impl AgentConfig {
     pub fn validate_api_cost(&self) -> Result<(), String> {
         self.api_cost_price_gbp().map(|_| ())
     }
+
+    /// Resolve the spool directory. `BALLAST_SIGNAL_SPOOL` overrides the
+    /// configured path when set; otherwise `spool_dir` applies.
+    #[must_use]
+    pub fn resolved_spool_dir(&self) -> PathBuf {
+        if let Ok(env_dir) = std::env::var("BALLAST_SIGNAL_SPOOL") {
+            let trimmed = env_dir.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+        let configured = self.spool_dir.trim();
+        if configured.is_empty() {
+            PathBuf::from("agent/spool")
+        } else {
+            PathBuf::from(configured)
+        }
+    }
+
+    /// Fail-closed checks for the generic OpenAI-compatible endpoint settings.
+    /// Credentials are referenced by env/keychain label only; literal secret
+    /// values are refused.
+    pub fn validate(&self) -> Result<(), String> {
+        self.validate_api_cost()?;
+        if self.feature_schema_version != 1 {
+            return Err("feature_schema_version must be 1".to_owned());
+        }
+        let key_ref = self.api_key_env.trim();
+        if looks_like_credential(key_ref) {
+            return Err(
+                "api_key_env must be an environment variable name or Keychain label".to_owned(),
+            );
+        }
+        let base_url = self.base_url.trim();
+        if self.mode == AgentMode::MetaFilter && base_url.is_empty() {
+            return Err("base_url must be set for meta_filter mode".to_owned());
+        }
+        if !base_url.is_empty() {
+            if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+                return Err("base_url must start with http:// or https://".to_owned());
+            }
+            let authority = base_url
+                .split_once("://")
+                .map(|(_, rest)| rest.split('/').next().unwrap_or(""))
+                .unwrap_or("");
+            if authority.contains('@') {
+                return Err("base_url must not embed credentials".to_owned());
+            }
+        }
+        if self.mode == AgentMode::MetaFilter && self.model.trim().is_empty() {
+            return Err("model must be set for meta_filter mode".to_owned());
+        }
+        Ok(())
+    }
+}
+
+fn looks_like_credential(value: &str) -> bool {
+    if value.is_empty() {
+        return false;
+    }
+    let prefixes = ["sk-", "gsk_", "xai-", "AIza", "Bearer "];
+    prefixes.iter().any(|p| value.starts_with(p))
+        || value.len() > 128
+        || value.chars().any(char::is_whitespace)
+        || value.contains('=')
 }
 
 /// In-memory view of engine configuration.
@@ -323,7 +389,7 @@ pub fn load_agent_config_yaml(path: &Path) -> Result<AgentConfig, ConfigError> {
         .map_err(|e| ConfigError::InvalidFile(format!("{}: {e}", path.display())))?;
     let cfg: AgentConfig = serde_yaml::from_str(&raw)
         .map_err(|e| ConfigError::InvalidFile(format!("{}: {e}", path.display())))?;
-    cfg.validate_api_cost()
+    cfg.validate()
         .map_err(|e| ConfigError::InvalidFile(format!("{}: {e}", path.display())))?;
     Ok(cfg)
 }
