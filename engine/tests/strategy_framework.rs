@@ -593,3 +593,34 @@ fn force_flatten_is_idempotent_when_an_exit_is_already_pending() {
     assert!(!fills.is_empty());
     assert_eq!(broker.position_qty("BTC/GBP"), Decimal::ZERO);
 }
+
+#[test]
+fn both_strategies_publish_strategy_configured_audit_event() {
+    use ballast_engine::audit::AuditEvent;
+    use ballast_engine::strategy::range_mean_reversion::RangeMeanReversionStrategy;
+    use ballast_engine::strategy::strategy_configured_event;
+    use ballast_engine::strategy::trend_breakout::TrendBreakoutStrategy;
+
+    let trend = TrendBreakoutStrategy::default();
+    let range = RangeMeanReversionStrategy::default();
+    let cases: [(&dyn Strategy, &str); 2] = [
+        (&trend, "strategy_a_trend_breakout"),
+        (&range, "strategy_b_range_mean_reversion"),
+    ];
+    for (strat, expected_id) in cases {
+        let event = strategy_configured_event(strat, "2026-12-12T18:00:00Z".to_owned());
+        match event {
+            AuditEvent::StrategyConfigured {
+                occurred_at_utc,
+                strategy_id,
+                parameters,
+            } => {
+                assert_eq!(occurred_at_utc, "2026-12-12T18:00:00Z");
+                assert_eq!(strategy_id, expected_id);
+                assert!(!parameters.is_empty());
+                assert_eq!(parameters, strat.parameters_summary());
+            }
+            other => panic!("expected StrategyConfigured, got {other:?}"),
+        }
+    }
+}

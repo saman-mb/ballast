@@ -1298,3 +1298,528 @@ async fn daemon_reseeds_binance_depth_after_failed_seed_and_inner_reconnect() {
     );
     let _ = PaperLedger::open(&db).unwrap();
 }
+
+#[tokio::test]
+async fn daemon_restart_rehydrates_persisted_strategy_order_and_risk_state_mid_position() {
+    use ballast_engine::ledger::PaperLedger;
+    use ballast_engine::{CandleInterval, Symbol};
+    use chrono::{Duration as ChronoDur, Utc};
+    use futures_util::SinkExt;
+    use rust_decimal::Decimal;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("restart.sqlite");
+    cli_clear(&db, "paper soak").unwrap();
+    let base = Utc::now()
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc();
+
+    let candle_frame = |symbol: &str,
+                        interval: &str,
+                        open: chrono::DateTime<Utc>,
+                        close: chrono::DateTime<Utc>,
+                        o: i64,
+                        h: i64,
+                        l: i64,
+                        c: i64| {
+        serde_json::json!({
+            "event_type": "candle",
+            "symbol": symbol,
+            "interval": interval,
+            "open_time": open.to_rfc3339(),
+            "close_time": close.to_rfc3339(),
+            "open": o.to_string(),
+            "high": h.to_string(),
+            "low": l.to_string(),
+            "close": c.to_string(),
+            "volume": "5",
+            "closed": true
+        })
+        .to_string()
+    };
+    let book_frame =
+        |symbol: &str, ts: chrono::DateTime<Utc>, bid: &str, ask: &str, qty: &str, seq: u64| {
+            serde_json::json!({
+                "event_type": "book_snapshot",
+                "symbol": symbol,
+                "timestamp": ts.to_rfc3339(),
+                "bids": [{"price": bid, "quantity": qty}],
+                "asks": [{"price": ask, "quantity": qty}],
+                "sequence": seq
+            })
+            .to_string()
+        };
+
+    // First daemon: Strategy B (ETH/GBP) warms on flat M5 bars and rests a
+    // post-only entry at 48,000; Strategy A (BTC/GBP) breaks out on H1 and its
+    // entry fills at 53,000.
+    let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws1 = listener1.local_addr().unwrap();
+    let feed1 = tokio::spawn(async move {
+        let (stream, _) = listener1.accept().await.unwrap();
+        let ws = accept_async(stream).await.unwrap();
+        let (mut sink, mut read) = ws.split();
+        let reader = tokio::spawn(async move { while let Some(Ok(_)) = read.next().await {} });
+
+        let _ = sink
+            .send(Message::Text(
+                book_frame("ETH/GBP", base, "49950", "50050", "5", 1).into(),
+            ))
+            .await;
+        for i in 0..25i64 {
+            let t_open = base + ChronoDur::minutes(i * 5);
+            let _ = sink
+                .send(Message::Text(
+                    candle_frame(
+                        "ETH/GBP",
+                        "m5",
+                        t_open,
+                        t_open + ChronoDur::minutes(5),
+                        50_000,
+                        50_010,
+                        49_990,
+                        50_000,
+                    )
+                    .into(),
+                ))
+                .await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let t_dip = base + ChronoDur::minutes(125);
+        let _ = sink
+            .send(Message::Text(
+                candle_frame(
+                    "ETH/GBP",
+                    "m5",
+                    t_dip,
+                    t_dip + ChronoDur::minutes(5),
+                    50_000,
+                    50_000,
+                    47_990,
+                    48_000,
+                )
+                .into(),
+            ))
+            .await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        for i in 0..21i64 {
+            let close = 50_000 + i * 150;
+            let t_open = base + ChronoDur::hours(i);
+            let t_close = t_open + ChronoDur::hours(1);
+            let _ = sink
+                .send(Message::Text(
+                    candle_frame(
+                        "BTC/GBP",
+                        "h1",
+                        t_open,
+                        t_close,
+                        close - 50,
+                        close + 40,
+                        close - 40,
+                        close,
+                    )
+                    .into(),
+                ))
+                .await;
+            let _ = sink
+                .send(Message::Text(
+                    serde_json::json!({
+                        "event_type": "tick",
+                        "symbol": "BTC/GBP",
+                        "timestamp": (t_close + ChronoDur::seconds(10)).to_rfc3339(),
+                        "bid": (close - 5).to_string(),
+                        "ask": (close + 5).to_string(),
+                        "last": close.to_string()
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await;
+            if i == 19 {
+                let _ = sink
+                    .send(Message::Text(
+                        book_frame(
+                            "BTC/GBP",
+                            t_close + ChronoDur::seconds(20),
+                            &(close - 50).to_string(),
+                            &(close + 205).to_string(),
+                            "5",
+                            2,
+                        )
+                        .into(),
+                    ))
+                    .await;
+            }
+            if i == 20 {
+                let _ = sink
+                    .send(Message::Text(
+                        serde_json::json!({
+                            "event_type": "trade",
+                            "symbol": "BTC/GBP",
+                            "timestamp": (t_close + ChronoDur::seconds(30)).to_rfc3339(),
+                            "price": close.to_string(),
+                            "quantity": "10",
+                            "is_buyer_maker": false
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let _ = reader.await;
+    });
+
+    let cfg1 = DaemonConfig {
+        db_path: db.clone(),
+        risk_config_path: PathBuf::from("../config/risk.example.yaml"),
+        fees_config_path: PathBuf::from("../config/fees.example.yaml"),
+        agent_config_path: PathBuf::from("../config/agent.example.yaml"),
+        health_bind: "127.0.0.1:0".parse().unwrap(),
+        venue: "mock".to_owned(),
+        ws_url_override: Some(format!("ws://{ws1}")),
+        symbols: vec![
+            Symbol::parse("BTC/GBP").unwrap(),
+            Symbol::parse("ETH/GBP").unwrap(),
+        ],
+        intervals: vec![CandleInterval::M5, CandleInterval::H1],
+        ..DaemonConfig::default()
+    };
+    let (tx1, rx1) = watch::channel(false);
+    let daemon1 = tokio::spawn(async move { run_daemon_until_shutdown(cfg1, rx1).await });
+
+    let query_state = |db: &std::path::Path| -> Option<(Option<String>, i64, i64, i64, i64)> {
+        let conn = rusqlite::Connection::open(db).ok()?;
+        let a_entry: Option<String> = conn
+            .query_row(
+                "SELECT entry_price FROM strategy_state WHERE account_id = 'strategy_a' AND symbol = 'BTC/GBP'",
+                [],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .ok()?;
+        let b_pending: i64 = conn
+            .query_row(
+                "SELECT pending_entry FROM strategy_state WHERE account_id = 'strategy_b' AND symbol = 'ETH/GBP'",
+                [],
+                |r| r.get(0),
+            )
+            .ok()?;
+        let b_open: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM paper_open_orders WHERE account_id = 'strategy_b' AND symbol = 'ETH/GBP' AND status IN ('open', 'partially_filled')",
+                [],
+                |r| r.get(0),
+            )
+            .ok()?;
+        let fills: i64 = conn
+            .query_row("SELECT COUNT(*) FROM fills", [], |r| r.get(0))
+            .ok()?;
+        let max_orders_today: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(orders_today), 0) FROM risk_state",
+                [],
+                |r| r.get(0),
+            )
+            .ok()?;
+        Some((a_entry, b_pending, b_open, fills, max_orders_today))
+    };
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut persisted = None;
+    while tokio::time::Instant::now() < deadline {
+        if let Some((Some(_), 1, open, fills, orders)) = query_state(&db) {
+            if open >= 1 && fills >= 1 && orders >= 2 {
+                persisted = query_state(&db);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        persisted.is_some(),
+        "expected Strategy A entry, Strategy B pending order, and risk counters before crash"
+    );
+    let (a_entry, b_pending, b_open, _fills, orders_today) = persisted.unwrap();
+    let a_entry = a_entry.expect("Strategy A entry_price persisted");
+    assert_eq!(a_entry.parse::<Decimal>().unwrap(), Decimal::new(53_000, 0));
+    assert_eq!(b_pending, 1);
+    assert_eq!(b_open, 1);
+    assert_eq!(orders_today, 2);
+
+    // Crash the daemon task without a graceful shutdown flush.
+    daemon1.abort();
+    let _ = daemon1.await;
+    // Stop the still-running supervised market-data task so its socket closes.
+    let _ = tx1.send(true);
+    let _ = feed1.await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Restart on the same DB.
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws2 = listener2.local_addr().unwrap();
+    let feed2 = tokio::spawn(async move {
+        let (stream, _) = listener2.accept().await.unwrap();
+        let ws = accept_async(stream).await.unwrap();
+        let (mut sink, mut read) = ws.split();
+        let reader = tokio::spawn(async move { while let Some(Ok(_)) = read.next().await {} });
+
+        let t_base = base + ChronoDur::hours(3);
+        let _ = sink
+            .send(Message::Text(
+                book_frame("ETH/GBP", t_base, "49950", "50050", "100", 3).into(),
+            ))
+            .await;
+        // B warms 25 flat M5 bars then dips to 48,000 again: the rehydrated
+        // pending_entry flag must block a duplicate entry order.
+        for i in 0..25i64 {
+            let t_open = t_base + ChronoDur::minutes(i * 5);
+            let _ = sink
+                .send(Message::Text(
+                    candle_frame(
+                        "ETH/GBP",
+                        "m5",
+                        t_open,
+                        t_open + ChronoDur::minutes(5),
+                        50_000,
+                        50_010,
+                        49_990,
+                        50_000,
+                    )
+                    .into(),
+                ))
+                .await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let t_dip = t_base + ChronoDur::minutes(125);
+        let _ = sink
+            .send(Message::Text(
+                candle_frame(
+                    "ETH/GBP",
+                    "m5",
+                    t_dip,
+                    t_dip + ChronoDur::minutes(5),
+                    50_000,
+                    50_000,
+                    47_990,
+                    48_000,
+                )
+                .into(),
+            ))
+            .await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Fill the rehydrated resting B order at 48,000.
+        let t_fill = t_dip + ChronoDur::minutes(5) + ChronoDur::seconds(10);
+        let _ = sink
+            .send(Message::Text(
+                serde_json::json!({
+                    "event_type": "trade",
+                    "symbol": "ETH/GBP",
+                    "timestamp": t_fill.to_rfc3339(),
+                    "price": "48000",
+                    "quantity": "100",
+                    "is_buyer_maker": true
+                })
+                .to_string()
+                .into(),
+            ))
+            .await;
+
+        // Crash BTC/GBP through A's rehydrated hard stop (53,000 * 0.97 =
+        // 51,410). The -3% move on a £500 position stays below the 2%
+        // account-level drawdown halt, so the exit comes from the strategy.
+        let _ = sink
+            .send(Message::Text(
+                book_frame(
+                    "BTC/GBP",
+                    t_fill + ChronoDur::seconds(1),
+                    "51400",
+                    "51410",
+                    "100",
+                    4,
+                )
+                .into(),
+            ))
+            .await;
+        for k in 2..=3i64 {
+            let _ = sink
+                .send(Message::Text(
+                    serde_json::json!({
+                        "event_type": "tick",
+                        "symbol": "BTC/GBP",
+                        "timestamp": (t_fill + ChronoDur::seconds(k)).to_rfc3339(),
+                        "bid": "51400",
+                        "ask": "51410",
+                        "last": "51400"
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let _ = reader.await;
+    });
+
+    let cfg2 = DaemonConfig {
+        db_path: db.clone(),
+        risk_config_path: PathBuf::from("../config/risk.example.yaml"),
+        fees_config_path: PathBuf::from("../config/fees.example.yaml"),
+        agent_config_path: PathBuf::from("../config/agent.example.yaml"),
+        health_bind: "127.0.0.1:0".parse().unwrap(),
+        venue: "mock".to_owned(),
+        ws_url_override: Some(format!("ws://{ws2}")),
+        symbols: vec![
+            Symbol::parse("BTC/GBP").unwrap(),
+            Symbol::parse("ETH/GBP").unwrap(),
+        ],
+        intervals: vec![CandleInterval::M5, CandleInterval::H1],
+        ..DaemonConfig::default()
+    };
+    let (tx2, rx2) = watch::channel(false);
+    let daemon2 = tokio::spawn(async move { run_daemon_until_shutdown(cfg2, rx2).await });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let a_pos: Option<String> = conn
+            .query_row(
+                "SELECT quantity FROM paper_positions WHERE account_id = 'strategy_a' AND symbol = 'BTC/GBP'",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        let b_fills: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM fills f JOIN paper_open_orders p ON p.order_id = f.order_id WHERE p.account_id = 'strategy_b'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let a_sell_fills: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM fills f JOIN paper_open_orders p ON p.order_id = f.order_id WHERE p.account_id = 'strategy_a' AND p.side = 'sell'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let a_flat = a_pos
+            .as_deref()
+            .is_none_or(|q| q.parse::<Decimal>().is_ok_and(|d| d <= Decimal::ZERO));
+        if a_flat && b_fills >= 1 && a_sell_fills >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let _ = tx2.send(true);
+    daemon2.await.unwrap().unwrap();
+    let _ = feed2.await;
+
+    let ledger = PaperLedger::open(&db).unwrap();
+    let rec = ledger.recover().unwrap();
+    let a_pos = rec
+        .positions
+        .iter()
+        .find(|(a, s, _)| a == "strategy_a" && s == "BTC/GBP")
+        .map(|(_, _, q)| *q)
+        .unwrap_or(Decimal::ZERO);
+    let b_pos = rec
+        .positions
+        .iter()
+        .find(|(a, s, _)| a == "strategy_b" && s == "ETH/GBP")
+        .map(|(_, _, q)| *q)
+        .unwrap_or(Decimal::ZERO);
+    assert_eq!(
+        a_pos,
+        Decimal::ZERO,
+        "A must flatten via the rehydrated entry_price hard stop"
+    );
+    assert!(
+        b_pos > Decimal::ZERO,
+        "B's rehydrated resting order must fill"
+    );
+    assert!(
+        !rec.kill_switch.is_engaged(),
+        "the restart scenario must stay within risk ceilings"
+    );
+
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let a_sell_client_id: String = conn
+        .query_row(
+            "SELECT client_order_id FROM paper_open_orders WHERE account_id = 'strategy_a' AND side = 'sell' ORDER BY rowid DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        a_sell_client_id.starts_with("stra-tick-exit-"),
+        "A's stop must come from the rehydrated strategy entry_price, got {a_sell_client_id}"
+    );
+    let b_order_rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM paper_open_orders WHERE account_id = 'strategy_b'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        b_order_rows, 1,
+        "rehydrated pending_entry must prevent a duplicate B entry order"
+    );
+    let open_rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM paper_open_orders WHERE status IN ('open', 'partially_filled')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(open_rows, 0, "rehydrated resting order must fill and close");
+
+    let (b_entry, b_pending, b_pending_exit): (Option<String>, i64, i64) = conn
+        .query_row(
+            "SELECT entry_price, pending_entry, pending_exit FROM strategy_state WHERE account_id = 'strategy_b' AND symbol = 'ETH/GBP'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        b_entry.unwrap().parse::<Decimal>().unwrap(),
+        Decimal::new(48_000, 0)
+    );
+    assert_eq!(b_pending, 0);
+    assert_eq!(b_pending_exit, 0);
+    let (a_entry, a_pending_exit): (Option<String>, i64) = conn
+        .query_row(
+            "SELECT entry_price, pending_exit FROM strategy_state WHERE account_id = 'strategy_a' AND symbol = 'BTC/GBP'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!(a_entry.is_none());
+    assert_eq!(a_pending_exit, 0);
+
+    let risk_rows: Vec<(String, i64, String)> = conn
+        .prepare("SELECT account_id, orders_today, day_open_equity_gbp FROM risk_state ORDER BY account_id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(risk_rows.len(), 2);
+    for (acct, orders_today, day_open) in &risk_rows {
+        assert_eq!(
+            *orders_today, 2,
+            "{acct} daily order counter must survive restart (exit must not increment)"
+        );
+        assert_eq!(
+            day_open.parse::<Decimal>().unwrap(),
+            Decimal::new(1000, 0),
+            "{acct} day-open baseline must survive restart"
+        );
+    }
+}

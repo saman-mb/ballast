@@ -389,8 +389,13 @@ fn memory_audit_log_stores_events_including_gbp_fill_fields() {
         engaged: true,
         reason: "daily drawdown".to_owned(),
     });
+    log.append(AuditEvent::StrategyConfigured {
+        occurred_at_utc: "2026-12-12T18:00:05Z".to_owned(),
+        strategy_id: "strategy_a_trend_breakout".to_owned(),
+        parameters: "fast=20 slow=40".to_owned(),
+    });
 
-    assert_eq!(log.events().len(), 5);
+    assert_eq!(log.events().len(), 6);
     match &log.events()[3] {
         AuditEvent::Fill { fill_id, economics } => {
             assert_eq!(fill_id, "fill-1");
@@ -403,6 +408,18 @@ fn memory_audit_log_stores_events_including_gbp_fill_fields() {
             assert_eq!(economics.gbp_fx_rate, "0.79");
         }
         other => panic!("expected fill, got {other:?}"),
+    }
+    match &log.events()[5] {
+        AuditEvent::StrategyConfigured {
+            occurred_at_utc,
+            strategy_id,
+            parameters,
+        } => {
+            assert_eq!(occurred_at_utc, "2026-12-12T18:00:05Z");
+            assert_eq!(strategy_id, "strategy_a_trend_breakout");
+            assert_eq!(parameters, "fast=20 slow=40");
+        }
+        other => panic!("expected strategy configured, got {other:?}"),
     }
 }
 

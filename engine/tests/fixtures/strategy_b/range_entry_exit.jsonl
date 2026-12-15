@@ -1,0 +1,8 @@
+{"event_type":"candle","symbol":"BTC/GBP","interval":"m5","open_time":"2026-12-01T00:00:00Z","close_time":"2026-12-01T00:05:00Z","open":"50000","high":"50005","low":"49995","close":"50000","volume":"5","closed":true}
+{"event_type":"candle","symbol":"BTC/GBP","interval":"m5","open_time":"2026-12-01T00:05:00Z","close_time":"2026-12-01T00:10:00Z","open":"50000","high":"50005","low":"49995","close":"50000","volume":"5","closed":true}
+{"event_type":"candle","symbol":"BTC/GBP","interval":"m5","open_time":"2026-12-01T00:10:00Z","close_time":"2026-12-01T00:15:00Z","open":"50000","high":"50005","low":"49995","close":"50000","volume":"5","closed":true}
+{"event_type":"candle","symbol":"BTC/GBP","interval":"m5","open_time":"2026-12-01T00:15:00Z","close_time":"2026-12-01T00:20:00Z","open":"50000","high":"50005","low":"49995","close":"50000","volume":"5","closed":true}
+{"event_type":"candle","symbol":"BTC/GBP","interval":"m5","open_time":"2026-12-01T00:20:00Z","close_time":"2026-12-01T00:25:00Z","open":"50000","high":"50005","low":"49995","close":"50000","volume":"5","closed":true}
+{"event_type":"candle","symbol":"BTC/GBP","interval":"m5","open_time":"2026-12-01T00:25:00Z","close_time":"2026-12-01T00:30:00Z","open":"48000","high":"48005","low":"47995","close":"48000","volume":"5","closed":true}
+{"event_type":"candle","symbol":"BTC/GBP","interval":"m5","open_time":"2026-12-01T00:30:00Z","close_time":"2026-12-01T00:35:00Z","open":"48500","high":"48505","low":"48495","close":"48500","volume":"5","closed":true}
+{"event_type":"candle","symbol":"BTC/GBP","interval":"m5","open_time":"2026-12-01T00:35:00Z","close_time":"2026-12-01T00:40:00Z","open":"50100","high":"50105","low":"50095","close":"50100","volume":"5","closed":true}

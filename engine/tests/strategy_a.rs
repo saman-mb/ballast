@@ -643,3 +643,285 @@ fn strategy_a_expected_move_scales_with_channel_volatility() {
     );
     assert!(volatile > calm);
 }
+
+fn fixture_a_candles(raw: &str) -> Vec<ClosedCandle> {
+    use ballast_engine::adapter::mock::FixtureMockAdapter;
+    use ballast_engine::strategy::CandleAggregator;
+    use ballast_engine::MarketDataAdapter;
+    let adapter = FixtureMockAdapter::new();
+    raw.lines()
+        .filter(|l| !l.trim().is_empty())
+        .flat_map(|line| adapter.parse_ws_message(line).unwrap())
+        .filter_map(|ev| CandleAggregator::accept(&ev))
+        .collect()
+}
+
+#[test]
+fn strategy_a_fixture_drives_entry_and_exit() {
+    let cfg = TrendBreakoutConfig {
+        fast_lookback: 5,
+        slow_lookback: 10,
+        adx_period: 5,
+        adx_min: Decimal::new(10, 0),
+        atr_period: 5,
+        max_hold_bars: 3,
+        ..TrendBreakoutConfig::default()
+    };
+    let candles = fixture_a_candles(include_str!("fixtures/strategy_a/trend_entry_exit.jsonl"));
+    assert_eq!(candles.len(), 12);
+    let mut s = TrendBreakoutStrategy::new(cfg);
+    let mut pos = Decimal::ZERO;
+    let mut kinds = Vec::new();
+    for c in &candles {
+        if let Some(intent) = s.on_closed_candle(c, Regime::Trend, pos, Decimal::new(1000, 0)) {
+            kinds.push(intent.kind);
+            pos = if intent.kind == IntentKind::EnterLong {
+                intent.quantity
+            } else {
+                Decimal::ZERO
+            };
+        }
+    }
+    assert!(kinds.contains(&IntentKind::EnterLong));
+    assert!(kinds.contains(&IntentKind::ExitLong));
+}
+
+#[test]
+fn strategy_a_exit_uses_separate_fixture_without_entry_warmup() {
+    use ballast_engine::signal::Side;
+
+    let sym = Symbol::parse("BTC/GBP").unwrap();
+    let mut s = TrendBreakoutStrategy::default();
+    s.on_fill(&sym, Side::Buy, Decimal::new(50_000, 0), Decimal::new(1, 2));
+    let candles = fixture_a_candles(include_str!("fixtures/strategy_a/trend_exit_only.jsonl"));
+    assert_eq!(candles.len(), 1);
+    let intent = s
+        .on_closed_candle(
+            &candles[0],
+            Regime::Trend,
+            Decimal::new(1, 2),
+            Decimal::new(1000, 0),
+        )
+        .expect("rehydrated position must exit on the exit-only fixture without entry warmup");
+    assert_eq!(intent.kind, IntentKind::ExitLong);
+    assert_eq!(intent.order_type, OrderType::Market);
+}
+
+#[test]
+fn strategy_a_chaos_and_illiquid_with_open_position_hold_and_still_protect() {
+    use ballast_engine::signal::Side;
+
+    let sym = Symbol::parse("BTC/GBP").unwrap();
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+    for regime in [Regime::Chaos, Regime::Illiquid] {
+        let mut s = TrendBreakoutStrategy::new(TrendBreakoutConfig::default());
+        s.on_fill(&sym, Side::Buy, Decimal::new(50_000, 0), Decimal::new(1, 2));
+
+        let benign = ClosedCandle {
+            symbol: sym.clone(),
+            interval: CandleInterval::H1,
+            open_time: t0,
+            close_time: t0 + Duration::hours(1),
+            open: Decimal::new(50_000, 0),
+            high: Decimal::new(50_100, 0),
+            low: Decimal::new(49_900, 0),
+            close: Decimal::new(50_000, 0),
+            volume: Decimal::ONE,
+        };
+        assert!(
+            s.on_closed_candle(&benign, regime, Decimal::new(1, 2), Decimal::new(1000, 0))
+                .is_none(),
+            "stress regime must not add to an open position"
+        );
+
+        let crash = ClosedCandle {
+            open_time: t0 + Duration::hours(1),
+            close_time: t0 + Duration::hours(2),
+            open: Decimal::new(48_000, 0),
+            high: Decimal::new(48_100, 0),
+            low: Decimal::new(46_900, 0),
+            close: Decimal::new(47_000, 0),
+            ..benign.clone()
+        };
+        let intent = s
+            .on_closed_candle(&crash, regime, Decimal::new(1, 2), Decimal::new(1000, 0))
+            .expect("protective hard stop must still fire in a stress regime");
+        assert_eq!(intent.kind, IntentKind::ExitLong);
+    }
+}
+
+#[test]
+fn strategy_a_unclosed_breakout_bar_is_rejected_on_the_strategy_path() {
+    use ballast_engine::domain::MarketEvent;
+    use ballast_engine::strategy::CandleAggregator;
+    use chrono::TimeZone;
+
+    let cfg = TrendBreakoutConfig {
+        fast_lookback: 5,
+        slow_lookback: 10,
+        adx_period: 5,
+        adx_min: Decimal::new(10, 0),
+        atr_period: 5,
+        max_hold_bars: 3,
+        ..TrendBreakoutConfig::default()
+    };
+    let mut s = TrendBreakoutStrategy::new(cfg);
+    let sym = Symbol::parse("BTC/GBP").unwrap();
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+    let event = |idx: i64, close: i64, low: i64, closed: bool| MarketEvent::Candle {
+        symbol: sym.clone(),
+        interval: CandleInterval::H1,
+        open_time: t0 + Duration::hours(idx),
+        close_time: t0 + Duration::hours(idx + 1),
+        open: Decimal::from(close),
+        high: Decimal::from(close + 10),
+        low: Decimal::from(low),
+        close: Decimal::from(close),
+        volume: Decimal::new(10, 0),
+        closed,
+    };
+
+    for i in 0..10i64 {
+        let close = 50_000 + i * 100;
+        let ev = event(i, close, close - 500, true);
+        let candle = CandleAggregator::accept(&ev).expect("closed warmup candle");
+        if let Some(intent) =
+            s.on_closed_candle(&candle, Regime::Trend, Decimal::ZERO, Decimal::new(1000, 0))
+        {
+            s.on_reject(&intent.symbol, intent.kind);
+        }
+    }
+
+    // An unclosed breakout bar must never reach the strategy.
+    let unclosed = event(10, 50_950, 50_940, false);
+    assert!(
+        CandleAggregator::accept(&unclosed).is_none(),
+        "CandleAggregator must reject the forming bar"
+    );
+    let closed = event(10, 50_950, 50_940, true);
+    let candle = CandleAggregator::accept(&closed).expect("closed breakout bar accepted");
+    let intent = s
+        .on_closed_candle(&candle, Regime::Trend, Decimal::ZERO, Decimal::new(1000, 0))
+        .expect("closed breakout bar emits an entry");
+    assert_eq!(intent.kind, IntentKind::EnterLong);
+}
+
+#[test]
+fn strategy_a_cost_gate_rejects_calm_entry_and_accepts_volatile_at_2_5x() {
+    use ballast_engine::audit::AuditEvent;
+    use ballast_engine::domain::{BookLevel, MarketEvent};
+    use ballast_engine::paper_broker::{PaperFillBroker, VenueFeeSchedule};
+    use ballast_engine::risk::{DailyControlsConfig, RiskManager};
+    use ballast_engine::strategy::{route_intent_to_paper_broker, Intent};
+    use ballast_engine::{Allowlist, KillSwitch, MemoryAuditLog, RiskLimits};
+    use chrono::TimeZone;
+
+    assert_eq!(
+        DailyControlsConfig::default().cost_gate_multiplier_tenths,
+        25,
+        "cost gate must stay at 2.5x round-trip cost"
+    );
+    let fee = VenueFeeSchedule {
+        maker_bps: Decimal::new(40, 0),
+        taker_bps: Decimal::new(80, 0),
+        default_slippage_bps: Decimal::new(5, 0),
+    };
+    let round_trip = fee.round_trip_cost_bps();
+    assert_eq!(
+        round_trip, 180,
+        "retail taker round trip incl. slippage+adverse"
+    );
+
+    let cfg = TrendBreakoutConfig {
+        fast_lookback: 5,
+        slow_lookback: 10,
+        adx_period: 5,
+        adx_min: Decimal::new(10, 0),
+        atr_period: 5,
+        max_hold_bars: 3,
+        ..TrendBreakoutConfig::default()
+    };
+    let build = |wick: i64| -> Intent {
+        let mut s = TrendBreakoutStrategy::new(cfg.clone());
+        for i in 0..10i64 {
+            let close = 50_000 + i * 100;
+            let c = candle_with(i, close + 10, close - wick, close);
+            if let Some(intent) =
+                s.on_closed_candle(&c, Regime::Trend, Decimal::ZERO, Decimal::new(1000, 0))
+            {
+                s.on_reject(&intent.symbol, intent.kind);
+            }
+        }
+        let breakout = candle_with(10, 50_960, 50_940, 50_950);
+        s.on_closed_candle(
+            &breakout,
+            Regime::Trend,
+            Decimal::ZERO,
+            Decimal::new(1000, 0),
+        )
+        .expect("breakout emits an entry")
+    };
+    let calm = build(20);
+    let volatile = build(2_000);
+    assert!(
+        calm.expected_move_bps < 450,
+        "calm move {} must be below the 2.5x gate",
+        calm.expected_move_bps
+    );
+    assert!(
+        volatile.expected_move_bps > 450,
+        "volatile move {} must clear the 2.5x gate",
+        volatile.expected_move_bps
+    );
+
+    let sym = Symbol::parse("BTC/GBP").unwrap();
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+    let broker = PaperFillBroker::new("kraken", Decimal::new(1000, 0), fee);
+    broker.set_latency_ms(0);
+    broker.on_market_event(&MarketEvent::BookSnapshot {
+        symbol: sym,
+        timestamp: t0,
+        bids: vec![BookLevel {
+            price: Decimal::new(49_000, 0),
+            quantity: Decimal::ONE,
+        }],
+        asks: vec![BookLevel {
+            price: Decimal::new(55_000, 0),
+            quantity: Decimal::ONE,
+        }],
+        sequence: 1,
+    });
+
+    let allowlist = Allowlist::example_liquid_crypto();
+    let ks = KillSwitch::clear("cost gate").unwrap();
+    let mut rm = RiskManager::new(
+        RiskLimits::scaffold_defaults(),
+        DailyControlsConfig::default(),
+        chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+    );
+    let mut audit = MemoryAuditLog::new();
+
+    // The 2.5x boundary itself: 449 bps fails, 450 bps passes at 180 bps cost.
+    assert!(rm
+        .check_cost_gate(449, round_trip, "below", &mut audit, "t")
+        .is_err());
+    assert!(rm
+        .check_cost_gate(450, round_trip, "at-boundary", &mut audit, "t")
+        .is_ok());
+
+    let err = route_intent_to_paper_broker(
+        &calm, &allowlist, &ks, &mut rm, &broker, &mut audit, round_trip, 0, 25_000, 0,
+    )
+    .unwrap_err();
+    assert!(err.contains("cost gate"), "unexpected rejection: {err}");
+    assert!(audit.events().iter().any(|e| matches!(
+        e,
+        AuditEvent::RiskRejection { code, .. } if code == "cost_gate"
+    )));
+
+    let oid = route_intent_to_paper_broker(
+        &volatile, &allowlist, &ks, &mut rm, &broker, &mut audit, round_trip, 0, 25_000, 0,
+    )
+    .expect("volatile breakout clears the cost gate");
+    assert!(oid.starts_with("paper-"));
+}

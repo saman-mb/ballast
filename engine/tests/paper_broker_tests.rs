@@ -372,6 +372,34 @@ fn tick_lot_rounding_cost_min_and_open_cancel_happy_path() {
     };
     let ack = broker.submit(&lim).unwrap();
     assert_eq!(ack.status, OrderStatus::Open);
+
+    // The resting order must match the instrument's lot and tick steps, not the
+    // raw off-step quantities submitted by the caller.
+    let open = broker.open_orders().unwrap();
+    assert_eq!(open.len(), 1);
+    let resting = &open[0];
+    let expected_qty = Decimal::from_str("0.012").unwrap();
+    let expected_price = Decimal::from_str("49900.2").unwrap();
+    assert_eq!(
+        resting.quantity, expected_qty,
+        "quantity must be lot-rounded"
+    );
+    assert_eq!(
+        resting.limit_price,
+        Some(expected_price),
+        "limit price must be tick-rounded"
+    );
+    assert_eq!(resting.quantity % Decimal::new(1, 3), Decimal::ZERO);
+    assert_eq!(
+        resting.limit_price.unwrap() % Decimal::new(1, 1),
+        Decimal::ZERO
+    );
+    assert_ne!(resting.quantity, Decimal::from_str("0.012345").unwrap());
+    assert_ne!(
+        resting.limit_price,
+        Some(Decimal::from_str("49900.16").unwrap())
+    );
+
     let cancel_ack = broker.cancel(&ack.broker_order_id).unwrap();
     assert_eq!(cancel_ack.status, OrderStatus::Cancelled);
 

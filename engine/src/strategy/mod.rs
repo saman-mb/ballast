@@ -139,6 +139,18 @@ pub trait Strategy: Send + Sync {
     fn rehydrate_symbol_states(&mut self, _states: Vec<(Symbol, SymbolTradeState)>) {}
 }
 
+/// Build the `AuditEvent::StrategyConfigured` record emitted when a strategy
+/// starts. Shared by the daemon and backtest replay so both audit the same id
+/// and parameter summary.
+#[must_use]
+pub fn strategy_configured_event(strategy: &dyn Strategy, occurred_at_utc: String) -> AuditEvent {
+    AuditEvent::StrategyConfigured {
+        occurred_at_utc,
+        strategy_id: strategy.id().to_owned(),
+        parameters: strategy.parameters_summary(),
+    }
+}
+
 /// Filters [`MarketEvent::Candle`] to `closed == true` only (prevents look-ahead).
 #[derive(Debug, Default)]
 pub struct CandleAggregator;

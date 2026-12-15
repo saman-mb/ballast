@@ -6,6 +6,11 @@ use crc32fast::Hasher;
 use rust_decimal::Decimal;
 use std::str::FromStr;
 
+#[path = "support/adapter_contract.rs"]
+mod adapter_contract;
+
+use adapter_contract::assert_adapter_contract;
+
 #[test]
 fn kraken_adapter_passes_contract_and_symbol_normalization() {
     let reg = AdapterRegistry::with_builtin();
@@ -34,6 +39,8 @@ fn kraken_adapter_passes_contract_and_symbol_normalization() {
         adapter.parse_ws_message(r#"{"method":"pong"}"#).unwrap()[0],
         MarketEvent::Heartbeat { .. }
     ));
+
+    assert_adapter_contract(adapter.as_ref(), &[ticker, trade, ohlc]);
 }
 
 #[test]
@@ -189,4 +196,142 @@ async fn kraken_ws_crc32_desync_triggers_reconnect_resync() {
     let _ = sd_tx.send(true);
     let _ = h.await;
     let _ = server.await;
+}
+
+fn kraken_checksum_for(asks: &[(&str, &str)], bids: &[(&str, &str)]) -> u32 {
+    let mut payload = String::new();
+    for (p, q) in asks.iter().take(10) {
+        for raw in [p, q] {
+            let stripped: String = raw.chars().filter(|&c| c != '.').collect();
+            payload.push_str(stripped.trim_start_matches('0'));
+        }
+    }
+    for (p, q) in bids.iter().take(10) {
+        for raw in [p, q] {
+            let stripped: String = raw.chars().filter(|&c| c != '.').collect();
+            payload.push_str(stripped.trim_start_matches('0'));
+        }
+    }
+    let mut hasher = Hasher::new();
+    hasher.update(payload.as_bytes());
+    hasher.finalize()
+}
+
+#[tokio::test]
+async fn kraken_require_book_resync_drops_deltas_after_checksum_desync_until_snapshot() {
+    use ballast_engine::transport::{run_public_ws_loop, BackoffPolicy, WsTransportConfig};
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+    use tokio::sync::{mpsc, watch};
+    use tokio_tungstenite::accept_async;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let c_snap = kraken_checksum_for(&[("95001.0", "1.5")], &[("95000.0", "2.5")]);
+    let c_pre = kraken_checksum_for(&[("95001.0", "1.5")], &[("95000.0", "3.5")]);
+    let c_post = kraken_checksum_for(&[("95001.0", "1.5")], &[("95000.0", "4.0")]);
+    let snap = |ts: &str, c: u32| {
+        format!(
+            r#"{{"channel":"book","type":"snapshot","data":[{{"symbol":"XBT/USD","bids":[{{"price":"95000.0","qty":"2.5"}}],"asks":[{{"price":"95001.0","qty":"1.5"}}],"checksum":{c},"timestamp":"{ts}"}}]}}"#
+        )
+    };
+    let delta = |ts: &str, qty: &str, c: u32| {
+        format!(
+            r#"{{"channel":"book","type":"update","data":[{{"symbol":"XBT/USD","bids":[{{"price":"95000.0","qty":"{qty}"}}],"asks":[],"checksum":{c},"timestamp":"{ts}"}}]}}"#
+        )
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        // Conn 1: good snapshot, then a delta with a bad checksum -> Desync.
+        let (stream1, _) = listener.accept().await.unwrap();
+        let mut ws1 = accept_async(stream1).await.unwrap();
+        let _ = ws1.next().await;
+        let _ = ws1
+            .send(Message::Text(snap("2026-12-12T18:00:00Z", c_snap).into()))
+            .await;
+        let _ = ws1
+            .send(Message::Text(
+                delta("2026-12-12T18:00:01Z", "3.0", c_snap.wrapping_add(1)).into(),
+            ))
+            .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Conn 2: a valid delta BEFORE any snapshot (must be gated out), then a
+        // fresh snapshot, then a valid delta (must be emitted).
+        let (stream2, _) = listener.accept().await.unwrap();
+        let mut ws2 = accept_async(stream2).await.unwrap();
+        let _ = ws2.next().await;
+        let _ = ws2
+            .send(Message::Text(
+                delta("2026-12-12T18:00:05Z", "3.5", c_pre).into(),
+            ))
+            .await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = ws2
+            .send(Message::Text(snap("2026-12-12T18:01:00Z", c_snap).into()))
+            .await;
+        let _ = ws2
+            .send(Message::Text(
+                delta("2026-12-12T18:01:05Z", "4.0", c_post).into(),
+            ))
+            .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    });
+
+    let adapter: Arc<dyn MarketDataAdapter> = Arc::new(KrakenAdapter::new(KrakenBookDepth::D10));
+    let (ev_tx, mut ev_rx) = mpsc::channel(32);
+    let (sd_tx, sd_rx) = watch::channel(false);
+    let cfg = WsTransportConfig {
+        url: format!("ws://{addr}"),
+        subscribe_frames: vec![r#"{"method":"subscribe"}"#.to_owned()],
+        ping_frame: None,
+        backoff: BackoffPolicy {
+            base: Duration::from_millis(10),
+            max: Duration::from_millis(30),
+            max_jitter_ms: 0,
+        },
+        ping_interval: Duration::from_secs(30),
+        stale_timeout: Duration::from_secs(5),
+        require_book_resync: true,
+        book_resync: None,
+        max_session_duration: None,
+    };
+    let handle = tokio::spawn(run_public_ws_loop(cfg, adapter, ev_tx, sd_rx));
+
+    let mut snapshots = Vec::new();
+    let mut deltas = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(300), ev_rx.recv()).await {
+            Ok(Some(MarketEvent::BookSnapshot { timestamp, .. })) => {
+                snapshots.push(timestamp.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+            }
+            Ok(Some(MarketEvent::BookDelta { timestamp, .. })) => {
+                deltas.push(timestamp.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+                break;
+            }
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => {}
+        }
+    }
+    let _ = sd_tx.send(true);
+    let _ = handle.await;
+    let _ = server.await;
+
+    assert_eq!(
+        snapshots,
+        vec![
+            "2026-12-12T18:00:00Z".to_owned(),
+            "2026-12-12T18:01:00Z".to_owned()
+        ],
+        "each session must deliver exactly its snapshot"
+    );
+    assert_eq!(
+        deltas,
+        vec!["2026-12-12T18:01:05Z".to_owned()],
+        "deltas before the post-desync snapshot must be dropped"
+    );
 }

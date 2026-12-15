@@ -352,3 +352,132 @@ fn e2e_non_gbp_fill_books_gbp_cash_and_ledger_matches_broker() {
         .1;
     assert_eq!(cash, broker.quote_cash());
 }
+
+#[tokio::test]
+async fn e2e_fake_ws_duplicate_market_event_yields_one_fill_and_one_ledger_row() {
+    use ballast_engine::broker::OrderType;
+    use ballast_engine::strategy::{Intent, IntentKind};
+    use chrono::Utc;
+    use rust_decimal::Decimal;
+    use tokio::net::TcpListener;
+    use tokio::sync::{mpsc, watch};
+    use tokio_tungstenite::accept_async;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        let _ = ws.next().await;
+        let t0 = Utc::now() + Duration::seconds(2);
+        let tick = serde_json::json!({
+            "event_type": "tick",
+            "symbol": "BTC/GBP",
+            "timestamp": t0.to_rfc3339(),
+            "bid": "50000",
+            "ask": "50010",
+            "last": "50005"
+        })
+        .to_string();
+        // The fake server replays the exact same market event frame twice.
+        let _ = ws.send(Message::Text(tick.clone().into())).await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let _ = ws.send(Message::Text(tick.into())).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    });
+
+    let (tx, mut rx) = mpsc::channel(16);
+    let (stx, srx) = watch::channel(false);
+    let cfg = WsTransportConfig {
+        url: format!("ws://{addr}"),
+        subscribe_frames: vec![r#"{"op":"subscribe"}"#.to_owned()],
+        ping_frame: None,
+        backoff: BackoffPolicy::default(),
+        ping_interval: std::time::Duration::from_secs(5),
+        stale_timeout: std::time::Duration::from_secs(5),
+        require_book_resync: false,
+        book_resync: None,
+        max_session_duration: None,
+    };
+    let adapter = Arc::new(FixtureMockAdapter::new());
+    let h = tokio::spawn(run_public_ws_loop(cfg, adapter, tx, srx));
+
+    let broker = PaperFillBroker::new("kraken", Decimal::new(1000, 0), VenueFeeSchedule::default());
+    broker.set_latency_ms(0);
+    let allowlist = Allowlist::example_liquid_crypto();
+    let ks = KillSwitch::clear("e2e duplicate").unwrap();
+    let mut rm = RiskManager::new(
+        RiskLimits::scaffold_defaults(),
+        DailyControlsConfig::default(),
+        NaiveDate::from_ymd_opt(2026, 12, 12).unwrap(),
+    );
+    let mut audit = MemoryAuditLog::new();
+    let sym = Symbol::parse("BTC/GBP").unwrap();
+    let intent = Intent {
+        intent_id: "e2e-dup-int-1".to_owned(),
+        symbol: sym,
+        kind: IntentKind::EnterLong,
+        order_type: OrderType::Market,
+        limit_price: None,
+        post_only: false,
+        quantity: Decimal::new(5, 3),
+        expected_move_bps: 200,
+        candle_close_utc: Utc::now(),
+    };
+    let oid = route_intent_to_paper_broker(
+        &intent, &allowlist, &ks, &mut rm, &broker, &mut audit, 50, 0, 25_000, 0,
+    )
+    .unwrap();
+
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("e2e_dup.sqlite");
+    let ledger = PaperLedger::open(&db).unwrap();
+    ledger
+        .ensure_account("strategy_a", Decimal::new(1000, 0))
+        .unwrap();
+    ledger
+        .record_signal_and_order_accepted(
+            "e2e-dup-sig-1",
+            &oid,
+            &intent.intent_id,
+            "strategy_a",
+            "BTC/GBP",
+            "buy",
+            intent.quantity,
+            &mut audit,
+        )
+        .unwrap();
+
+    let mut fills_seen = 0usize;
+    let mut ticks_seen = 0usize;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while ticks_seen < 2 && tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv()).await {
+            Ok(Some(ev)) => {
+                if matches!(ev, MarketEvent::Tick { .. }) {
+                    ticks_seen += 1;
+                }
+                for f in broker.on_market_event(&ev) {
+                    fills_seen += 1;
+                    ledger
+                        .record_fill_idempotent("strategy_a", &f, &mut audit)
+                        .unwrap();
+                }
+            }
+            Ok(None) => break,
+            Err(_) => {}
+        }
+    }
+    let _ = stx.send(true);
+    let _ = h.await;
+
+    assert_eq!(ticks_seen, 2, "the duplicate frame must traverse transport");
+    assert_eq!(fills_seen, 1, "one market event must produce one fill");
+    assert_eq!(ledger.recover().unwrap().fill_count, 1);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM fills", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 1, "duplicate event must persist one ledger row");
+}

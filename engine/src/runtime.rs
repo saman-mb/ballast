@@ -22,7 +22,9 @@ use crate::report::{compute_report, render_markdown, DailyDayInput};
 use crate::risk::{Allowlist, DailyControlsConfig, ProfitLockMode, RiskManager, SharedOrderBudget};
 use crate::strategy::range_mean_reversion::RangeMeanReversionStrategy;
 use crate::strategy::trend_breakout::TrendBreakoutStrategy;
-use crate::strategy::{route_intent_to_paper_broker, CandleAggregator, Intent, Strategy};
+use crate::strategy::{
+    route_intent_to_paper_broker, strategy_configured_event, CandleAggregator, Intent, Strategy,
+};
 use crate::transport::{run_public_ws_loop, BackoffPolicy, BookResync, WsTransportConfig};
 use chrono::Utc;
 use rust_decimal::prelude::ToPrimitive;
@@ -757,6 +759,18 @@ pub async fn run_daemon_until_shutdown(
     let mut feed_stale = false;
     let mut bars: HashMap<(Symbol, CandleInterval), Vec<OhlcBar>> = HashMap::new();
     let mut last_prices: HashMap<String, Decimal> = HashMap::new();
+    // Seed marks for rehydrated open positions from the persisted fill price
+    // so an unrelated symbol's first event cannot mark a position at zero and
+    // trip the intraday drawdown halt before its own market price arrives.
+    for (sym, state) in strat_a
+        .symbol_states()
+        .into_iter()
+        .chain(strat_b.symbol_states())
+    {
+        if let Some(entry) = state.entry_price {
+            last_prices.entry(sym.as_str().to_owned()).or_insert(entry);
+        }
+    }
     let mut audit = MemoryAuditLog::new();
     let mut current_day = today;
     let started_at = Instant::now();
@@ -764,16 +778,8 @@ pub async fn run_daemon_until_shutdown(
     let mut stale_alerted = false;
     let mut stuck_alerted = false;
     let start_ts = Utc::now().to_rfc3339();
-    audit.append(crate::audit::AuditEvent::StrategyConfigured {
-        occurred_at_utc: start_ts.clone(),
-        strategy_id: strat_a.id().to_owned(),
-        parameters: strat_a.parameters_summary(),
-    });
-    audit.append(crate::audit::AuditEvent::StrategyConfigured {
-        occurred_at_utc: start_ts,
-        strategy_id: strat_b.id().to_owned(),
-        parameters: strat_b.parameters_summary(),
-    });
+    audit.append(strategy_configured_event(&strat_a, start_ts.clone()));
+    audit.append(strategy_configured_event(&strat_b, start_ts));
     let rt_cost_bps = fee_schedule.round_trip_cost_bps();
 
     loop {

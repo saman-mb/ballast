@@ -20,7 +20,9 @@ use crate::kill_switch::KillSwitch;
 use crate::paper_broker::{PaperFillBroker, VenueFeeSchedule};
 use crate::regime::{Regime, RegimeRouter};
 use crate::risk::{Allowlist, DailyControlsConfig, RiskLimits, RiskManager};
-use crate::strategy::{route_intent_to_paper_broker, CandleAggregator, IntentKind, Strategy};
+use crate::strategy::{
+    route_intent_to_paper_broker, strategy_configured_event, CandleAggregator, IntentKind, Strategy,
+};
 use chrono::NaiveDate;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::{Decimal, MathematicalOps};
@@ -299,6 +301,25 @@ pub fn run_deterministic_replay(
     fee_schedule: VenueFeeSchedule,
     fx: &GbpFxRates,
 ) -> (BacktestKpis, Vec<FeatureTrainingRow>) {
+    let (kpis, rows, _audit) = run_deterministic_replay_with_audit(
+        events,
+        strategy,
+        starting_equity_gbp,
+        fee_schedule,
+        fx,
+    );
+    (kpis, rows)
+}
+
+/// Same as [`run_deterministic_replay`], returning the audit log the replay
+/// produced (strategy configuration, risk rejections, fills, kill-switch trips).
+pub fn run_deterministic_replay_with_audit(
+    events: &[MarketEvent],
+    strategy: &mut dyn Strategy,
+    starting_equity_gbp: Decimal,
+    fee_schedule: VenueFeeSchedule,
+    fx: &GbpFxRates,
+) -> (BacktestKpis, Vec<FeatureTrainingRow>, MemoryAuditLog) {
     let broker = PaperFillBroker::new("paper", starting_equity_gbp, fee_schedule.clone());
     broker.set_latency_ms(0);
     broker.set_gbp_fx_rates(fx.clone());
@@ -327,11 +348,10 @@ pub fn run_deterministic_replay(
     // Regime that admitted the most recent accepted entry, consumed by the
     // next buy fill for round-trip attribution.
     let mut pending_entry_regimes: HashMap<String, Regime> = HashMap::new();
-    audit.append(crate::audit::AuditEvent::StrategyConfigured {
-        occurred_at_utc: chrono::Utc::now().to_rfc3339(),
-        strategy_id: strategy.id().to_owned(),
-        parameters: strategy.parameters_summary(),
-    });
+    audit.append(strategy_configured_event(
+        strategy,
+        chrono::Utc::now().to_rfc3339(),
+    ));
 
     for ev in events {
         let fills = broker.on_market_event(ev);
@@ -521,7 +541,7 @@ pub fn run_deterministic_replay(
         returns: return_kpis(starting_equity_gbp, &day_end_equity),
         regimes,
     };
-    (kpis, training_rows)
+    (kpis, training_rows, audit)
 }
 
 #[derive(Debug, Clone, Copy)]

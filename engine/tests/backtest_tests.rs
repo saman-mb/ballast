@@ -802,3 +802,29 @@ fn locked_out_of_sample_never_informs_config_selection() {
         perturbed.locked_out_of_sample_kpis
     );
 }
+
+#[test]
+fn deterministic_replay_records_strategy_configured_audit_event() {
+    use ballast_engine::audit::AuditEvent;
+    use ballast_engine::backtest::run_deterministic_replay_with_audit;
+
+    let mut s = TrendBreakoutStrategy::new(trend_cfg());
+    let (_kpis, _rows, audit) = run_deterministic_replay_with_audit(
+        &sample_events(),
+        &mut s,
+        Decimal::new(1000, 0),
+        VenueFeeSchedule::default(),
+        &ballast_engine::fx::GbpFxRates::new(),
+    );
+    let configured = audit.events().iter().find_map(|e| match e {
+        AuditEvent::StrategyConfigured {
+            strategy_id,
+            parameters,
+            ..
+        } => Some((strategy_id.clone(), parameters.clone())),
+        _ => None,
+    });
+    let (strategy_id, parameters) = configured.expect("replay must audit StrategyConfigured");
+    assert_eq!(strategy_id, "strategy_a_trend_breakout");
+    assert!(parameters.contains("fast="), "params: {parameters}");
+}

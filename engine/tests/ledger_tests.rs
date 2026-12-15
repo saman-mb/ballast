@@ -366,6 +366,58 @@ fn ledger_partial_fills_tables_and_dual_account_partitioning() {
     assert_eq!(hist.len(), 1);
     let rep = compute_report(&day, &hist);
     assert_eq!(rep.net_pnl_gbp, Decimal::new(8, 0));
+
+    // Read back the persisted columns directly instead of trusting the writer.
+    let conn = Connection::open(&db).unwrap();
+    let fills: Vec<(String, String, String, String)> = conn
+        .prepare(
+            "SELECT fill_id, gbp_fx_source, gbp_value, gbp_fx_rate FROM fills\n             WHERE fill_id IN ('pfill-strategy_a-3', 'pfill-strategy_a-4')\n             ORDER BY fill_id",
+        )
+        .unwrap()
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(fills.len(), 2);
+    for (fill_id, fx_source, gbp_value, gbp_fx_rate) in &fills {
+        assert_eq!(fx_source, "native_gbp", "{fill_id} gbp_fx_source");
+        assert_eq!(gbp_value, "500.00", "{fill_id} gbp_value");
+        assert_eq!(gbp_fx_rate, "1", "{fill_id} gbp_fx_rate");
+    }
+
+    let snapshot: (String, String) = conn
+        .query_row(
+            "SELECT account_id, equity_gbp FROM equity_snapshots",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(snapshot.0, "strategy_a");
+    assert_eq!(snapshot.1, "1010");
+
+    let balances: Vec<(String, String)> = conn
+        .prepare("SELECT asset, available FROM paper_balances WHERE account_id = 'strategy_a' ORDER BY asset")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(
+        balances,
+        vec![
+            ("BTC".to_owned(), "0.02".to_owned()),
+            ("GBP".to_owned(), "-2.50".to_owned()),
+        ]
+    );
+    let cash_a = rec2
+        .accounts
+        .iter()
+        .find(|(a, _)| a == "strategy_a")
+        .unwrap()
+        .1;
+    assert_eq!(cash_a, Decimal::new(-250, 2));
 }
 
 #[test]

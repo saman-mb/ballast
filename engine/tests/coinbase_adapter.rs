@@ -145,3 +145,94 @@ async fn coinbase_subscribe_includes_heartbeats_within_timeout() {
     .unwrap();
     let _ = server.await;
 }
+
+/// Coinbase requires subscribe frames to arrive within 5 seconds and always
+/// include the `heartbeats` channel. The negative tests below pin both halves
+/// of that contract.
+const COINBASE_SUBSCRIBE_DEADLINE: Duration = Duration::from_secs(5);
+
+fn coinbase_subscribe_contract(frames: &[String]) -> Result<(), String> {
+    if frames.is_empty() {
+        return Err("coinbase subscribe emitted no frames".to_owned());
+    }
+    let mut has_heartbeats = false;
+    for frame in frames {
+        let v: serde_json::Value = serde_json::from_str(frame)
+            .map_err(|e| format!("invalid coinbase subscribe json: {e}"))?;
+        if v["type"] != "subscribe" {
+            return Err(format!("non-subscribe frame: {frame}"));
+        }
+        if v["channel"] == "heartbeats" {
+            has_heartbeats = true;
+        }
+    }
+    if !has_heartbeats {
+        return Err("coinbase subscribe frames omit the heartbeats channel".to_owned());
+    }
+    Ok(())
+}
+
+#[test]
+fn coinbase_subscribe_contract_rejects_omitted_heartbeats() {
+    let adapter = CoinbaseAdapter::new();
+    let frames = adapter
+        .subscribe_messages(&[Symbol::parse("BTC/GBP").unwrap()], &[CandleInterval::M5])
+        .unwrap();
+    coinbase_subscribe_contract(&frames).unwrap();
+
+    let without_heartbeats: Vec<String> = frames
+        .into_iter()
+        .filter(|f| {
+            serde_json::from_str::<serde_json::Value>(f)
+                .map(|v| v["channel"] != "heartbeats")
+                .unwrap_or(true)
+        })
+        .collect();
+    let err = coinbase_subscribe_contract(&without_heartbeats).unwrap_err();
+    assert!(err.contains("heartbeats"), "unexpected error: {err}");
+}
+
+#[tokio::test]
+async fn coinbase_subscribe_arriving_after_5s_fails() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        tokio::time::timeout(COINBASE_SUBSCRIBE_DEADLINE, ws.next())
+            .await
+            .is_ok()
+    });
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+        .await
+        .unwrap();
+    let adapter = CoinbaseAdapter::new();
+    let frames = adapter
+        .subscribe_messages(&[Symbol::parse("BTC/GBP").unwrap()], &[CandleInterval::M5])
+        .unwrap();
+    // Violate the 5-second subscribe timeout on purpose.
+    tokio::time::sleep(COINBASE_SUBSCRIBE_DEADLINE + Duration::from_millis(50)).await;
+    let _ = ws.send(Message::Text(frames[0].clone().into())).await;
+
+    let accepted = server.await.unwrap();
+    assert!(
+        !accepted,
+        "a subscribe arriving after the 5s deadline must fail"
+    );
+}
+
+#[tokio::test]
+async fn coinbase_subscribe_contract_accepts_production_frames() {
+    let adapter = CoinbaseAdapter::new();
+    let frames = adapter
+        .subscribe_messages(&[Symbol::parse("BTC/GBP").unwrap()], &[CandleInterval::M5])
+        .unwrap();
+    coinbase_subscribe_contract(&frames).unwrap();
+    assert!(frames
+        .iter()
+        .any(|f| f.contains(r#""channel":"heartbeats""#)));
+}
