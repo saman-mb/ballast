@@ -9,12 +9,12 @@ use ballast_engine::{
     strategy::{library::build_strategy, ClosedCandle, IntentKind},
     CandleInterval, GbpFxRates, MemoryAuditLog, RiskLimits, Symbol,
 };
-use chrono::{DateTime, Duration, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Duration, TimeZone, Utc};
 use rust_decimal::Decimal;
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{fs, path::Path};
+use std::{collections::BTreeMap, fs, path::Path};
 
 const SOURCES: &[(&str, &str, i64)] = &[
     ("XBTGBP_5.csv", "BTC/GBP", 5),
@@ -143,6 +143,45 @@ fn summarize(outcomes: &[Forward], cost: i64) -> Summary {
     }
 }
 
+fn monday(time: DateTime<Utc>) -> DateTime<Utc> {
+    (time.date_naive() - Duration::days(time.weekday().num_days_from_monday().into()))
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc()
+}
+
+/// Lock out overlapping opportunities even when a later gap prevents measuring the first one.
+fn disjoint(
+    events: &[(DateTime<Utc>, Option<Forward>)],
+    duration: Duration,
+    year: i32,
+    cost: i64,
+) -> Value {
+    let mut next = start(year);
+    let mut selected = 0;
+    let mut complete = Vec::new();
+    let mut weeks = BTreeMap::<_, Vec<Forward>>::new();
+    for &(time, outcome) in events {
+        if time < next {
+            continue;
+        }
+        next = time + duration;
+        selected += 1;
+        let Some(label) = outcome else { continue };
+        complete.push(label);
+        let from = monday(time);
+        let until = from + Duration::weeks(1);
+        if from >= start(year) && until <= start(year + 1) && next <= until {
+            weeks.entry(from.date_naive()).or_default().push(label);
+        }
+    }
+    let weekly = weeks
+        .iter()
+        .map(|(date, labels)| (date, summarize(labels, cost)))
+        .collect::<BTreeMap<_, _>>();
+    json!({"selected":selected,"stats":summarize(&complete,cost),"weekly":weekly})
+}
+
 struct Signal {
     index: usize,
     expected: i64,
@@ -215,7 +254,7 @@ fn study(bars: &[ClosedCandle], minutes: i64, label: &str, year: i32, base_cost:
         let all: Vec<_> = outcomes.iter().flatten().copied().collect();
         let mut scenarios = Vec::new();
         for (scenario, cost) in [("base", base_cost), ("stress", (base_cost * 3 + 1) / 2)] {
-            let mut passed = 0;
+            let mut passed = Vec::new();
             let mut accepted = Vec::new();
             for (event, result) in events.iter().zip(&outcomes) {
                 if risk
@@ -228,21 +267,26 @@ fn study(bars: &[ClosedCandle], minutes: i64, label: &str, year: i32, base_cost:
                     )
                     .is_ok()
                 {
-                    passed += 1;
+                    passed.push((bars[event.index].close_time, *result));
                     if let Some(outcome) = result {
                         accepted.push(*outcome)
                     }
                 }
             }
-            scenarios.push(
-                json!({"scenario":scenario,"cost_bps":cost,"gate_pass":passed,
-                "all":summarize(&all,cost),"passed":summarize(&accepted,cost)}),
-            );
+            let duration = Duration::minutes(minutes * horizon as i64);
+            scenarios.push(json!({
+                "scenario":scenario, "cost_bps":cost, "gate_pass":passed.len(),
+                "all":summarize(&all,cost), "passed":summarize(&accepted,cost),
+                "non_overlapping":disjoint(&passed,duration,year,cost)
+            }));
         }
         results.push(json!({"strategy":id,"signals":events.len(),"unlabelled":events.len()-all.len(),"scenarios":scenarios}));
     }
     let expected = (start(year + 1) - start(year)).num_minutes() / minutes;
+    let first_week = monday(start(year) + Duration::days(6));
+    let week_count = (monday(start(year + 1)) - first_week).num_weeks();
     json!({"pair":bars[0].symbol,"bar_minutes":minutes,"split":label,"start":start(year),"until":start(year+1),
+       "full_utc_weeks":week_count,"first_full_week":first_week,
        "bars":bars.len(),"missing":expected-bars.len() as i64,"internal_gaps":gaps,"longest_internal_gap_bars":longest_gap,"runs":runs,
        "horizon_bars":horizon,"strategies":results})
 }
@@ -343,5 +387,30 @@ mod tests {
         assert_eq!(stats.mean_net_bps, Some(Decimal::from(-20)));
         assert_eq!(stats.positive_net, 0);
         assert_eq!(stats.high_exceeded_cost, 1);
+    }
+
+    #[test]
+    fn overlap_is_reserved_before_labels_and_only_full_utc_weeks_are_reported() {
+        let monday = Utc.with_ymd_and_hms(2025, 10, 6, 0, 0, 0).single().unwrap();
+        let hour = Duration::hours(1);
+        let good = Some(Forward {
+            close_bps: Decimal::from(65),
+            high_bps: Decimal::from(80),
+        });
+        let rows = [
+            (monday - hour * 3, good),
+            (monday, None),
+            (monday + hour, good),
+            (monday + hour * 2, good),
+            (monday + hour * 167, good),
+            (monday + hour * 180, good),
+        ];
+        let check = disjoint(&rows, hour * 2, 2025, 40);
+        assert_eq!(check["selected"], 5);
+        assert_eq!(check["stats"]["labels"], 4);
+        assert_eq!(check["weekly"]["2025-10-13"]["labels"], 1);
+        assert!(check["weekly"].get("2025-09-29").is_none());
+        assert!(check["weekly"].get("2025-10-06").is_some());
+        assert_eq!(check["weekly"]["2025-10-06"]["labels"], 1);
     }
 }
