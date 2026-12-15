@@ -48,6 +48,20 @@ jobs:
       - name: Package native app
         if: runner.os != 'Windows'
         run: ops/desktop/package.sh
+      - name: Launch installed Linux app on a clean desktop
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          docker run --rm --shm-size=256m -v "$PWD/desktop/target/dist:/packages:ro" ubuntu:24.04 bash -euc '
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -qq
+            apt-get install -y --no-install-recommends /packages/ballast-desktop*.deb xvfb xauth mesa-vulkan-drivers dbus-x11
+            /usr/lib/ballast/ballast-engine --help > /dev/null
+            export XDG_RUNTIME_DIR=/tmp/ballast-runtime LIBGL_ALWAYS_SOFTWARE=1
+            mkdir -m 700 "$XDG_RUNTIME_DIR"
+            timeout 90s xvfb-run -a dbus-run-session -- ballast-desktop --demo --capture /tmp/portfolio.png
+            test -s /tmp/portfolio.png
+          '
       - name: Package per-user Windows installer
         if: runner.os == 'Windows'
         shell: pwsh

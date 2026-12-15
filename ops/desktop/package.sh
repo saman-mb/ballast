@@ -75,7 +75,8 @@ Package: ballast-desktop
 Version: $version
 Architecture: amd64
 Maintainer: Ballast contributors
-Depends: libc6 (>= 2.39), libgtk-3-0t64 | libgtk-3-0, libdbus-1-3, libvulkan1, libxkbcommon0, libayatana-appindicator3-1 | libappindicator3-1
+Depends: libc6 (>= 2.39), libgtk-3-0t64 | libgtk-3-0, libdbus-1-3, libvulkan1, libxkbcommon0, libxkbcommon-x11-0, libegl1, libayatana-appindicator3-1 | libappindicator3-1
+Recommends: mesa-vulkan-drivers | vulkan-icd
 Description: Ballast paper trading desktop and local engine
 CONTROL
     dpkg-deb --root-owner-group --build "$deb" "$out/$pkg"

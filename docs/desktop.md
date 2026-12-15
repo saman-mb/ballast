@@ -65,7 +65,7 @@ The TUI and standard daemon invocation continue to work independently. The deskt
 
 ## Development and packaging
 
-Use Rust 1.89 with rustfmt and Clippy. On macOS install the command line developer tools. On Ubuntu 24.04 use the GTK, AppIndicator, D-Bus, X11, Wayland and packaging prerequisites in [the desktop workflow](../.github/workflows/desktop.yml). On Windows use the MSVC Rust toolchain, C++ build tools and NSIS. A working graphics driver and graphical session are required for the UI.
+Use Rust 1.89 with rustfmt and Clippy. On macOS install the command line developer tools. On Ubuntu 24.04 use the GTK, AppIndicator, D-Bus, X11, Wayland and packaging prerequisites in [the desktop workflow](../.github/workflows/desktop.yml). On Windows use the MSVC Rust toolchain, C++ build tools and NSIS. A working graphics driver and graphical session are required for the UI. On Linux the AppImage uses the same host libraries as the Debian package, including GTK 3, libxkbcommon-x11, EGL, Vulkan and an AppIndicator library.
 
 | Command | Purpose |
 | --- | --- |
