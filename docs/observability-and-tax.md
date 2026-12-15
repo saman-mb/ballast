@@ -34,6 +34,7 @@ Logs from a future launchd job go to `~/Library/Logs/ballast/`, outside the repo
 - Structured JSON logs include a `trace_id` linking market event, intent, risk decision, and paper fill.
 - Localhost-only health endpoint (`/health`, `/metrics`) refuses non-loopback bind addresses.
 - UTC-daily consistency reports are emitted in JSON and Markdown (including both UTC and `Europe/London` civil dates).
+- Per-account report fields include `net_pnl_after_fees_gbp`, `estimated_api_cost_gbp`, and `net_pnl_after_api_cost_gbp` as decimal text; flat days remain counted separately.
 
 ## UK CGT export
 

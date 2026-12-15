@@ -167,7 +167,7 @@ fn real_sigterm_subprocess_flushes_and_recovers_cleanly() {
 
     let ledger = PaperLedger::open(&db).unwrap();
     let rec = ledger.recover().unwrap();
-    assert_eq!(rec.accounts.len(), 2);
+    assert_eq!(rec.accounts.len(), 4);
 }
 
 #[tokio::test]

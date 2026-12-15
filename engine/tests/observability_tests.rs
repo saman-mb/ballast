@@ -175,6 +175,7 @@ fn daily_consistency_report_math_and_markdown_json_rendering() {
         halt_events: 0,
         profit_lock_events: 1,
         regime_seconds: BTreeMap::new(),
+        estimated_api_cost_gbp: Decimal::ZERO,
     };
     let d2 = DailyDayInput {
         utc_date: NaiveDate::from_ymd_opt(2026, 12, 11).unwrap(),
@@ -257,6 +258,7 @@ fn report_kpis_cover_win_rate_profit_factor_expectancy_rolling_and_uptime() {
         halt_events: 0,
         profit_lock_events: 1,
         regime_seconds: reg,
+        estimated_api_cost_gbp: Decimal::ZERO,
     };
 
     let hist = vec![
@@ -510,4 +512,53 @@ async fn single_decision_shares_one_trace_id_across_meta_filter_and_accept_logs(
 
 fn tempdir_for_logs() -> tempfile::TempDir {
     tempfile::tempdir().unwrap()
+}
+
+#[test]
+fn daily_report_subtracts_estimated_api_cost_and_serializes_decimal_text() {
+    let day = DailyDayInput {
+        utc_date: NaiveDate::from_ymd_opt(2026, 12, 15).unwrap(),
+        realized_pnl_gbp: Decimal::new(20, 0),
+        unrealized_pnl_gbp: Decimal::ZERO,
+        gross_edge_gbp: Decimal::new(20, 0),
+        fees_gbp: Decimal::new(5, 0),
+        slippage_gbp: Decimal::ZERO,
+        trade_count: 1,
+        win_count: 1,
+        max_intraday_drawdown_bps: 0,
+        cost_gate_rejections: 0,
+        stale_feed_seconds: 0,
+        uptime_seconds: 86_400,
+        halt_events: 0,
+        profit_lock_events: 0,
+        regime_seconds: BTreeMap::new(),
+        estimated_api_cost_gbp: Decimal::new(15, 3),
+    };
+    let rep = compute_report(&day, std::slice::from_ref(&day));
+    assert_eq!(rep.net_pnl_after_fees_gbp, Decimal::new(15, 0));
+    assert_eq!(rep.estimated_api_cost_gbp, Decimal::new(15, 3));
+    assert_eq!(rep.net_pnl_after_api_cost_gbp, Decimal::new(14985, 3));
+
+    let json = serde_json::to_string(&rep).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(v["net_pnl_after_fees_gbp"], "15");
+    assert_eq!(v["estimated_api_cost_gbp"], "0.015");
+    assert_eq!(v["net_pnl_after_api_cost_gbp"], "14.985");
+    let md = render_markdown(&rep);
+    assert!(md.contains("Net PnL (after fees)"));
+    assert!(md.contains("Estimated API Cost"));
+    assert!(md.contains("Net PnL (after API cost)"));
+    assert!(md.contains("£14.985"));
+
+    // A local-runner fixture costs an explicit zero, so net after API cost equals net after fees.
+    let local = DailyDayInput {
+        estimated_api_cost_gbp: Decimal::ZERO,
+        ..day.clone()
+    };
+    let local_rep = compute_report(&local, std::slice::from_ref(&local));
+    assert_eq!(local_rep.estimated_api_cost_gbp, Decimal::ZERO);
+    assert_eq!(
+        local_rep.net_pnl_after_api_cost_gbp,
+        local_rep.net_pnl_after_fees_gbp
+    );
 }

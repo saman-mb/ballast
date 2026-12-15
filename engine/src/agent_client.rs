@@ -65,6 +65,56 @@ impl MetaFilterResponseV1 {
     }
 }
 
+/// Token counts reported by an OpenAI-compatible chat-completions response.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TokenUsage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+}
+
+impl TokenUsage {
+    #[must_use]
+    pub fn total_tokens(self) -> u64 {
+        self.prompt_tokens.saturating_add(self.completion_tokens)
+    }
+}
+
+/// A validated meta-filter response plus the token usage it reported.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetaFilterEvaluation {
+    pub response: MetaFilterResponseV1,
+    pub usage: TokenUsage,
+}
+
+/// Apply a validated filter response to an entry quantity. An approval keeps
+/// the quantity, a scale-down multiplies by `[0, 1]`, and a veto or zero
+/// quantity yields `None`. Never returns a quantity larger than `original`.
+pub fn filtered_quantity(
+    original: Decimal,
+    response: &MetaFilterResponseV1,
+) -> Result<Option<Decimal>, String> {
+    let multiplier = response.validated_multiplier()?;
+    if multiplier <= Decimal::ZERO || original <= Decimal::ZERO {
+        return Ok(None);
+    }
+    let scaled = (original * multiplier).min(original);
+    if scaled <= Decimal::ZERO {
+        Ok(None)
+    } else {
+        Ok(Some(scaled))
+    }
+}
+
+/// Estimate reporting-only API cost in GBP from token usage and a price per
+/// token in GBP decimal text. Costs are decimal, never binary floats.
+#[must_use]
+pub fn estimate_api_cost_gbp(usage: TokenUsage, price_per_token_gbp: Decimal) -> Decimal {
+    let cost = Decimal::from(usage.total_tokens()) * price_per_token_gbp;
+    crate::indicators::decimal_text(cost)
+        .parse()
+        .unwrap_or(Decimal::ZERO)
+}
+
 /// Thin OpenAI-compatible HTTP client (`/v1/chat/completions`).
 pub struct OpenAiMetaFilterClient {
     config: AgentConfig,
@@ -84,13 +134,25 @@ impl OpenAiMetaFilterClient {
         &self,
         snapshot: &FeatureSnapshotV1,
     ) -> Result<MetaFilterResponseV1, String> {
+        self.evaluate_with_usage(snapshot)
+            .await
+            .map(|evaluation| evaluation.response)
+    }
+
+    pub async fn evaluate_with_usage(
+        &self,
+        snapshot: &FeatureSnapshotV1,
+    ) -> Result<MetaFilterEvaluation, String> {
         if self.config.mode != AgentMode::MetaFilter {
-            return Ok(MetaFilterResponseV1 {
-                feature_schema_version: 1,
-                action: MetaFilterAction::Approve,
-                size_multiplier: "1".to_owned(),
-                confidence: "1".to_owned(),
-                rationale: "meta_filter disabled".to_owned(),
+            return Ok(MetaFilterEvaluation {
+                response: MetaFilterResponseV1 {
+                    feature_schema_version: 1,
+                    action: MetaFilterAction::Approve,
+                    size_multiplier: "1".to_owned(),
+                    confidence: "1".to_owned(),
+                    rationale: "meta_filter disabled".to_owned(),
+                },
+                usage: TokenUsage::default(),
             });
         }
         if snapshot.feature_schema_version != self.config.feature_schema_version {
@@ -128,13 +190,20 @@ impl OpenAiMetaFilterClient {
             .json()
             .await
             .map_err(|e| format!("invalid json: {e}"))?;
+        let usage = TokenUsage {
+            prompt_tokens: body["usage"]["prompt_tokens"].as_u64().unwrap_or(0),
+            completion_tokens: body["usage"]["completion_tokens"].as_u64().unwrap_or(0),
+        };
         let content = body["choices"][0]["message"]["content"]
             .as_str()
             .ok_or_else(|| "missing choices[0].message.content".to_owned())?;
         let parsed: MetaFilterResponseV1 = serde_json::from_str(content)
             .map_err(|e| format!("invalid MetaFilterResponseV1: {e}"))?;
         let _ = parsed.validated_multiplier()?;
-        Ok(parsed)
+        Ok(MetaFilterEvaluation {
+            response: parsed,
+            usage,
+        })
     }
 
     /// Probe endpoint reachability and schema compliance (`ballast-engine check-agent`).

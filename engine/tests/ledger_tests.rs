@@ -12,7 +12,7 @@ fn fresh_db_starts_with_engaged_kill_switch_and_current_schema() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("ballast.sqlite");
     let ledger = PaperLedger::open(&db_path).unwrap();
-    assert_eq!(ledger.schema_version().unwrap(), 5);
+    assert_eq!(ledger.schema_version().unwrap(), 6);
 
     let recovered = ledger.recover().unwrap();
     assert!(recovered.kill_switch.is_engaged());
@@ -34,7 +34,7 @@ fn v1_database_migrates_to_current_schema_and_future_version_fails_closed() {
         .unwrap();
     }
     let migrated = PaperLedger::open(&v1_path).unwrap();
-    assert_eq!(migrated.schema_version().unwrap(), 5);
+    assert_eq!(migrated.schema_version().unwrap(), 6);
 
     let future_path = dir.path().join("future.sqlite");
     {
@@ -99,7 +99,7 @@ fn v2_database_migrates_to_current_schema_and_day_open_equity_roundtrips() {
         .unwrap();
     }
     let ledger = PaperLedger::open(&v2_path).unwrap();
-    assert_eq!(ledger.schema_version().unwrap(), 5);
+    assert_eq!(ledger.schema_version().unwrap(), 6);
     ledger
         .ensure_account("strategy_a", Decimal::new(1000, 0))
         .unwrap();
@@ -362,6 +362,7 @@ fn ledger_partial_fills_tables_and_dual_account_partitioning() {
         halt_events: 0,
         profit_lock_events: 0,
         regime_seconds: BTreeMap::new(),
+        estimated_api_cost_gbp: Decimal::ZERO,
     };
     ledger
         .upsert_daily_stats(
@@ -462,7 +463,7 @@ fn strategy_state_roundtrips_per_account_and_migrates_v3_to_v4() {
         .unwrap();
     }
     let ledger = PaperLedger::open(&v3_path).unwrap();
-    assert_eq!(ledger.schema_version().unwrap(), 5);
+    assert_eq!(ledger.schema_version().unwrap(), 6);
 
     let btc = Symbol::parse("BTC/GBP").unwrap();
     let state_a = SymbolTradeState {
@@ -606,6 +607,7 @@ fn daily_stats_upsert_preserves_distinct_utc_days_with_real_uptime() {
             halt_events: 0,
             profit_lock_events: 0,
             regime_seconds: BTreeMap::new(),
+            estimated_api_cost_gbp: Decimal::ZERO,
         };
         ledger
             .upsert_daily_stats(
@@ -687,7 +689,7 @@ fn v4_database_migrates_to_v5_with_close_join_columns() {
         .unwrap();
     }
     let ledger = PaperLedger::open(&v4_path).unwrap();
-    assert_eq!(ledger.schema_version().unwrap(), 5);
+    assert_eq!(ledger.schema_version().unwrap(), 6);
     let conn = Connection::open(&v4_path).unwrap();
     let mut stmt = conn.prepare("PRAGMA table_info(setup_features)").unwrap();
     let cols: Vec<String> = stmt
@@ -909,4 +911,166 @@ fn entry_snapshot_is_written_with_order_and_close_joins_realized_net_pnl() {
         .unwrap();
     assert_eq!(total_rows, 2);
     assert_eq!(ledger.load_closed_trade_features(None).unwrap().len(), 1);
+}
+
+#[test]
+fn v5_database_migrates_to_v6_with_api_costs_and_daily_stats_cost_column() {
+    let dir = tempdir().unwrap();
+    let v5_path = dir.path().join("v5.sqlite");
+    {
+        let conn = Connection::open(&v5_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA user_version = 5;
+             CREATE TABLE kill_switch_events (
+               event_id TEXT PRIMARY KEY,
+               occurred_at_utc TEXT NOT NULL,
+               engaged INTEGER NOT NULL,
+               reason TEXT NOT NULL,
+               actor TEXT NOT NULL
+             );
+             CREATE TABLE daily_stats (
+               utc_date TEXT NOT NULL,
+               account_id TEXT NOT NULL,
+               starting_equity_gbp TEXT NOT NULL,
+               ending_equity_gbp TEXT NOT NULL,
+               peak_equity_gbp TEXT NOT NULL,
+               realized_pnl_gbp TEXT NOT NULL,
+               unrealized_pnl_gbp TEXT NOT NULL,
+               gross_edge_gbp TEXT NOT NULL,
+               fees_gbp TEXT NOT NULL,
+               slippage_gbp TEXT NOT NULL,
+               net_pnl_gbp TEXT NOT NULL,
+               trade_count INTEGER NOT NULL,
+               win_count INTEGER NOT NULL,
+               max_intraday_drawdown_bps INTEGER NOT NULL,
+               cost_gate_rejections INTEGER NOT NULL,
+               stale_feed_seconds INTEGER NOT NULL,
+               uptime_seconds INTEGER NOT NULL,
+               halt_count INTEGER NOT NULL,
+               profit_lock_count INTEGER NOT NULL,
+               regime_seconds_json TEXT NOT NULL,
+               PRIMARY KEY (utc_date, account_id)
+             );
+             INSERT INTO daily_stats VALUES (
+               '2026-12-14', 'strategy_a', '1000', '1000', '1000', '0', '0',
+               '0', '0', '0', '0', 0, 0, 0, 0, 0, 0, 0, 0, '{}'
+             );",
+        )
+        .unwrap();
+    }
+    let ledger = PaperLedger::open(&v5_path).unwrap();
+    assert_eq!(ledger.schema_version().unwrap(), 6);
+    let conn = Connection::open(&v5_path).unwrap();
+    let api_table: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'api_costs'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(api_table, 1);
+    let (old_row, cost): (i64, String) = conn
+        .query_row(
+            "SELECT trade_count, estimated_api_cost_gbp FROM daily_stats WHERE account_id = 'strategy_a'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(old_row, 0);
+    assert_eq!(cost, "0");
+    let hist = ledger.load_daily_stats("strategy_a", 30).unwrap();
+    assert_eq!(hist.len(), 1);
+    assert_eq!(hist[0].estimated_api_cost_gbp, Decimal::ZERO);
+}
+
+#[test]
+fn api_cost_accumulates_decimal_text_per_account_day_and_label() {
+    use ballast_engine::ledger::CURRENT_SCHEMA_VERSION;
+    use chrono::NaiveDate;
+
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("api_costs.sqlite");
+    let ledger = PaperLedger::open(&db).unwrap();
+    let day = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+    let next_day = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+
+    ledger
+        .record_api_cost(
+            "strategy_a_shadow",
+            day,
+            "hosted_example",
+            1_000,
+            500,
+            Decimal::new(15, 3),
+        )
+        .unwrap();
+    ledger
+        .record_api_cost(
+            "strategy_a_shadow",
+            day,
+            "hosted_example",
+            200,
+            100,
+            Decimal::new(6, 3),
+        )
+        .unwrap();
+    ledger
+        .record_api_cost("strategy_a_shadow", day, "local", 10, 5, Decimal::ZERO)
+        .unwrap();
+    ledger
+        .record_api_cost(
+            "strategy_a_shadow",
+            next_day,
+            "hosted_example",
+            10,
+            0,
+            Decimal::new(1, 2),
+        )
+        .unwrap();
+    ledger
+        .record_api_cost(
+            "strategy_b_shadow",
+            day,
+            "hosted_example",
+            10,
+            0,
+            Decimal::new(5, 3),
+        )
+        .unwrap();
+
+    assert_eq!(
+        ledger.load_api_cost_gbp("strategy_a_shadow", day).unwrap(),
+        Decimal::new(21, 3)
+    );
+    assert_eq!(
+        ledger
+            .load_api_cost_gbp("strategy_a_shadow", next_day)
+            .unwrap(),
+        Decimal::new(1, 2)
+    );
+    assert_eq!(
+        ledger.load_api_cost_gbp("strategy_b_shadow", day).unwrap(),
+        Decimal::new(5, 3)
+    );
+    assert_eq!(
+        ledger.load_api_cost_gbp("strategy_a", day).unwrap(),
+        Decimal::ZERO
+    );
+
+    let conn = Connection::open(&db).unwrap();
+    let (tokens_p, tokens_c, cost_text): (i64, i64, String) = conn
+        .query_row(
+            "SELECT prompt_tokens, completion_tokens, estimated_cost_gbp
+             FROM api_costs
+             WHERE utc_date = '2026-12-15' AND account_id = 'strategy_a_shadow'
+               AND cost_label = 'hosted_example'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(tokens_p, 1_200);
+    assert_eq!(tokens_c, 600);
+    assert_eq!(cost_text, "0.021");
+    assert_eq!(cost_text.parse::<Decimal>().unwrap(), Decimal::new(21, 3));
+    assert_eq!(CURRENT_SCHEMA_VERSION, 6);
 }

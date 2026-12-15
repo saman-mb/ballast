@@ -624,3 +624,50 @@ fn both_strategies_publish_strategy_configured_audit_event() {
         }
     }
 }
+
+#[test]
+fn meta_filter_quantity_never_increases_and_api_cost_is_decimal() {
+    use ballast_engine::agent_client::{
+        estimate_api_cost_gbp, filtered_quantity, MetaFilterAction, MetaFilterResponseV1,
+        TokenUsage,
+    };
+    use rust_decimal::Decimal;
+
+    let response = |action, mult: &str| MetaFilterResponseV1 {
+        feature_schema_version: 1,
+        action,
+        size_multiplier: mult.to_owned(),
+        confidence: "1".to_owned(),
+        rationale: "test".to_owned(),
+    };
+    let original = Decimal::new(9433, 6);
+    assert_eq!(
+        filtered_quantity(original, &response(MetaFilterAction::Approve, "1")).unwrap(),
+        Some(original)
+    );
+    assert_eq!(
+        filtered_quantity(original, &response(MetaFilterAction::Veto, "0")).unwrap(),
+        None
+    );
+    assert_eq!(
+        filtered_quantity(original, &response(MetaFilterAction::Scale, "0.5")).unwrap(),
+        Some(Decimal::new(47165, 7))
+    );
+    assert_eq!(
+        filtered_quantity(original, &response(MetaFilterAction::Scale, "0")).unwrap(),
+        None
+    );
+    assert!(
+        filtered_quantity(original, &response(MetaFilterAction::Scale, "1.5")).is_err(),
+        "a scale-up response must be rejected, never increase quantity"
+    );
+
+    let usage = TokenUsage {
+        prompt_tokens: 1_000,
+        completion_tokens: 500,
+    };
+    let cost = estimate_api_cost_gbp(usage, Decimal::new(2, 5));
+    assert_eq!(cost, Decimal::new(3, 2));
+    assert_eq!(cost.to_string(), "0.03");
+    assert_eq!(estimate_api_cost_gbp(usage, Decimal::ZERO), Decimal::ZERO);
+}

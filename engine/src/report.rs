@@ -25,12 +25,24 @@ pub struct DailyDayInput {
     pub halt_events: usize,
     pub profit_lock_events: usize,
     pub regime_seconds: BTreeMap<String, u64>,
+    /// Reporting-only estimated model API spend attributed to this account.
+    pub estimated_api_cost_gbp: Decimal,
 }
 
 impl DailyDayInput {
     #[must_use]
     pub fn net_pnl_gbp(&self) -> Decimal {
         self.realized_pnl_gbp + self.unrealized_pnl_gbp - self.fees_gbp - self.slippage_gbp
+    }
+
+    #[must_use]
+    pub fn net_pnl_after_fees_gbp(&self) -> Decimal {
+        self.net_pnl_gbp()
+    }
+
+    #[must_use]
+    pub fn net_pnl_after_api_cost_gbp(&self) -> Decimal {
+        self.net_pnl_gbp() - self.estimated_api_cost_gbp
     }
 }
 
@@ -39,6 +51,9 @@ pub struct DailyConsistencyReport {
     pub utc_date: String,
     pub london_date: String,
     pub net_pnl_gbp: Decimal,
+    pub net_pnl_after_fees_gbp: Decimal,
+    pub estimated_api_cost_gbp: Decimal,
+    pub net_pnl_after_api_cost_gbp: Decimal,
     pub fee_drag_pct: Decimal,
     pub trade_win_rate_pct: Decimal,
     pub green_days_all_pct: Decimal,
@@ -156,6 +171,9 @@ pub fn compute_report(day: &DailyDayInput, history: &[DailyDayInput]) -> DailyCo
         utc_date: day.utc_date.to_string(),
         london_date,
         net_pnl_gbp: net_pnl,
+        net_pnl_after_fees_gbp: day.net_pnl_after_fees_gbp(),
+        estimated_api_cost_gbp: day.estimated_api_cost_gbp,
+        net_pnl_after_api_cost_gbp: day.net_pnl_after_api_cost_gbp(),
         fee_drag_pct,
         trade_win_rate_pct,
         green_days_all_pct,
@@ -179,7 +197,9 @@ pub fn compute_report(day: &DailyDayInput, history: &[DailyDayInput]) -> DailyCo
 pub fn render_markdown(r: &DailyConsistencyReport) -> String {
     format!(
         "# Ballast Daily Consistency Report ({} UTC / {} London)\n\n\
-         - **Net PnL:** £{}\n\
+         - **Net PnL (after fees):** £{}\n\
+         - **Estimated API Cost:** £{}\n\
+         - **Net PnL (after API cost):** £{}\n\
          - **Fee Drag:** {}%\n\
          - **Green Days (All / Active):** {}% / {}% (Flat days: {})\n\
          - **Profit Factor:** {}\n\
@@ -190,7 +210,9 @@ pub fn render_markdown(r: &DailyConsistencyReport) -> String {
          - **Cost Gate Rejections / Halts / Profit Locks:** {} / {} / {}\n",
         r.utc_date,
         r.london_date,
-        r.net_pnl_gbp,
+        r.net_pnl_after_fees_gbp,
+        r.estimated_api_cost_gbp,
+        r.net_pnl_after_api_cost_gbp,
         r.fee_drag_pct,
         r.green_days_all_pct,
         r.green_days_active_pct,

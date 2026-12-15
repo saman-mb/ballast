@@ -21,7 +21,7 @@ use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 5;
+pub const CURRENT_SCHEMA_VERSION: u32 = 6;
 
 #[derive(Debug)]
 pub enum LedgerError {
@@ -131,6 +131,9 @@ impl PaperLedger {
             }
             if version <= 4 {
                 migrate_v4_to_v5(&conn)?;
+            }
+            if version <= 5 {
+                migrate_v5_to_v6(&conn)?;
             }
         }
 
@@ -434,6 +437,34 @@ impl PaperLedger {
         Ok(())
     }
 
+    /// Record an audited meta-filter block for a shadow entry intent. No
+    /// order or fill row is written; the rejection lands in `risk_rejections`.
+    pub fn record_meta_filter_veto(
+        &self,
+        signal_id: &str,
+        symbol: &str,
+        side: &str,
+        account_id: &str,
+        rationale: &str,
+    ) -> Result<(), LedgerError> {
+        let now = Utc::now().to_rfc3339();
+        let parts: Vec<&str> = symbol.split('/').collect();
+        let base = parts.first().copied().unwrap_or("BTC");
+        let quote = parts.get(1).copied().unwrap_or("GBP");
+        self.conn.execute(
+            "INSERT OR IGNORE INTO signals (signal_id, received_at_utc, source, venue, symbol, base_asset, quote_asset, side, intent, confidence, horizon, rationale, raw_json)
+             VALUES (?1, ?2, 'strategy', 'paper', ?3, ?4, ?5, ?6, 'enter', '1.0', 'intraday', ?7, '{}')",
+            params![signal_id, now, symbol, base, quote, side, rationale],
+        )?;
+        let detail = format!("account={account_id} rationale={rationale}");
+        self.conn.execute(
+            "INSERT INTO risk_rejections (rejection_id, signal_id, rejected_at_utc, code, detail)
+             VALUES (?1, ?2, ?3, 'meta_filter_veto', ?4)",
+            params![uuid::Uuid::new_v4().to_string(), signal_id, now, detail],
+        )?;
+        Ok(())
+    }
+
     /// Idempotently record a paper fill and atomically update cash, balances,
     /// position, and partial/full order status.
     pub fn record_fill_idempotent(
@@ -615,8 +646,9 @@ impl PaperLedger {
                 utc_date, account_id, starting_equity_gbp, ending_equity_gbp, peak_equity_gbp,
                 realized_pnl_gbp, unrealized_pnl_gbp, gross_edge_gbp, fees_gbp, slippage_gbp,
                 net_pnl_gbp, trade_count, win_count, max_intraday_drawdown_bps, cost_gate_rejections,
-                stale_feed_seconds, uptime_seconds, halt_count, profit_lock_count, regime_seconds_json
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+                stale_feed_seconds, uptime_seconds, halt_count, profit_lock_count, regime_seconds_json,
+                estimated_api_cost_gbp
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
              ON CONFLICT(utc_date, account_id) DO UPDATE SET
                 ending_equity_gbp = excluded.ending_equity_gbp,
                 peak_equity_gbp = excluded.peak_equity_gbp,
@@ -634,7 +666,8 @@ impl PaperLedger {
                 uptime_seconds = excluded.uptime_seconds,
                 halt_count = excluded.halt_count,
                 profit_lock_count = excluded.profit_lock_count,
-                regime_seconds_json = excluded.regime_seconds_json",
+                regime_seconds_json = excluded.regime_seconds_json,
+                estimated_api_cost_gbp = excluded.estimated_api_cost_gbp",
             params![
                 day.utc_date.to_string(),
                 account_id,
@@ -656,6 +689,7 @@ impl PaperLedger {
                 day.halt_events as i64,
                 day.profit_lock_events as i64,
                 regime_json,
+                day.estimated_api_cost_gbp.to_string(),
             ],
         )?;
         Ok(())
@@ -670,7 +704,7 @@ impl PaperLedger {
             "SELECT utc_date, realized_pnl_gbp, unrealized_pnl_gbp, gross_edge_gbp, fees_gbp,
                     slippage_gbp, trade_count, win_count, max_intraday_drawdown_bps,
                     cost_gate_rejections, stale_feed_seconds, uptime_seconds, halt_count,
-                    profit_lock_count, regime_seconds_json
+                    profit_lock_count, regime_seconds_json, estimated_api_cost_gbp
              FROM daily_stats WHERE account_id = ?1 ORDER BY utc_date ASC LIMIT ?2",
         )?;
         let rows = stmt
@@ -691,16 +725,25 @@ impl PaperLedger {
                     r.get::<_, i64>(12)?,
                     r.get::<_, i64>(13)?,
                     r.get::<_, String>(14)?,
+                    r.get::<_, Option<String>>(15)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut out = Vec::with_capacity(rows.len());
-        for (d, rp, up, ge, fees, slip, tc, wc, dd, cg, sf, up_s, hc, plc, reg_j) in rows {
+        for (d, rp, up, ge, fees, slip, tc, wc, dd, cg, sf, up_s, hc, plc, reg_j, api_cost_s) in
+            rows
+        {
             let utc_date = NaiveDate::parse_from_str(&d, "%Y-%m-%d")
                 .map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?;
             let regime_seconds: BTreeMap<String, u64> =
                 serde_json::from_str(&reg_j).unwrap_or_default();
+            let estimated_api_cost_gbp = match api_cost_s.as_deref() {
+                Some(v) if !v.trim().is_empty() => {
+                    Decimal::from_str(v).map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?
+                }
+                _ => Decimal::ZERO,
+            };
             out.push(DailyDayInput {
                 utc_date,
                 realized_pnl_gbp: Decimal::from_str(&rp)
@@ -722,9 +765,88 @@ impl PaperLedger {
                 halt_events: hc.max(0) as usize,
                 profit_lock_events: plc.max(0) as usize,
                 regime_seconds,
+                estimated_api_cost_gbp,
             });
         }
         Ok(out)
+    }
+
+    /// Accumulate reporting-only estimated API spend for one account and UTC
+    /// day. The amount is decimal text; additions use `Decimal`, never floats.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_api_cost(
+        &self,
+        account_id: &str,
+        utc_date: NaiveDate,
+        cost_label: &str,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        estimated_cost_gbp: Decimal,
+    ) -> Result<(), LedgerError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let existing: Option<(i64, i64, String)> = tx
+            .query_row(
+                "SELECT prompt_tokens, completion_tokens, estimated_cost_gbp
+                 FROM api_costs WHERE utc_date = ?1 AND account_id = ?2 AND cost_label = ?3",
+                params![utc_date.to_string(), account_id, cost_label],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let (prompt_total, completion_total, cost_total) = match existing {
+            Some((p, c, cost_s)) => {
+                let current = Decimal::from_str(&cost_s)
+                    .map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?;
+                (
+                    p.max(0) as u64 + prompt_tokens,
+                    c.max(0) as u64 + completion_tokens,
+                    current + estimated_cost_gbp,
+                )
+            }
+            None => (prompt_tokens, completion_tokens, estimated_cost_gbp),
+        };
+        let cost_text = crate::indicators::decimal_text(cost_total);
+        tx.execute(
+            "INSERT INTO api_costs (utc_date, account_id, cost_label, prompt_tokens, completion_tokens, estimated_cost_gbp, updated_at_utc)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(utc_date, account_id, cost_label) DO UPDATE SET
+                prompt_tokens = excluded.prompt_tokens,
+                completion_tokens = excluded.completion_tokens,
+                estimated_cost_gbp = excluded.estimated_cost_gbp,
+                updated_at_utc = excluded.updated_at_utc",
+            params![
+                utc_date.to_string(),
+                account_id,
+                cost_label,
+                prompt_total as i64,
+                completion_total as i64,
+                cost_text,
+                Utc::now().to_rfc3339(),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Load the UTC day's estimated API cost for one account as a decimal sum.
+    pub fn load_api_cost_gbp(
+        &self,
+        account_id: &str,
+        utc_date: NaiveDate,
+    ) -> Result<Decimal, LedgerError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT estimated_cost_gbp FROM api_costs WHERE account_id = ?1 AND utc_date = ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![account_id, utc_date.to_string()], |r| {
+                r.get::<_, String>(0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut total = Decimal::ZERO;
+        for raw in rows {
+            total +=
+                Decimal::from_str(&raw).map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?;
+        }
+        Ok(total)
     }
 
     pub fn save_risk_state(&self, account_id: &str, rm: &RiskManager) -> Result<(), LedgerError> {
@@ -1121,6 +1243,42 @@ impl PaperLedger {
             fill_count: fill_count as usize,
         })
     }
+}
+
+/// v5 -> v6: add the `api_costs` reporting table and the daily_stats API cost
+/// column. A future schema version is still refused by `open`.
+fn migrate_v5_to_v6(conn: &Connection) -> Result<(), LedgerError> {
+    conn.execute_batch(
+        "
+        PRAGMA user_version = 6;
+
+        CREATE TABLE IF NOT EXISTS api_costs (
+          utc_date TEXT NOT NULL,
+          account_id TEXT NOT NULL,
+          cost_label TEXT NOT NULL,
+          prompt_tokens INTEGER NOT NULL DEFAULT 0,
+          completion_tokens INTEGER NOT NULL DEFAULT 0,
+          estimated_cost_gbp TEXT NOT NULL,
+          updated_at_utc TEXT NOT NULL,
+          PRIMARY KEY (utc_date, account_id, cost_label)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_api_costs_account_date
+          ON api_costs (account_id, utc_date);
+        ",
+    )?;
+    let has_daily_stats: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'daily_stats'",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_daily_stats > 0 && !column_exists(conn, "daily_stats", "estimated_api_cost_gbp")? {
+        conn.execute(
+            "ALTER TABLE daily_stats ADD COLUMN estimated_api_cost_gbp TEXT NOT NULL DEFAULT '0'",
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 /// v4 -> v5: `setup_features` gains the symbol and the close-time join

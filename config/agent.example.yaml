@@ -9,3 +9,10 @@ api_key_env: ""
 spool_dir: "agent/spool"
 feature_schema_version: 1
 timeout_ms: 5000
+
+# Reporting-only API cost estimate. Keys are labels; values are GBP per token
+# as decimal text. Local inference is an explicit zero entry.
+api_cost_label: "local"
+api_cost_table:
+  local: "0"
+  hosted_example: "0.00002"

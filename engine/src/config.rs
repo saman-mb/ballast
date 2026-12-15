@@ -63,6 +63,20 @@ pub struct AgentConfig {
     pub spool_dir: String,
     pub feature_schema_version: u32,
     pub timeout_ms: u64,
+    /// Label selected from `api_cost_table` for reporting-only API cost estimates.
+    #[serde(default = "default_api_cost_label")]
+    pub api_cost_label: String,
+    /// Reporting-only price per token table: label -> decimal GBP text.
+    #[serde(default = "default_api_cost_table")]
+    pub api_cost_table: BTreeMap<String, String>,
+}
+
+fn default_api_cost_label() -> String {
+    "local".to_owned()
+}
+
+fn default_api_cost_table() -> BTreeMap<String, String> {
+    BTreeMap::from([("local".to_owned(), "0".to_owned())])
 }
 
 impl Default for AgentConfig {
@@ -75,7 +89,34 @@ impl Default for AgentConfig {
             spool_dir: "agent/spool".to_owned(),
             feature_schema_version: 1,
             timeout_ms: 5000,
+            api_cost_label: default_api_cost_label(),
+            api_cost_table: default_api_cost_table(),
         }
+    }
+}
+
+impl AgentConfig {
+    /// Resolve the selected label's price per token from the configured table.
+    /// Local inference is an explicit zero entry; missing/invalid labels fail closed.
+    pub fn api_cost_price_gbp(&self) -> Result<Decimal, String> {
+        let label = self.api_cost_label.trim();
+        if label.is_empty() {
+            return Err("api_cost_label must be non-empty".to_owned());
+        }
+        let raw = self
+            .api_cost_table
+            .get(label)
+            .ok_or_else(|| format!("api_cost_label '{label}' missing from api_cost_table"))?;
+        let price =
+            Decimal::from_str(raw.trim()).map_err(|e| format!("api_cost_table[{label}]: {e}"))?;
+        if price < Decimal::ZERO {
+            return Err(format!("api_cost_table[{label}] must be non-negative"));
+        }
+        Ok(price)
+    }
+
+    pub fn validate_api_cost(&self) -> Result<(), String> {
+        self.api_cost_price_gbp().map(|_| ())
     }
 }
 
@@ -280,6 +321,9 @@ pub fn load_gbp_fx_yaml(path: &Path) -> Result<GbpFxRates, ConfigError> {
 pub fn load_agent_config_yaml(path: &Path) -> Result<AgentConfig, ConfigError> {
     let raw = std::fs::read_to_string(path)
         .map_err(|e| ConfigError::InvalidFile(format!("{}: {e}", path.display())))?;
-    serde_yaml::from_str(&raw)
-        .map_err(|e| ConfigError::InvalidFile(format!("{}: {e}", path.display())))
+    let cfg: AgentConfig = serde_yaml::from_str(&raw)
+        .map_err(|e| ConfigError::InvalidFile(format!("{}: {e}", path.display())))?;
+    cfg.validate_api_cost()
+        .map_err(|e| ConfigError::InvalidFile(format!("{}: {e}", path.display())))?;
+    Ok(cfg)
 }
