@@ -392,3 +392,59 @@ async fn book_resync_hook_reseeds_snapshot_before_each_connection() {
     assert!(hook_calls.load(Ordering::SeqCst) >= 3);
     assert!(conns.load(Ordering::SeqCst) >= 2);
 }
+
+#[tokio::test]
+async fn heartbeat_and_malformed_frames_do_not_sustain_market_freshness() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        loop {
+            for frame in [
+                r#"{"event_type":"heartbeat","timestamp":"2026-12-15T00:00:00Z"}"#,
+                "{bad",
+            ] {
+                if ws.send(Message::Text(frame.into())).await.is_err() {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    let (tx, mut rx) = mpsc::channel(32);
+    let (stop, shutdown) = watch::channel(false);
+    let cfg = WsTransportConfig {
+        url: format!("ws://{addr}"),
+        subscribe_frames: vec![],
+        ping_frame: None,
+        backoff: BackoffPolicy::default(),
+        ping_interval: Duration::from_secs(5),
+        stale_timeout: Duration::from_millis(100),
+        require_book_resync: false,
+        book_resync: None,
+        max_session_duration: None,
+    };
+    let client = tokio::spawn(run_public_ws_loop(
+        cfg,
+        Arc::new(FixtureMockAdapter::new()),
+        tx,
+        shutdown,
+    ));
+    let stale = tokio::time::timeout(Duration::from_secs(1), async {
+        while let Some(ev) = rx.recv().await {
+            if let MarketEvent::Status { status, .. } = ev {
+                assert_ne!(status, FeedStatus::Connected);
+                if status == FeedStatus::Stale {
+                    return true;
+                }
+            }
+        }
+        false
+    })
+    .await;
+    let _ = stop.send(true);
+    let _ = client.await;
+    server.abort();
+    assert_eq!(stale.ok(), Some(true));
+}

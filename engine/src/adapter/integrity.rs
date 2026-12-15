@@ -123,6 +123,10 @@ impl MarketIntegrity {
         Ok(())
     }
 
+    pub(crate) fn has_book(&self, symbol: &Symbol) -> bool {
+        self.books.contains_key(symbol.as_str())
+    }
+
     #[must_use]
     pub fn best_quote(&self, symbol: &Symbol) -> Option<(Decimal, Decimal)> {
         self.quotes.get(symbol).map(|&(bid, ask, _)| (bid, ask))

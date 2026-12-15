@@ -468,3 +468,64 @@ fn kraken_ws_v2_subscriptions_use_btc_and_surface_errors_and_numeric_book_and_oh
     assert_eq!(closed[0].close, Decimal::from_str("37045.0").unwrap());
     assert_eq!(closed[1].close, Decimal::from_str("37063.0").unwrap());
 }
+
+#[test]
+fn kraken_ohlc_uses_interval_boundaries_even_with_a_deprecated_timestamp() {
+    let adapter = KrakenAdapter::default();
+    let frame = |begin: &str, ts: &str, close: i64| {
+        serde_json::json!({
+            "channel":"ohlc","type":"update", "data":[{
+                "symbol":"BTC/GBP","interval":5, "interval_begin":begin, "timestamp":ts,
+                "open":100,"high":103,"low":98,"close":close,"volume":1
+            }]
+        })
+        .to_string()
+    };
+    let first = frame("2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z", 101);
+    let second = frame("2026-01-01T00:05:00Z", "2026-01-01T00:05:00Z", 102);
+    adapter.parse_ws_message(&first).unwrap();
+    let emitted = adapter.parse_ws_message(&second).unwrap();
+    assert!(
+        matches!(&emitted[0],MarketEvent::Candle{open_time,close_time,closed:true,..} if *close_time - *open_time == chrono::Duration::minutes(5))
+    );
+    assert!(adapter.parse_ws_message(&first).unwrap().is_empty());
+}
+
+#[test]
+fn kraken_rest_excludes_uncommitted_last_row_and_rejects_broken_history() {
+    let adapter = KrakenAdapter::default();
+    let symbol = Symbol::parse("BTC/GBP").unwrap();
+    let parse = |timestamps: &[i64]| {
+        let rows: Vec<_> = timestamps
+            .iter()
+            .map(|t| serde_json::json!([t, "100", "101", "98", "99", "99", "2", 2]))
+            .collect();
+        let body =
+            serde_json::json!({"error":[],"result":{"XXBTZGBP":rows,"last":300}}).to_string();
+        adapter.parse_ohlc_rest_json(&symbol, CandleInterval::M5, &body, 30)
+    };
+    assert_eq!(parse(&[0, 300, 600]).unwrap().len(), 2);
+    for times in [[0, 0, 300], [300, 0, 600], [0, 600, 900]] {
+        assert!(parse(&times).is_err(), "{times:?}");
+    }
+}
+
+#[test]
+fn kraken_rejects_ambiguous_aggressors_and_skips_historical_trades() {
+    let adapter = KrakenAdapter::default();
+    let frame = r#"{"channel":"trade","type":"update","data":[{"symbol":"BTC/GBP","price":"100","qty":"1","timestamp":"2026-01-01T00:00:00Z","side":"sell"}]}"#;
+    assert!(matches!(
+        adapter.parse_ws_message(frame).unwrap()[0],
+        MarketEvent::Trade {
+            is_buyer_maker: true,
+            ..
+        }
+    ));
+    assert!(adapter
+        .parse_ws_message(&frame.replace("sell", "unknown"))
+        .is_err());
+    assert!(adapter
+        .parse_ws_message(&frame.replace("update", "snapshot"))
+        .unwrap()
+        .is_empty());
+}

@@ -94,6 +94,9 @@ pub trait MarketDataAdapter: Send + Sync {
         intervals: &[CandleInterval],
     ) -> Result<Vec<String>, AdapterError>;
 
+    /// Clear per-connection state before reseeding and subscribing.
+    fn reset_session(&self) {}
+
     fn parse_ws_message(&self, raw: &str) -> Result<Vec<MarketEvent>, AdapterError>;
 
     fn parse_instrument_meta(&self, raw_json: &str) -> Result<Vec<InstrumentMeta>, AdapterError>;
