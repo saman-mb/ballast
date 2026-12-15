@@ -1,8 +1,9 @@
 //! Realistic in-process paper fill simulator.
 //!
 //! Consumes [`MarketEvent`]s, enforces strict no-look-ahead (`event_time > created_at_utc`),
-//! walks L2 depth for market orders with configurable slippage, fills limits on
-//! trade-through with latency and partial fills, enforces `post_only`, rounds to
+//! walks L2 depth for market orders with volatility- and depth-scaled slippage,
+//! fills resting limits only after the queue ahead of them trades through
+//! (with latency and partial fills), enforces `post_only`, rounds to
 //! [`InstrumentMeta`], enforces `cost_min` and `TimeInForce`, and maintains long-only
 //! spot inventory.
 
@@ -59,6 +60,40 @@ impl Default for VenueFeeSchedule {
     }
 }
 
+/// Volatility- and depth-scaled slippage for marketable fills.
+///
+/// The venue's `default_slippage_bps` is the calm top-of-book floor. A
+/// marketable fill pays more when the symbol's realized volatility is elevated
+/// (`volatility_multiplier * realized_vol_bps / volatility_reference_bps`) and
+/// when it consumes top-of-book depth (`depth_multiplier * filled / top_depth`),
+/// capped at `max_multiple` times the floor. Every term scales with the venue
+/// floor, so a zero-slippage fixture stays at zero.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlippageModel {
+    pub volatility_multiplier: Decimal,
+    pub volatility_reference_bps: Decimal,
+    pub depth_multiplier: Decimal,
+    pub max_multiple: Decimal,
+}
+
+impl Default for SlippageModel {
+    fn default() -> Self {
+        Self {
+            volatility_multiplier: Decimal::new(5, 1), // 0.5x per reference vol
+            volatility_reference_bps: Decimal::new(100, 0),
+            depth_multiplier: Decimal::ONE, // +1x base per full top-of-book level
+            max_multiple: Decimal::new(5, 0),
+        }
+    }
+}
+
+/// Realized one-print volatility is capped here so a single bad print cannot
+/// make slippage unbounded (10%).
+const MAX_REALIZED_VOL_BPS: i64 = 1_000;
+
+/// EWMA smoothing for realized volatility (each new print carries 20%).
+const REALIZED_VOL_ALPHA: (i64, u32) = (2, 1);
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaperFill {
     pub fill_id: String,
@@ -113,6 +148,9 @@ struct PaperOrderState {
     req: OrderRequest,
     qty: Decimal,
     filled_qty: Decimal,
+    /// Book quantity resting ahead of this order at submission time. A trade
+    /// must consume it before any of it can reach this order.
+    queue_ahead: Decimal,
     status: OrderStatus,
     created_at: UtcTimestamp,
     eligible_at: UtcTimestamp,
@@ -123,6 +161,7 @@ struct SimInner {
     account_id: String,
     venue_name: String,
     fee_schedule: VenueFeeSchedule,
+    slippage_model: SlippageModel,
     latency: Duration,
     max_fill_fraction_of_trade: Decimal,
     /// Fallback GBP-per-quote-unit rate for non-GBP symbols without a
@@ -134,6 +173,8 @@ struct SimInner {
     instruments: HashMap<String, InstrumentMeta>,
     books: HashMap<String, OrderBookState>,
     last_prices: HashMap<String, Decimal>,
+    /// EWMA of absolute print-to-print returns in bps, per symbol.
+    realized_vol_bps: HashMap<String, Decimal>,
     orders: BTreeMap<String, PaperOrderState>,
     client_id_index: HashMap<String, String>,
     fills: Vec<PaperFill>,
@@ -169,6 +210,7 @@ impl PaperFillBroker {
                 account_id: account_id.into(),
                 venue_name: venue_name.into(),
                 fee_schedule,
+                slippage_model: SlippageModel::default(),
                 latency: Duration::milliseconds(50),
                 max_fill_fraction_of_trade: Decimal::new(5, 1), // 0.5
                 gbp_fx_rate: Decimal::ONE,
@@ -178,6 +220,7 @@ impl PaperFillBroker {
                 instruments: HashMap::new(),
                 books: HashMap::new(),
                 last_prices: HashMap::new(),
+                realized_vol_bps: HashMap::new(),
                 orders: BTreeMap::new(),
                 client_id_index: HashMap::new(),
                 fills: Vec::new(),
@@ -193,6 +236,11 @@ impl PaperFillBroker {
 
     pub fn set_latency_ms(&self, ms: i64) {
         self.lock_inner().latency = Duration::milliseconds(ms.max(0));
+    }
+
+    /// Replace the volatility/depth slippage model used for marketable fills.
+    pub fn set_slippage_model(&self, model: SlippageModel) {
+        self.lock_inner().slippage_model = model;
     }
 
     pub fn set_gbp_fx_rate(&self, rate: Decimal) {
@@ -263,6 +311,9 @@ impl PaperFillBroker {
                     req,
                     qty: o.quantity,
                     filled_qty: o.filled_quantity,
+                    // Rehydrated orders rejoin at the back of whatever book is
+                    // currently loaded; the live book is not persisted.
+                    queue_ahead: Decimal::ZERO,
                     status: o.status,
                     created_at: o.created_at_utc,
                     eligible_at: o.created_at_utc + latency,
@@ -334,7 +385,7 @@ impl PaperFillBroker {
                 quantity,
                 ..
             } => {
-                st.last_prices.insert(symbol.as_str().to_owned(), *price);
+                observe_price(&mut st, symbol.as_str(), *price);
                 let order_ids: Vec<String> = st.orders.keys().cloned().collect();
                 for oid in order_ids {
                     let is_market = st
@@ -371,7 +422,7 @@ impl PaperFillBroker {
                 ask,
                 last,
             } => {
-                st.last_prices.insert(symbol.as_str().to_owned(), *last);
+                observe_price(&mut st, symbol.as_str(), *last);
                 let order_ids: Vec<String> = st.orders.keys().cloned().collect();
                 for oid in order_ids {
                     let is_market = st
@@ -397,13 +448,83 @@ impl PaperFillBroker {
                 closed: true,
                 ..
             } => {
-                st.last_prices.insert(symbol.as_str().to_owned(), *close);
+                observe_price(&mut st, symbol.as_str(), *close);
             }
             _ => {}
         }
 
         new_fills
     }
+}
+
+/// Record a print for realized-volatility estimation, then store it as the
+/// symbol's last price. Book snapshots and deltas do not count as prints.
+fn observe_price(st: &mut SimInner, symbol: &str, price: Decimal) {
+    if let Some(prev) = st.last_prices.get(symbol).copied() {
+        if prev > Decimal::ZERO && price > Decimal::ZERO {
+            let return_bps = ((price - prev).abs() / prev * Decimal::new(10_000, 0))
+                .min(Decimal::from(MAX_REALIZED_VOL_BPS));
+            let alpha = Decimal::new(REALIZED_VOL_ALPHA.0, REALIZED_VOL_ALPHA.1);
+            let previous = st.realized_vol_bps.get(symbol).copied().unwrap_or_default();
+            st.realized_vol_bps.insert(
+                symbol.to_owned(),
+                previous * (Decimal::ONE - alpha) + return_bps * alpha,
+            );
+        }
+    }
+    st.last_prices.insert(symbol.to_owned(), price);
+}
+
+/// Book quantity resting ahead of a new limit order on the same side: every
+/// level priced at or better than the limit, including the level at the limit.
+fn resting_ahead(book: &OrderBookState, req: &OrderRequest) -> Decimal {
+    let (levels, limit) = match (req.side, req.limit_price) {
+        (Side::Buy, Some(limit)) => (&book.bids, limit),
+        (Side::Sell, Some(limit)) => (&book.asks, limit),
+        _ => return Decimal::ZERO,
+    };
+    levels
+        .iter()
+        .filter(|level| match req.side {
+            Side::Buy => level.price >= limit,
+            Side::Sell => level.price <= limit,
+        })
+        .map(|level| level.quantity)
+        .sum()
+}
+
+/// Slippage in bps for a marketable fill: the venue floor scaled by realized
+/// volatility and by the share of top-of-book depth the fill consumed.
+fn market_slippage_bps(
+    st: &SimInner,
+    symbol: &str,
+    filled_qty: Decimal,
+    top_depth: Decimal,
+) -> Decimal {
+    let base = st.fee_schedule.default_slippage_bps;
+    if base <= Decimal::ZERO {
+        return Decimal::ZERO;
+    }
+    let model = &st.slippage_model;
+    let realized = st
+        .realized_vol_bps
+        .get(symbol)
+        .copied()
+        .unwrap_or_default()
+        .min(Decimal::from(MAX_REALIZED_VOL_BPS));
+    let volatility_term = if model.volatility_reference_bps > Decimal::ZERO {
+        model.volatility_multiplier * realized / model.volatility_reference_bps
+    } else {
+        Decimal::ZERO
+    };
+    let depth_term = if top_depth > Decimal::ZERO {
+        model.depth_multiplier * (filled_qty / top_depth).min(Decimal::ONE)
+    } else {
+        Decimal::ZERO
+    };
+    let multiple =
+        (Decimal::ONE + volatility_term + depth_term).min(model.max_multiple.max(Decimal::ONE));
+    base * multiple
 }
 
 fn mark_cancelled(st: &mut SimInner, oid: &str) {
@@ -463,20 +584,22 @@ fn try_fill_market_from_book(
         return None;
     }
 
-    let (walked_qty, raw_price) = if let Some(book) = st.books.get(sym) {
+    let (walked_qty, raw_price, top_depth) = if let Some(book) = st.books.get(sym) {
         let levels = match ord.req.side {
             Side::Buy => &book.asks,
             Side::Sell => &book.bids,
         };
-        walk_book_partial_vwap(levels, rem)
+        let top_depth = levels.first().map_or(Decimal::ZERO, |level| level.quantity);
+        let (walked, price) = walk_book_partial_vwap(levels, rem);
+        (walked, price, top_depth)
     } else if let Some((bid, ask, max_qty)) = fallback_quote {
         let px = match ord.req.side {
             Side::Buy => ask,
             Side::Sell => bid,
         };
-        (rem.min(max_qty), Some(px))
+        (rem.min(max_qty), Some(px), max_qty)
     } else {
-        (Decimal::ZERO, None)
+        (Decimal::ZERO, None, Decimal::ZERO)
     };
 
     if walked_qty < rem && ord.req.time_in_force == TimeInForce::Fok {
@@ -492,7 +615,8 @@ fn try_fill_market_from_book(
     }
 
     let base_px = raw_price?;
-    let slip = st.fee_schedule.default_slippage_bps / Decimal::new(10_000, 0);
+    let slip_bps = market_slippage_bps(st, sym, walked_qty, top_depth);
+    let slip = slip_bps / Decimal::new(10_000, 0);
     let exec_price = match ord.req.side {
         Side::Buy => base_px * (Decimal::ONE + slip),
         Side::Sell => base_px * (Decimal::ONE - slip),
@@ -535,7 +659,21 @@ fn try_fill_limit_on_trade(
     if !crosses {
         return None;
     }
-    let max_q = (trade_qty * st.max_fill_fraction_of_trade).max(Decimal::new(1, 8));
+
+    // Queue position: the print first trades against the size that was resting
+    // ahead of us. Only the volume left over can reach our order.
+    let mut available = trade_qty;
+    if ord.queue_ahead > Decimal::ZERO {
+        let consumed = available.min(ord.queue_ahead);
+        available -= consumed;
+        if let Some(state) = st.orders.get_mut(oid) {
+            state.queue_ahead -= consumed;
+        }
+    }
+    if available <= Decimal::ZERO {
+        return None;
+    }
+    let max_q = (available * st.max_fill_fraction_of_trade).max(Decimal::new(1, 8));
     let fill_qty = rem.min(max_q);
 
     record_fill(st, oid, fill_qty, limit, true, ts)
@@ -795,11 +933,21 @@ impl Broker for PaperFillBroker {
         let created_at = req.created_at_utc.unwrap_or_else(Utc::now);
         let eligible_at = created_at + st.latency;
 
+        // A resting limit order joins the queue behind the size already
+        // resting at or better than its price on its own side.
+        let queue_ahead = if req.order_type == OrderType::Limit {
+            st.books
+                .get(&req.symbol)
+                .map_or(Decimal::ZERO, |book| resting_ahead(book, &req))
+        } else {
+            Decimal::ZERO
+        };
         let state = PaperOrderState {
             broker_order_id: oid.clone(),
             req: req.clone(),
             qty,
             filled_qty: Decimal::ZERO,
+            queue_ahead,
             status: OrderStatus::Open,
             created_at,
             eligible_at,

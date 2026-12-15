@@ -648,3 +648,209 @@ fn paper_broker_reports_stuck_open_orders_after_max_age() {
         0
     );
 }
+
+/// A resting limit order joins the queue behind the book's resting size at and
+/// better than its price. Prints smaller than the queue must not fill it; only
+/// the volume left after clearing the queue can reach it, still capped by the
+/// participation limit.
+#[test]
+fn paper_broker_resting_limit_respects_queue_ahead() {
+    let broker = PaperFillBroker::new(
+        "kraken",
+        Decimal::new(100_000, 0),
+        VenueFeeSchedule::default(),
+    );
+    broker.set_latency_ms(0);
+    let sym = Symbol::parse("BTC/GBP").unwrap();
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 12, 18, 0, 0).unwrap();
+
+    // Five units already bid at 9,995: a new post-only buy at 9,995 queues
+    // behind them.
+    broker.on_market_event(&MarketEvent::BookSnapshot {
+        symbol: sym.clone(),
+        timestamp: t0,
+        bids: vec![BookLevel {
+            price: Decimal::new(9_995, 0),
+            quantity: Decimal::new(5, 0),
+        }],
+        asks: vec![BookLevel {
+            price: Decimal::new(10_000, 0),
+            quantity: Decimal::new(5, 0),
+        }],
+        sequence: 1,
+    });
+    let req = OrderRequest {
+        client_order_id: "cid-queue".to_owned(),
+        symbol: "BTC/GBP".to_owned(),
+        side: Side::Buy,
+        order_type: OrderType::Limit,
+        time_in_force: TimeInForce::Gtc,
+        quantity: "2".to_owned(),
+        limit_price: Some(Decimal::new(9_995, 0)),
+        post_only: true,
+        created_at_utc: Some(t0),
+    };
+    broker.submit(&req).unwrap();
+
+    // A 3-unit print at the limit is fully absorbed by the queue ahead.
+    let absorbed = broker.on_market_event(&MarketEvent::Trade {
+        symbol: sym.clone(),
+        timestamp: t0 + Duration::seconds(1),
+        price: Decimal::new(9_995, 0),
+        quantity: Decimal::new(3, 0),
+        is_buyer_maker: true,
+    });
+    assert!(
+        absorbed.is_empty(),
+        "a print smaller than the queue ahead must not fill the resting order"
+    );
+    assert_eq!(broker.position_qty("BTC/GBP"), Decimal::ZERO);
+
+    // A 4-unit print clears the remaining 2 ahead and leaves 2 for us; the
+    // 50% participation cap fills half of that.
+    let filled = broker.on_market_event(&MarketEvent::Trade {
+        symbol: sym.clone(),
+        timestamp: t0 + Duration::seconds(2),
+        price: Decimal::new(9_995, 0),
+        quantity: Decimal::new(4, 0),
+        is_buyer_maker: true,
+    });
+    assert_eq!(filled.len(), 1);
+    assert_eq!(filled[0].quantity, Decimal::ONE);
+    assert!(filled[0].is_maker);
+    assert_eq!(filled[0].price, Decimal::new(9_995, 0));
+}
+
+/// Marketable fills pay the venue slippage allowance scaled by realized
+/// volatility: a calm book prints near the base 5 bps, a symbol that has been
+/// swinging hard prints well beyond it.
+#[test]
+fn paper_broker_market_slippage_scales_with_realized_volatility() {
+    let base = VenueFeeSchedule::default(); // 5 bps default slippage
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 12, 18, 0, 0).unwrap();
+
+    let run = |volatile: bool| -> Decimal {
+        let broker = PaperFillBroker::new("kraken", Decimal::new(1_000_000, 0), base.clone());
+        broker.set_latency_ms(0);
+        let sym = Symbol::parse("BTC/GBP").unwrap();
+        broker.on_market_event(&MarketEvent::BookSnapshot {
+            symbol: sym.clone(),
+            timestamp: t0,
+            bids: vec![BookLevel {
+                price: Decimal::new(9_999, 0),
+                quantity: Decimal::new(10, 0),
+            }],
+            asks: vec![BookLevel {
+                price: Decimal::new(10_000, 0),
+                quantity: Decimal::new(10, 0),
+            }],
+            sequence: 1,
+        });
+        // Feed a few prints. The volatile run swings 2% per tick, building a
+        // realized-volatility estimate; the calm run sits still.
+        let steps: [i64; 4] = if volatile {
+            [10_200, 9_996, 10_196, 10_000]
+        } else {
+            [10_000, 10_000, 10_000, 10_000]
+        };
+        for (i, px) in steps.into_iter().enumerate() {
+            broker.on_market_event(&MarketEvent::Tick {
+                symbol: sym.clone(),
+                timestamp: t0 + Duration::seconds(i as i64 + 1),
+                bid: Decimal::new(px - 1, 0),
+                ask: Decimal::new(px + 1, 0),
+                last: Decimal::new(px, 0),
+            });
+        }
+        broker.on_market_event(&MarketEvent::BookSnapshot {
+            symbol: sym.clone(),
+            timestamp: t0 + Duration::seconds(10),
+            bids: vec![BookLevel {
+                price: Decimal::new(9_999, 0),
+                quantity: Decimal::new(10, 0),
+            }],
+            asks: vec![BookLevel {
+                price: Decimal::new(10_000, 0),
+                quantity: Decimal::new(10, 0),
+            }],
+            sequence: 2,
+        });
+        let mut req = OrderRequest::market("cid-slip", "BTC/GBP", Side::Buy, "1");
+        req.created_at_utc = Some(t0 + Duration::seconds(10));
+        broker.submit(&req).unwrap();
+        let fills = broker.on_market_event(&MarketEvent::Tick {
+            symbol: sym.clone(),
+            timestamp: t0 + Duration::seconds(12),
+            bid: Decimal::new(9_999, 0),
+            ask: Decimal::new(10_000, 0),
+            last: Decimal::new(10_000, 0),
+        });
+        assert_eq!(fills.len(), 1);
+        fills[0].price
+    };
+
+    let calm_price = run(false);
+    let volatile_price = run(true);
+    // Calm: 10,000 * (1 + ~5 bps) ≈ 10,005.
+    let calm_slip_bps =
+        (calm_price - Decimal::new(10_000, 0)) / Decimal::new(10_000, 0) * Decimal::new(10_000, 0);
+    let volatile_slip_bps = (volatile_price - Decimal::new(10_000, 0)) / Decimal::new(10_000, 0)
+        * Decimal::new(10_000, 0);
+    assert!(
+        calm_slip_bps <= Decimal::new(6, 0),
+        "calm slippage stays near the 5 bps base: {calm_slip_bps}"
+    );
+    assert!(
+        volatile_slip_bps > Decimal::new(7, 0),
+        "elevated volatility must print beyond the 5 bps base: {volatile_slip_bps}"
+    );
+    assert!(volatile_price > calm_price);
+}
+
+/// Consuming more of the top-of-book depth costs more: a market order for the
+/// entire level prints worse than a small order against the same book and
+/// volatility.
+#[test]
+fn paper_broker_market_slippage_scales_with_depth_consumed() {
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 12, 18, 0, 0).unwrap();
+    let run = |qty: &str| -> Decimal {
+        let broker = PaperFillBroker::new(
+            "kraken",
+            Decimal::new(1_000_000, 0),
+            VenueFeeSchedule::default(),
+        );
+        broker.set_latency_ms(0);
+        let sym = Symbol::parse("BTC/GBP").unwrap();
+        broker.on_market_event(&MarketEvent::BookSnapshot {
+            symbol: sym.clone(),
+            timestamp: t0,
+            bids: vec![BookLevel {
+                price: Decimal::new(9_999, 0),
+                quantity: Decimal::new(10, 0),
+            }],
+            asks: vec![BookLevel {
+                price: Decimal::new(10_000, 0),
+                quantity: Decimal::new(10, 0),
+            }],
+            sequence: 1,
+        });
+        let mut req = OrderRequest::market("cid-depth", "BTC/GBP", Side::Buy, qty);
+        req.created_at_utc = Some(t0);
+        broker.submit(&req).unwrap();
+        let fills = broker.on_market_event(&MarketEvent::Tick {
+            symbol: sym,
+            timestamp: t0 + Duration::seconds(1),
+            bid: Decimal::new(9_999, 0),
+            ask: Decimal::new(10_000, 0),
+            last: Decimal::new(10_000, 0),
+        });
+        assert_eq!(fills.len(), 1);
+        fills[0].price
+    };
+    let small = run("0.1"); // 1% of top-of-book depth
+    let full = run("10"); // the entire level (100% of top-of-book depth)
+    assert!(
+        full > small,
+        "consuming the full level must cost more than tapping 1%: {full} vs {small}"
+    );
+}
