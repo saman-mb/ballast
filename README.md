@@ -14,13 +14,13 @@
 
 24/7 trading scaffold for always-on hosts. A deterministic Rust engine owns risk limits, the kill switch, broker calls, and the audit log. A slower agent layer may only emit structured JSON signals. The first market is crypto on Kraken and Coinbase Advanced, and the default mode is paper.
 
-This repository is the skeleton. The engine binary prints its safe defaults and exits. It does not open a socket, read the Keychain, or submit an order. `ops/launchd/` and the Keychain notes are macOS-oriented today; the crate builds and runs on Linux and other platforms CI covers.
+Use `run` for the paper daemon and `weekly-report` for complete UTC weeks. The [Kraken study](docs/market-study.md) found insufficient evidence for dependable weekly profit. See [architecture](docs/architecture.md) and the [local model experiment](docs/context-pilot.md) before interpreting comparisons.
 
 ## Safety invariants
 
 - The process starts in paper mode. `enforce_scaffold_mode` rejects live mode.
-- The kill switch starts engaged. A cleared switch only unlocks in-memory signal validation.
-- `PaperBroker::submit` returns "not implemented".
+- A new paper ledger starts halted. Only an audited operator clear can release the global switch.
+- The daemon uses `PaperFillBroker`. Private order routing remains unavailable.
 - Risk ceilings live in `engine/src/risk.rs`. The agent prompt is not a place for those numbers.
 - The broker trait has no withdraw, transfer, or key-export method.
 - Broker and model secrets belong in the macOS Keychain. Example env files hold labels only.
@@ -50,26 +50,26 @@ python3 -m pip install -r tests/requirements.txt
 make check
 ```
 
-Run the stub binary:
+## Paper workflow
+
+Build both crates and run an isolated validation from the repository root.
 
 ```sh
-cargo run --manifest-path engine/Cargo.toml
+cargo build --locked --release --manifest-path engine/Cargo.toml
+cargo build --locked --release --manifest-path tui/Cargo.toml
+python3 ops/paper_validation.py --seconds 130
 ```
 
-Expected line:
+The script creates a new paper ledger under `engine/target/`, records a reason to clear that fixture only, and enables experimental portfolios there. Omit the duration for a 24-hour check. It stops its own processes and writes a report. Load a trained adapter with the [Cutter-LM instructions](docs/context-pilot.md).
 
-```text
-ballast-engine scaffold: mode=paper kill_switch_engaged=true broker=paper submission_implemented=false
+Use the read-only commands below on a migrated paper ledger. The explicit benchmark checks resident local providers without changing runtime preferences.
+
+```sh
+engine/target/release/ballast-engine weekly-report --db PATH
+engine/target/release/ballast-engine benchmark-context --config config/agent.example.yaml
 ```
 
-## Paper-trading-first workflow
-
-1. Keep `BALLAST_MODE=paper`. Copy `config/.env.example` only if you need a local, gitignored env file, and leave secrets out of it.
-2. Treat `config/risk.example.yaml` and `config/allowlist.example.yaml` as the documented twin of the Rust defaults. The loader is not implemented, so `RiskLimits::scaffold_defaults` and `Allowlist::example_liquid_crypto` are what the process enforces.
-3. The agent layer, when it exists, writes documents that match `schemas/signal.schema.json`. `agent/examples/signal.example.json` is the sample.
-4. `validate_signal` rejects every signal while the kill switch is engaged, rejects non-paper venues, and rejects symbols outside the allowlist.
-5. `assess` applies the position, exposure, and daily-drawdown ceilings. A drawdown equal to the cap is a breach. Position and gross exposure are still allowed when they land exactly on the cap.
-6. No adapter submits the order. Launchd stays unloaded: `ops/launchd/install.sh` prints instructions and does not call `launchctl`.
+The daemon loads reviewed files under `config/`. Keep `BALLAST_MODE=paper`. Context steering defaults off and can only change shadow portfolios. Live routing remains disabled. The launchd helper prints instructions only.
 
 ## Make targets
 
@@ -82,3 +82,7 @@ ballast-engine scaffold: mode=paper kill_switch_engaged=true broker=paper submis
 | `make check` | format check, lint, test, and secret scan |
 
 `AGENTS.md` is the contributor rule set. `docs/roadmap.md` is the phase order from this scaffold through a tiny-cap live account.
+
+## Ballast Desktop
+
+Use `make desktop-demo` for the simulated portfolio or `make desktop-run` for the native paper workstation. [Desktop guide](docs/desktop.md) covers local sessions, monitoring an existing engine, settings, the tray, and platform builds. The TUI remains independent.

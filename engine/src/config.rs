@@ -59,6 +59,9 @@ pub enum AgentMode {
 #[serde(default, deny_unknown_fields)]
 pub struct AgentConfig {
     pub mode: AgentMode,
+    /// Independent paper context classifier. It never uses meta-filter credentials.
+    pub local_context: bool,
+    pub local_providers: Vec<crate::agent_brain::local_model::Provider>,
     pub base_url: String,
     pub model: String,
     pub api_key_env: String,
@@ -85,6 +88,8 @@ impl Default for AgentConfig {
     fn default() -> Self {
         Self {
             mode: AgentMode::Off,
+            local_context: false,
+            local_providers: Vec::new(),
             base_url: "http://127.0.0.1:8080/v1".to_owned(),
             model: "ballast-qwen4-35b".to_owned(),
             api_key_env: String::new(),
@@ -144,6 +149,13 @@ impl AgentConfig {
     /// values are refused.
     pub fn validate(&self) -> Result<(), String> {
         self.validate_api_cost()?;
+        if self.local_providers.len() > 4 || (self.local_context && self.local_providers.is_empty())
+        {
+            return Err("local context requires one to four providers".into());
+        }
+        for provider in &self.local_providers {
+            provider.validate()?;
+        }
         if self.feature_schema_version != 1 {
             return Err("feature_schema_version must be 1".to_owned());
         }
@@ -385,8 +397,7 @@ pub fn load_fees_yaml(path: &Path) -> Result<BTreeMap<String, VenueFeeSchedule>,
 
 /// Load per-symbol GBP-per-quote-unit rates from `config/fx.example.yaml`.
 ///
-/// GBP-quoted pairs and symbols missing from the map convert 1:1; a zero or
-/// negative rate is refused via the identity fallback inside [`GbpFxRates`].
+/// Missing non-GBP conversions remain unavailable to callers.
 pub fn load_gbp_fx_yaml(path: &Path) -> Result<GbpFxRates, ConfigError> {
     let raw = std::fs::read_to_string(path)
         .map_err(|e| ConfigError::InvalidFile(format!("{}: {e}", path.display())))?;
@@ -399,6 +410,11 @@ pub fn load_gbp_fx_yaml(path: &Path) -> Result<GbpFxRates, ConfigError> {
         })?;
         let rate = Decimal::from_str(&rate_str)
             .map_err(|e| ConfigError::InvalidFile(format!("gbp_fx[{symbol}]: {e}")))?;
+        if rate <= Decimal::ZERO || (sym.quote() == "GBP" && rate != Decimal::ONE) {
+            return Err(ConfigError::InvalidFile(format!(
+                "invalid gbp_fx rate for {symbol}"
+            )));
+        }
         rates.set(sym, rate);
     }
     Ok(rates)

@@ -1,0 +1,40 @@
+{
+  "source": "https://assets.kraken.com/marketing/institutions/Kraken_OHLCVT_Full.zip.partNN",
+  "part_bytes": [
+    2097152000,
+    2097152000,
+    2097152000,
+    2097152000,
+    1157945626
+  ],
+  "retrieved_utc": "2026-12-15",
+  "kraken_manifest": {
+    "product": "ohlcvt",
+    "schema_version": 1,
+    "release": "r1",
+    "columns": [
+      "timestamp",
+      "open",
+      "high",
+      "low",
+      "close",
+      "volume",
+      "trades"
+    ],
+    "has_header": false,
+    "coverage": {
+      "start": "2013-09-11",
+      "end": "2026-09-30"
+    },
+    "pairs": 1760,
+    "files": 12350,
+    "rows": 598910464,
+    "generated": "2026-10-01"
+  },
+  "sha256": {
+    "XBTGBP_5.csv": "aa2df8c2c7a6f72e43aeb01c6071e21b929ff31edbf9a6d01555155e7de24252",
+    "XBTGBP_60.csv": "aefb367a356493a0e78928e09a5429fd67ec3451bd4f60e9b3c3919441a02062",
+    "ETHGBP_5.csv": "2bd2e5322c9b736ba3b242292437e34e2dbe2a4d23224dfe7c3662906163de39",
+    "ETHGBP_60.csv": "c793bc67afc31caabbd9a7d63883e67ba5d6a074f6e421ba9c55a76d37c00a9f"
+  }
+}

@@ -1,0 +1,11 @@
+[package]
+name = "ballast-client"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+
+[dependencies]
+serde_json = "1"
+ballast-protocol = { version = "=0.1.0", path = "../ballast-protocol" }
+uuid = { version = "1", features = ["v4"] }

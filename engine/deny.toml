@@ -39,6 +39,7 @@ allow = [
     "crc32fast",
     "futures-util",
     "hmac",
+    "neap",
     "p256",
     "proptest",
     "reqwest",
@@ -55,7 +56,9 @@ allow = [
     "tracing-subscriber",
     "uuid",
     # The workspace crate itself.
+    "ballast-client",
     "ballast-engine",
+    "ballast-protocol",
     # Transitive closure of the direct dependencies above.
     # Transitive closure of RustCrypto p256 / ECDSA P-256 (ES256 JWT signing).
     "base16ct",
@@ -228,6 +231,9 @@ allow = [
     "tinyvec",
     "tokio-macros",
     "tokio-rustls",
+    "serde_spanned",
+    "toml",
+    "toml_write",
     "toml_datetime",
     "toml_edit",
     "toml_parser",
