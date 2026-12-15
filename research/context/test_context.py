@@ -49,3 +49,10 @@ class Contract(unittest.TestCase):
         self.assertTrue(set(train).isdisjoint(held | pilot.challenge() | pilot.samples()[1]))
         self.assertEqual(len(train), 6000)
         self.assertEqual(len(held), 300)
+
+    def test_blind_counts_are_new_and_balanced(self):
+        extra = pilot.blind_cases()
+        self.assertTrue(set(extra).isdisjoint(pilot.challenge()))
+        for group in pilot.expanded():
+            self.assertTrue(set(extra).isdisjoint(group))
+        self.assertEqual(pilot.Counter(extra.values()), {k: 100 for k in pilot.ACTIONS})

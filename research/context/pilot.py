@@ -88,6 +88,25 @@ def expanded():
     return train, held
 
 
+def blind_cases():
+    """New, balanced evaluation with near-ties, boundary sentiment and larger counts."""
+    train, held = expanded()
+    excluded = train | held | challenge() | samples()[0] | samples()[1]
+    groups = {action: {} for action in ACTIONS}
+    rng = random.Random(870301)
+    while min(map(len, groups.values())) < 100:
+        trend = rng.randrange(5)
+        bullish = rng.randint(1, 24)
+        values = [trend, rng.randrange(6 - trend), int(rng.random() < 0.07),
+                  bullish, bullish + rng.choice([-1, 0, 1]),
+                  rng.choice([None, 0, 39, 40, 41, 54, 55, 56, 57, 99]), rng.random() < 0.07]
+        key = json.dumps(dict(zip(FIELDS, values)), separators=(",", ":"))
+        action = label(*values)
+        if key not in excluded and len(groups[action]) < 100:
+            groups[action][key] = action
+    return {k: v for group in groups.values() for k, v in group.items()}
+
+
 def prepare(directory):
     project = directory / "projects" / "ballast_context"
     if (directory / "artifacts" / "ballast_context" / "data" / "raw.jsonl").exists():
@@ -148,11 +167,11 @@ def classifier(adapter):
     return infer
 
 
-def evaluate(adapter, stress):
+def evaluate(adapter, stress, blind):
     infer = classifier(adapter)
     matrix = Counter()
     elapsed = []
-    held = challenge() if stress else expanded()[1]
+    held = blind_cases() if blind else challenge() if stress else expanded()[1]
     for data, target in held.items():
         started = time.monotonic()
         matrix[(target, infer(prompt(data)) or "invalid")] += 1
@@ -170,9 +189,11 @@ if __name__ == "__main__":
     mode.add_argument("--prepare", type=Path)
     mode.add_argument("--baseline", action="store_true")
     mode.add_argument("--adapter")
-    parser.add_argument("--challenge", action="store_true")
+    split = parser.add_mutually_exclusive_group()
+    split.add_argument("--challenge", action="store_true")
+    split.add_argument("--blind", action="store_true")
     args = parser.parse_args()
     if args.prepare:
         prepare(args.prepare)
     else:
-        evaluate(args.adapter, args.challenge)
+        evaluate(args.adapter, args.challenge, args.blind)
