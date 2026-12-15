@@ -136,6 +136,10 @@ fn real_sigterm_subprocess_flushes_and_recovers_cleanly() {
     let mut child = Command::new(bin)
         .args([
             "run",
+            "--health-bind",
+            "127.0.0.1:0",
+            "--fx-config",
+            "../config/fx.example.yaml",
             "--db",
             db.to_str().unwrap(),
             "--risk-config",
@@ -2293,4 +2297,24 @@ fn force_flatten_cancels_resting_buy_bids_and_control_shadow_exits_never_collide
         )
         .unwrap();
     assert_eq!(count, 2);
+}
+
+#[test]
+fn run_accepts_isolated_health_listener_and_explicit_fx_configuration() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ballast-engine"))
+        .args([
+            "run",
+            "--health-bind",
+            "127.0.0.1:0",
+            "--fx-config",
+            "../config/fx.example.yaml",
+            "--help",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

@@ -42,6 +42,11 @@ enum Command {
         fees_config: PathBuf,
         #[arg(long, default_value = "config/agent.example.yaml")]
         agent_config: PathBuf,
+        #[arg(long, default_value = "config/fx.example.yaml")]
+        fx_config: PathBuf,
+        /// Loopback health endpoint. Port zero requests an ephemeral port.
+        #[arg(long, default_value = "127.0.0.1:9100")]
+        health_bind: std::net::SocketAddr,
         #[arg(long, default_value = "kraken")]
         venue: String,
         /// Comma-separated trading pairs (e.g. BTC/GBP,ETH/GBP).
@@ -182,6 +187,8 @@ async fn main() {
             risk_config,
             fees_config,
             agent_config,
+            fx_config,
+            health_bind,
             venue,
             symbols,
             report_dir,
@@ -226,6 +233,8 @@ async fn main() {
                 risk_config_path: risk_config,
                 fees_config_path: fees_config,
                 agent_config_path: agent_config,
+                fx_config_path: fx_config,
+                health_bind,
                 venue,
                 symbols: parsed_symbols,
                 report_dir,

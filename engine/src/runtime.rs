@@ -737,11 +737,13 @@ fn submit_intent_to_paper(
         Err(reason) => {
             strat.on_reject(&scoped_intent.symbol, scoped_intent.kind);
             tracing::info!(trace_id = trace_id, account = acct, reason = %reason, "intent rejected");
-            let _ = ledger.record_risk_rejection(
-                &scoped_intent.intent_id,
-                "risk_or_kill_switch",
-                &reason,
-            );
+            let code = match audit.events().last() {
+                Some(AuditEvent::RiskRejection {
+                    signal_id, code, ..
+                }) if signal_id == &scoped_intent.intent_id && code == "cost_gate" => "cost_gate",
+                _ => "risk_or_kill_switch",
+            };
+            let _ = ledger.record_intent_rejection(acct, &scoped_intent, code, &reason);
             let _ = ledger.save_risk_state(acct, rm);
             persist_strategy_states(ledger, acct, strat);
             false
@@ -966,13 +968,7 @@ async fn process_shadow_candle(
 
             if let Some(detail) = blocked_detail {
                 let l = ledger.lock().await;
-                let _ = l.record_meta_filter_veto(
-                    &intent.intent_id,
-                    intent.symbol.as_str(),
-                    "buy",
-                    account_id,
-                    &detail,
-                );
+                let _ = l.record_intent_rejection(account_id, &intent, "meta_filter_veto", &detail);
                 audit.append(AuditEvent::RiskRejection {
                     signal_id: intent.intent_id.clone(),
                     rejected_at_utc: intent.candle_close_utc.to_rfc3339(),

@@ -717,6 +717,7 @@ async fn approved_shadow_entry_exceeding_risk_limits_is_rejected_without_touchin
             price: Decimal::new(50_000, 0),
             fee_amount: Decimal::ZERO,
             fee_asset: "GBP".to_owned(),
+            slippage_gbp: Decimal::ZERO,
             is_maker: false,
             filled_at_utc: t0,
             economics: FillEconomics {

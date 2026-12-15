@@ -197,6 +197,7 @@ fn chaos_duplicate_fill_and_dual_account_restart_isolation() {
         price: Decimal::new(50_000, 0),
         fee_amount: Decimal::new(125, 2),
         fee_asset: "GBP".to_owned(),
+        slippage_gbp: Decimal::ZERO,
         is_maker: false,
         filled_at_utc: t0,
         economics: FillEconomics {

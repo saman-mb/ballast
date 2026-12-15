@@ -22,7 +22,7 @@ use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 7;
+pub const CURRENT_SCHEMA_VERSION: u32 = 8;
 
 #[derive(Debug)]
 pub enum LedgerError {
@@ -96,11 +96,29 @@ pub struct ClosedTradeFeatureRow {
     pub net_pnl_gbp: String,
 }
 
+fn decimal(raw: &str) -> Result<Decimal, LedgerError> {
+    Decimal::from_str(raw).map_err(|e| LedgerError::InvalidDecimal(e.to_string()))
+}
+
 pub struct PaperLedger {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 impl PaperLedger {
+    /// Group several ledger writes into a single checkpoint. Propagate errors
+    /// before committing so dropping the transaction rolls back every write.
+    pub fn transaction(&self) -> Result<rusqlite::Transaction<'_>, LedgerError> {
+        Ok(self.conn.unchecked_transaction()?)
+    }
+
+    // Mutators join an existing checkpoint, or commit their own transaction.
+    fn local_transaction(&self) -> Result<Option<rusqlite::Transaction<'_>>, LedgerError> {
+        self.conn
+            .is_autocommit()
+            .then(|| self.transaction())
+            .transpose()
+    }
+
     pub fn open(path: &Path) -> Result<Self, LedgerError> {
         let conn = Connection::open(path)?;
         Self::init_conn(conn)
@@ -140,6 +158,9 @@ impl PaperLedger {
             }
             if version <= 6 {
                 migrate_v6_to_v7(&conn)?;
+            }
+            if version <= 7 {
+                migrate_v7_to_v8(&conn)?;
             }
         }
 
@@ -415,9 +436,9 @@ impl PaperLedger {
         audit: &mut MemoryAuditLog,
     ) -> Result<(), LedgerError> {
         let now = created_at.to_rfc3339();
-        let parts: Vec<&str> = symbol.split('/').collect();
-        let base = parts.first().copied().unwrap_or("BTC");
-        let quote = parts.get(1).copied().unwrap_or("USD");
+        let (base, quote) = symbol
+            .split_once('/')
+            .ok_or_else(|| LedgerError::InvalidSymbol(symbol.to_owned()))?;
         let ot_str = match order_type {
             OrderType::Market => "market",
             OrderType::Limit => "limit",
@@ -429,7 +450,8 @@ impl PaperLedger {
         };
         let lp_str = limit_price.map(|p| p.to_string());
 
-        let tx = self.conn.unchecked_transaction()?;
+        let transaction = self.local_transaction()?;
+        let tx = &self.conn;
         let existing: Option<(String, String)> = tx
             .query_row(
                 "SELECT order_id, account_id FROM paper_open_orders WHERE client_order_id = ?1",
@@ -449,7 +471,7 @@ impl PaperLedger {
         }
         tx.execute(
             "INSERT OR IGNORE INTO signals (signal_id, received_at_utc, source, venue, symbol, base_asset, quote_asset, side, intent, confidence, horizon, rationale, raw_json)
-             VALUES (?1, ?2, 'strategy', 'paper', ?3, ?4, ?5, ?6, 'enter', '1.0', 'intraday', 'deterministic', '{}')",
+             VALUES (?1, ?2, 'strategy', 'paper', ?3, ?4, ?5, ?6, CASE ?6 WHEN 'buy' THEN 'enter' ELSE 'exit' END, '1.0', 'intraday', 'deterministic', '{}')",
             params![signal_id, now, symbol, base, quote, side],
         )?;
         tx.execute(
@@ -478,7 +500,9 @@ impl PaperLedger {
                 ],
             )?;
         }
-        tx.commit()?;
+        if let Some(tx) = transaction {
+            tx.commit()?;
+        }
 
         audit.append(AuditEvent::OrderSubmitted {
             order_id: order_id.to_owned(),
@@ -489,7 +513,8 @@ impl PaperLedger {
 
     pub fn record_order_cancelled(&self, order_id: &str) -> Result<(), LedgerError> {
         let now = Utc::now().to_rfc3339();
-        let tx = self.conn.unchecked_transaction()?;
+        let transaction = self.local_transaction()?;
+        let tx = &self.conn;
         tx.execute(
             "UPDATE paper_open_orders SET status = 'cancelled', updated_at_utc = ?2 WHERE order_id = ?1",
             params![order_id, now],
@@ -498,61 +523,41 @@ impl PaperLedger {
             "UPDATE orders SET status = 'cancelled' WHERE order_id = ?1",
             params![order_id],
         )?;
-        tx.commit()?;
+        if let Some(tx) = transaction {
+            tx.commit()?;
+        }
         Ok(())
     }
 
-    pub fn record_risk_rejection(
+    /// A rejected signal retains its actual UTC timestamp, symbol, intent and account.
+    pub fn record_intent_rejection(
         &self,
-        signal_id: &str,
+        account_id: &str,
+        intent: &crate::strategy::Intent,
         code: &str,
         detail: &str,
     ) -> Result<(), LedgerError> {
-        let now = Utc::now().to_rfc3339();
+        use crate::strategy::IntentKind;
+        let (side, kind) = match intent.kind {
+            IntentKind::EnterLong => ("buy", "enter"),
+            IntentKind::ExitLong => ("sell", "exit"),
+            IntentKind::ReduceLong => ("sell", "reduce"),
+        };
+        let now = intent.candle_close_utc.to_rfc3339();
+        let transaction = self.local_transaction()?;
         self.conn.execute(
-            "INSERT OR IGNORE INTO signals (signal_id, received_at_utc, source, venue, symbol, base_asset, quote_asset, side, intent, confidence, horizon, rationale, raw_json)
-             VALUES (?1, ?2, 'strategy', 'paper', 'BTC/GBP', 'BTC', 'GBP', 'buy', 'enter', '1.0', 'intraday', 'rejected', '{}')",
-            params![signal_id, now],
+            "INSERT INTO signals (signal_id, received_at_utc, source, venue, symbol, base_asset, quote_asset, side, intent, confidence, horizon, rationale, raw_json)
+             VALUES (?1, ?2, 'strategy', 'paper', ?3, ?4, ?5, ?6, ?7, '1.0', 'intraday', 'rejected', '{}')",
+            params![intent.intent_id, now, intent.symbol.as_str(), intent.symbol.base(), intent.symbol.quote(), side, kind],
         )?;
         self.conn.execute(
-            "INSERT INTO risk_rejections (rejection_id, signal_id, rejected_at_utc, code, detail)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                uuid::Uuid::new_v4().to_string(),
-                signal_id,
-                now,
-                code,
-                detail
-            ],
+            "INSERT INTO risk_rejections (rejection_id, signal_id, rejected_at_utc, code, detail, account_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![uuid::Uuid::new_v4().to_string(), intent.intent_id, now, code, detail, account_id],
         )?;
-        Ok(())
-    }
-
-    /// Record an audited meta-filter block for a shadow entry intent. No
-    /// order or fill row is written; the rejection lands in `risk_rejections`.
-    pub fn record_meta_filter_veto(
-        &self,
-        signal_id: &str,
-        symbol: &str,
-        side: &str,
-        account_id: &str,
-        rationale: &str,
-    ) -> Result<(), LedgerError> {
-        let now = Utc::now().to_rfc3339();
-        let parts: Vec<&str> = symbol.split('/').collect();
-        let base = parts.first().copied().unwrap_or("BTC");
-        let quote = parts.get(1).copied().unwrap_or("GBP");
-        self.conn.execute(
-            "INSERT OR IGNORE INTO signals (signal_id, received_at_utc, source, venue, symbol, base_asset, quote_asset, side, intent, confidence, horizon, rationale, raw_json)
-             VALUES (?1, ?2, 'strategy', 'paper', ?3, ?4, ?5, ?6, 'enter', '1.0', 'intraday', ?7, '{}')",
-            params![signal_id, now, symbol, base, quote, side, rationale],
-        )?;
-        let detail = format!("account={account_id} rationale={rationale}");
-        self.conn.execute(
-            "INSERT INTO risk_rejections (rejection_id, signal_id, rejected_at_utc, code, detail)
-             VALUES (?1, ?2, ?3, 'meta_filter_veto', ?4)",
-            params![uuid::Uuid::new_v4().to_string(), signal_id, now, detail],
-        )?;
+        if let Some(tx) = transaction {
+            tx.commit()?;
+        }
         Ok(())
     }
 
@@ -564,7 +569,8 @@ impl PaperLedger {
         fill: &PaperFill,
         audit: &mut MemoryAuditLog,
     ) -> Result<bool, LedgerError> {
-        let tx = self.conn.unchecked_transaction()?;
+        let transaction = self.local_transaction()?;
+        let tx = &self.conn;
         let exists: i64 = tx.query_row(
             "SELECT COUNT(*) FROM fills WHERE fill_id = ?1",
             params![fill.fill_id],
@@ -576,8 +582,8 @@ impl PaperLedger {
 
         let ts_str = fill.filled_at_utc.to_rfc3339();
         tx.execute(
-            "INSERT INTO fills (fill_id, order_id, filled_at_utc, base_asset, quote_asset, quantity, price, fee_amount, fee_asset, gbp_value, gbp_fx_rate, gbp_fx_source)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            "INSERT INTO fills (fill_id, order_id, filled_at_utc, base_asset, quote_asset, quantity, price, fee_amount, fee_asset, gbp_value, gbp_fx_rate, gbp_fx_source, slippage_gbp, is_maker)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 fill.fill_id,
                 fill.broker_order_id,
@@ -591,6 +597,8 @@ impl PaperLedger {
                 fill.economics.gbp_value,
                 fill.economics.gbp_fx_rate,
                 fill.economics.gbp_fx_source.as_deref().unwrap_or("paper_fx"),
+                fill.slippage_gbp.to_string(),
+                fill.is_maker,
             ],
         )?;
         let fill_rowid = tx.last_insert_rowid();
@@ -610,10 +618,17 @@ impl PaperLedger {
             Decimal::from_str(&fill.economics.gbp_fx_rate)
                 .ok()
                 .filter(|r| *r > Decimal::ZERO)
-                .unwrap_or(Decimal::ONE)
+                .ok_or_else(|| LedgerError::InvalidDecimal("invalid fill FX rate".into()))?
         };
         let cash_notional = quote_notional * gbp_rate;
-        let cash_fee = fill.fee_amount * gbp_rate;
+        let cash_fee = fill_fee_gbp(
+            fill.fee_amount,
+            &fill.fee_asset,
+            &fill.economics.base_asset,
+            &fill.economics.quote_asset,
+            fill.price,
+            gbp_rate,
+        );
         let new_cash = match fill.side {
             Side::Buy => cur_cash - cash_notional - cash_fee,
             Side::Sell => cur_cash + cash_notional - cash_fee,
@@ -635,7 +650,7 @@ impl PaperLedger {
                 params![account_id, fill.symbol],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .ok();
+            .optional()?;
         let (cur_qty, cur_avg) = match cur_pos {
             Some((q, p)) => (
                 Decimal::from_str(&q).map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?,
@@ -693,9 +708,11 @@ impl PaperLedger {
             params![fill.broker_order_id, new_status],
         )?;
         if fill.side == Side::Sell && cur_qty > Decimal::ZERO && new_qty <= Decimal::ZERO {
-            attach_close_net_pnl(&tx, account_id, &fill.symbol, &ts_str, fill_rowid)?;
+            attach_close_net_pnl(tx, account_id, &fill.symbol, &ts_str, fill_rowid)?;
         }
-        tx.commit()?;
+        if let Some(tx) = transaction {
+            tx.commit()?;
+        }
 
         audit.append(AuditEvent::Fill {
             fill_id: fill.fill_id.clone(),
@@ -874,7 +891,8 @@ impl PaperLedger {
         completion_tokens: u64,
         estimated_cost_gbp: Decimal,
     ) -> Result<(), LedgerError> {
-        let tx = self.conn.unchecked_transaction()?;
+        let transaction = self.local_transaction()?;
+        let tx = &self.conn;
         let existing: Option<(i64, i64, String)> = tx
             .query_row(
                 "SELECT prompt_tokens, completion_tokens, estimated_cost_gbp
@@ -914,7 +932,9 @@ impl PaperLedger {
                 Utc::now().to_rfc3339(),
             ],
         )?;
-        tx.commit()?;
+        if let Some(tx) = transaction {
+            tx.commit()?;
+        }
         Ok(())
     }
 
@@ -1021,18 +1041,17 @@ impl PaperLedger {
                     ))
                 },
             )
-            .ok();
+            .optional()?;
         if let Some((d, dlh, pl, meh, sfh, dpp, doe, dpe, mdd, es, ot)) = row {
-            if let Ok(nd) = NaiveDate::parse_from_str(&d, "%Y-%m-%d") {
-                rm.current_utc_date = nd;
-            }
+            rm.current_utc_date = NaiveDate::parse_from_str(&d, "%Y-%m-%d")
+                .map_err(|e| LedgerError::InvalidSnapshot(e.to_string()))?;
             rm.daily_loss_halted = dlh != 0;
             rm.profit_locked = pl != 0;
             rm.manual_or_error_halted = meh != 0;
             rm.stale_feed_halted = sfh != 0;
             rm.day_peak_pnl_bps = dpp;
-            rm.day_open_equity_gbp = Decimal::from_str(&doe).unwrap_or(Decimal::ZERO);
-            rm.day_peak_equity_gbp = Decimal::from_str(&dpe).unwrap_or(Decimal::ZERO);
+            rm.day_open_equity_gbp = decimal(&doe)?;
+            rm.day_peak_equity_gbp = decimal(&dpe)?;
             rm.max_intraday_drawdown_bps = mdd;
             rm.error_streak = es.max(0) as u32;
             rm.orders_today = ot.max(0) as u32;
@@ -1497,6 +1516,33 @@ fn migrate_v5_to_v6(conn: &Connection) -> Result<(), LedgerError> {
             [],
         )?;
     }
+    Ok(())
+}
+
+/// A null accounting payload distinguishes historical, incomplete daily rows.
+fn migrate_v7_to_v8(conn: &Connection) -> Result<(), LedgerError> {
+    let tx = conn.unchecked_transaction()?;
+    for (table, column, kind) in [
+        ("fills", "slippage_gbp", "TEXT"),
+        ("fills", "is_maker", "INTEGER"),
+        ("risk_rejections", "account_id", "TEXT"),
+        ("daily_stats", "accounting_json", "TEXT"),
+    ] {
+        // Early scaffold databases may contain only a subset of these tables.
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            [table],
+            |r| r.get(0),
+        )?;
+        if exists && !column_exists(&tx, table, column)? {
+            tx.execute(
+                &format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"),
+                [],
+            )?;
+        }
+    }
+    tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
+    tx.commit()?;
     Ok(())
 }
 

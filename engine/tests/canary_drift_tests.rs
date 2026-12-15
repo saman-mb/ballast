@@ -608,7 +608,7 @@ fn drift_samples_persist_decimal_text_and_summarize_by_venue_and_utc_date() {
 }
 
 #[test]
-fn v5_database_migrates_to_v7_and_future_version_is_refused() {
+fn v5_database_migrates_to_current_and_future_version_is_refused() {
     let dir = tempdir().unwrap();
     let v5 = dir.path().join("v5.sqlite");
     {
@@ -626,7 +626,7 @@ fn v5_database_migrates_to_v7_and_future_version_is_refused() {
         .unwrap();
     }
     let ledger = PaperLedger::open(&v5).unwrap();
-    assert_eq!(ledger.schema_version().unwrap(), 7);
+    assert_eq!(ledger.schema_version().unwrap(), 8);
     assert!(ledger
         .load_drift_samples("kraken", None)
         .unwrap()
@@ -635,7 +635,7 @@ fn v5_database_migrates_to_v7_and_future_version_is_refused() {
     let future = dir.path().join("future.sqlite");
     {
         let conn = Connection::open(&future).unwrap();
-        conn.execute_batch("PRAGMA user_version = 8;").unwrap();
+        conn.execute_batch("PRAGMA user_version = 99;").unwrap();
     }
     assert!(PaperLedger::open(&future).is_err());
 }
