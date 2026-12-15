@@ -1,0 +1,7 @@
+{
+  "status": "halt",
+  "mode": "paper",
+  "reason": "kill switch engaged by operator",
+  "kill_switch_engaged": true,
+  "stuck_orders": 0
+}
