@@ -7,12 +7,13 @@
 //! [`InstrumentMeta`], enforces `cost_min` and `TimeInForce`, and maintains long-only
 //! spot inventory.
 
+use crate::adapter::integrity::{update_book, OrderBookState};
 use crate::audit::FillEconomics;
 use crate::broker::{
     Broker, BrokerError, CancelAck, OpenOrder, OrderAck, OrderRequest, OrderStatus, OrderType,
     TimeInForce,
 };
-use crate::domain::{BookLevel, InstrumentMeta, MarketEvent, Symbol, UtcTimestamp};
+use crate::domain::{BookLevel, FeedStatus, InstrumentMeta, MarketEvent, Symbol, UtcTimestamp};
 use crate::fx::GbpFxRates;
 use crate::signal::Side;
 use chrono::{DateTime, Duration, Utc};
@@ -152,12 +153,6 @@ pub struct CancelledOrder {
 }
 
 #[derive(Debug, Clone)]
-struct OrderBookState {
-    bids: Vec<BookLevel>,
-    asks: Vec<BookLevel>,
-}
-
-#[derive(Debug, Clone)]
 struct PaperOrderState {
     broker_order_id: String,
     req: OrderRequest,
@@ -165,7 +160,7 @@ struct PaperOrderState {
     filled_qty: Decimal,
     /// Book quantity resting ahead of this order at submission time. A trade
     /// must consume it before any of it can reach this order.
-    queue_ahead: Decimal,
+    queue_ahead: Option<Decimal>,
     status: OrderStatus,
     created_at: UtcTimestamp,
     eligible_at: UtcTimestamp,
@@ -301,6 +296,10 @@ impl PaperFillBroker {
         let mut st = self.lock_inner();
         st.quote_cash = quote_cash;
         st.inventory = positions;
+        st.books.clear();
+        st.last_prices.clear();
+        st.realized_vol_bps.clear();
+        st.fills.clear();
         st.orders.clear();
         st.client_id_index.clear();
         st.cancelled_orders.clear();
@@ -326,14 +325,22 @@ impl PaperFillBroker {
                     req,
                     qty: o.quantity,
                     filled_qty: o.filled_quantity,
-                    // Rehydrated orders rejoin at the back of whatever book is
-                    // currently loaded; the live book is not persisted.
-                    queue_ahead: Decimal::ZERO,
+                    // Queue state is unknown until the next book snapshot.
+                    queue_ahead: None,
                     status: o.status,
                     created_at: o.created_at_utc,
                     eligible_at: o.created_at_utc + latency,
                 },
             );
+        }
+        let exiting: Vec<_> = st
+            .orders
+            .values()
+            .filter(|o| o.req.side == Side::Sell)
+            .map(|o| o.req.symbol.clone())
+            .collect();
+        for symbol in exiting {
+            cancel_entries(&mut st, Some(&symbol));
         }
         st.next_seq = next_seq.max(1);
     }
@@ -364,34 +371,45 @@ impl PaperFillBroker {
         std::mem::take(&mut st.cancelled_orders)
     }
 
+    /// Cancel working entries on pause or before flattening. Drain the
+    /// resulting cancellations into the ledger and strategy callbacks.
+    pub fn cancel_entries(&self, symbol: Option<&str>) {
+        cancel_entries(&mut self.lock_inner(), symbol);
+    }
+
+    /// Discard all executable depth and queued entries on transport loss.
+    pub fn invalidate_market(&self) {
+        let mut st = self.lock_inner();
+        st.books.clear();
+        st.last_prices.clear();
+        cancel_entries(&mut st, None);
+    }
+
     /// Feed a normalized [`MarketEvent`] into the simulator.
     pub fn on_market_event(&self, event: &MarketEvent) -> Vec<PaperFill> {
         let mut st = self.lock_inner();
         let mut new_fills = Vec::new();
 
         match event {
-            MarketEvent::BookSnapshot {
-                symbol, bids, asks, ..
-            } => {
-                let mut b = bids.clone();
-                b.sort_by_key(|x| std::cmp::Reverse(x.price));
-                let mut a = asks.clone();
-                a.sort_by_key(|x| x.price);
-                if let Some(top) = b.first() {
-                    st.last_prices.insert(symbol.as_str().to_owned(), top.price);
+            MarketEvent::BookSnapshot { symbol, .. } | MarketEvent::BookDelta { symbol, .. } => {
+                let sym = symbol.as_str();
+                if update_book(&mut st.books, event).is_err() {
+                    st.last_prices.remove(sym);
+                    cancel_entries(&mut st, Some(sym));
+                } else if matches!(event, MarketEvent::BookSnapshot { .. }) {
+                    let SimInner { books, orders, .. } = &mut *st;
+                    let book = &books[sym];
+                    for order in orders
+                        .values_mut()
+                        .filter(|o| o.req.symbol == sym && o.req.order_type == OrderType::Limit)
+                    {
+                        order.queue_ahead = Some(resting_ahead(book, &order.req));
+                    }
                 }
-                st.books.insert(
-                    symbol.as_str().to_owned(),
-                    OrderBookState { bids: b, asks: a },
-                );
             }
-            MarketEvent::BookDelta {
-                symbol, bids, asks, ..
-            } => {
-                if let Some(book) = st.books.get_mut(symbol.as_str()) {
-                    apply_levels(&mut book.bids, bids, true);
-                    apply_levels(&mut book.asks, asks, false);
-                }
+            MarketEvent::Status { status, .. } if *status != FeedStatus::Connected => {
+                drop(st);
+                self.invalidate_market();
             }
             MarketEvent::Trade {
                 symbol,
@@ -563,17 +581,19 @@ fn mark_cancelled(st: &mut SimInner, oid: &str) {
     }
 }
 
-fn apply_levels(side: &mut Vec<BookLevel>, deltas: &[BookLevel], desc: bool) {
-    for d in deltas {
-        side.retain(|l| l.price != d.price);
-        if d.quantity > Decimal::ZERO {
-            side.push(d.clone());
-        }
-    }
-    if desc {
-        side.sort_by_key(|x| std::cmp::Reverse(x.price));
-    } else {
-        side.sort_by_key(|x| x.price);
+fn cancel_entries(st: &mut SimInner, symbol: Option<&str>) {
+    let ids: Vec<_> = st
+        .orders
+        .iter()
+        .filter(|(_, o)| {
+            o.req.side == Side::Buy
+                && symbol.is_none_or(|sym| o.req.symbol == sym)
+                && matches!(o.status, OrderStatus::Open | OrderStatus::PartiallyFilled)
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in ids {
+        mark_cancelled(st, &id);
     }
 }
 
@@ -678,11 +698,12 @@ fn try_fill_limit_on_trade(
     // Queue position: the print first trades against the size that was resting
     // ahead of us. Only the volume left over can reach our order.
     let mut available = trade_qty;
-    if ord.queue_ahead > Decimal::ZERO {
-        let consumed = available.min(ord.queue_ahead);
+    let ahead = ord.queue_ahead?;
+    if ahead > Decimal::ZERO {
+        let consumed = available.min(ahead);
         available -= consumed;
         if let Some(state) = st.orders.get_mut(oid) {
-            state.queue_ahead -= consumed;
+            state.queue_ahead = Some(ahead - consumed);
         }
     }
     if available <= Decimal::ZERO {
@@ -887,37 +908,52 @@ impl Broker for PaperFillBroker {
                 .or_else(|| st.last_prices.get(&req.symbol).copied())
         });
 
+        let reserved: Decimal = st
+            .orders
+            .values()
+            .filter(|o| {
+                o.req.symbol == req.symbol
+                    && o.req.side == Side::Sell
+                    && matches!(o.status, OrderStatus::Open | OrderStatus::PartiallyFilled)
+            })
+            .map(|o| o.qty - o.filled_qty)
+            .sum();
+        let available = st.inventory.get(&req.symbol).copied().unwrap_or_default() - reserved;
+        if req.side == Side::Sell && qty > available {
+            return Err(BrokerError::Rejected(format!(
+                "sell qty {qty} exceeds available inventory {available}"
+            )));
+        }
+        if req.side == Side::Buy && reserved > Decimal::ZERO {
+            return Err(BrokerError::Rejected("exit already working".to_owned()));
+        }
+        // A paper-only, exact residual market close can liquidate dust from
+        // partial fills. Never round a close above the remaining inventory.
+        let close_residual =
+            req.side == Side::Sell && req.order_type == OrderType::Market && qty == available;
         if let Some(meta) = st.instruments.get(&order.symbol) {
-            qty = qty.round_dp_with_strategy(meta.lot_decimals, RoundingStrategy::ToZero);
-            if qty < meta.order_min {
-                return Err(BrokerError::Rejected(format!(
-                    "quantity {qty} below order_min {}",
-                    meta.order_min
-                )));
-            }
             if let Some(lp) = req.limit_price {
                 req.limit_price = Some(lp.round_dp(meta.tick_decimals));
             }
-            if let Some(px) = req.limit_price.or(ref_price) {
-                if qty * px < meta.cost_min {
+            if !close_residual {
+                qty = qty.round_dp_with_strategy(meta.lot_decimals, RoundingStrategy::ToZero);
+                if qty <= Decimal::ZERO || qty < meta.order_min {
                     return Err(BrokerError::Rejected(format!(
-                        "notional below cost_min {}",
-                        meta.cost_min
+                        "quantity {qty} below order_min {}",
+                        meta.order_min
                     )));
                 }
-            }
-        }
-
-        if req.side == Side::Sell {
-            let avail = st
-                .inventory
-                .get(&req.symbol)
-                .copied()
-                .unwrap_or(Decimal::ZERO);
-            if qty > avail {
-                return Err(BrokerError::Rejected(format!(
-                    "sell qty {qty} exceeds long inventory {avail}"
-                )));
+                if let Some(px) = req.limit_price.or(ref_price) {
+                    if qty
+                        .checked_mul(px)
+                        .is_none_or(|value| value < meta.cost_min)
+                    {
+                        return Err(BrokerError::Rejected(format!(
+                            "notional below cost_min {}",
+                            meta.cost_min
+                        )));
+                    }
+                }
             }
         }
 
@@ -940,6 +976,9 @@ impl Broker for PaperFillBroker {
             }
         }
 
+        if req.side == Side::Sell {
+            cancel_entries(&mut st, Some(&req.symbol));
+        }
         let seq = st.next_seq;
         st.next_seq += 1;
         let oid = if st.account_id.is_empty() {
@@ -955,9 +994,9 @@ impl Broker for PaperFillBroker {
         let queue_ahead = if req.order_type == OrderType::Limit {
             st.books
                 .get(&req.symbol)
-                .map_or(Decimal::ZERO, |book| resting_ahead(book, &req))
+                .map(|book| resting_ahead(book, &req))
         } else {
-            Decimal::ZERO
+            None
         };
         let state = PaperOrderState {
             broker_order_id: oid.clone(),
