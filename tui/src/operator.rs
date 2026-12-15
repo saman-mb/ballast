@@ -248,9 +248,9 @@ impl OperatorUi {
             Ok(()) => {
                 self.error = None;
                 self.status = Some(if enabled {
-                    "Auto-Steer ENABLED".to_owned()
+                    "Paper shadows enabled".to_owned()
                 } else {
-                    "Auto-Steer PAUSED (advisory only)".to_owned()
+                    "Paper shadows paused (advisory only)".to_owned()
                 });
             }
             Err(err) => {

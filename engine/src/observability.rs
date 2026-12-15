@@ -120,6 +120,7 @@ pub struct HealthSnapshot {
     pub kill_switch_reason: String,
     pub feed_status: Option<FeedStatus>,
     pub stuck_orders: usize,
+    pub open_positions: usize,
     pub regimes: BTreeMap<String, Regime>,
     pub feed_latency_ms: Option<u64>,
     pub telemetry: Option<TelemetrySnapshot>,
@@ -152,6 +153,13 @@ impl HealthState {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .feed_status = Some(status);
+    }
+
+    pub fn set_open_positions(&self, count: usize) {
+        self.inner
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .open_positions = count;
     }
 
     pub fn set_stuck_orders(&self, count: usize) {
@@ -251,6 +259,7 @@ impl HealthState {
                 serde_json::json!({"status": "ok", "mode": "paper"})
             }
         };
+        body["open_positions"] = serde_json::json!(s.open_positions);
         body["regimes"] = serde_json::json!(s.regimes);
         body["feed_latency_ms"] = serde_json::json!(s.feed_latency_ms);
         if s.telemetry.is_some() {

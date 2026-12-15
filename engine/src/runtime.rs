@@ -428,16 +428,22 @@ fn emit_alert(cfg: &ObservabilityConfig, kind: &'static str, message: String) {
 fn flush_day_stats(
     l: &PaperLedger,
     report_dir: Option<&Path>,
-    accounts: &[(&str, &PaperFillBroker, &RiskManager, &dyn Strategy)],
+    accounts: &[&Slot],
     last_prices: &HashMap<String, Decimal>,
     fx: &GbpFxRates,
     day: chrono::NaiveDate,
     starting_equity: Decimal,
-    stale_feed_seconds: u64,
-    uptime_seconds: u64,
 ) -> Result<(), String> {
     let tx = l.transaction().map_err(|e| e.to_string())?;
-    for &(acct, brk, rm, strat) in accounts {
+    for slot in accounts {
+        let (acct, brk, rm, strat) = (
+            slot.id,
+            slot.broker.as_ref(),
+            &slot.risk,
+            slot.strategy.as_ref(),
+        );
+        let uptime_seconds = slot.coverage.active.num_seconds() as u64;
+        let stale_feed_seconds = slot.coverage.stale.num_seconds() as u64;
         let eq = brk.quote_cash() + open_exposure_gbp(brk, last_prices, fx);
         l.record_equity_snapshot(acct, eq)
             .map_err(|e| e.to_string())?;
@@ -489,7 +495,8 @@ fn flush_day_stats(
     tx.commit().map_err(|e| e.to_string())?;
     if let Some(dir) = report_dir {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        for &(acct, ..) in accounts {
+        for slot in accounts {
+            let acct = slot.id;
             let hist = l.load_daily_records(acct, 30).map_err(|e| e.to_string())?;
             let rep = daily_report(&hist, Utc::now().date_naive())
                 .ok_or_else(|| format!("missing daily stats for {acct}"))?;
@@ -1198,12 +1205,9 @@ pub async fn run_daemon_until_shutdown(
     let mut jobs = tokio::task::JoinSet::<Pending>::new();
     let mut audit = MemoryAuditLog::new();
     let mut day = today;
-    let mut started = Instant::now();
-    let previous = ledger.load_daily_stats("strategy_a", 1).map_err(db)?;
-    let prior = previous.last().filter(|r| r.utc_date == day);
-    let mut offset = prior.map_or(0, |r| r.uptime_seconds);
-    let mut stale = prior.map_or(0, |r| r.stale_feed_seconds);
-    let mut last_tick = started;
+    let started = Instant::now();
+    let mut checkpoint_at = Utc::now();
+    let mut feed_stale = cfg.ws_url_override.is_none();
     let mut last_stats = started;
     let mut last_telemetry = started;
     let mut decision = crate::agent_brain::AgentDecisionRecord::default();
@@ -1233,7 +1237,6 @@ pub async fn run_daemon_until_shutdown(
                 .iter()
                 .filter(|p| p.report())
                 .flat_map(|p| p.slots.iter())
-                .map(|s| (s.id, s.broker.as_ref(), &s.risk, s.strategy.as_ref()))
                 .collect();
             flush_day_stats(
                 &ledger,
@@ -1243,8 +1246,6 @@ pub async fn run_daemon_until_shutdown(
                 &fx,
                 day,
                 starting_equity,
-                stale,
-                offset.saturating_add(started.elapsed().as_secs()),
             )?;
         }};
     }
@@ -1280,8 +1281,13 @@ pub async fn run_daemon_until_shutdown(
             event=ev_rx.recv()=>{
                 let Some(ev)=event else {break;};
                 let Some(ts)=event_timestamp(&ev) else {continue;};
-                if live_clock && (ts>Utc::now()+chrono::Duration::seconds(5) || ts.date_naive()<day
-                    || Utc::now()-ts > chrono::Duration::seconds(max_age)) {continue;}
+                // Always apply validated depth and connectivity changes, including
+                // stragglers around midnight. Only eligible economic events may trade.
+                if live_clock && !matches!(ev,MarketEvent::BookDelta{..}|MarketEvent::BookSnapshot{..}|MarketEvent::Status{..}){
+                    let receipt=Utc::now();
+                    if ts.date_naive()!=receipt.date_naive() || ts>receipt+chrono::Duration::seconds(5)
+                        || receipt-ts>chrono::Duration::seconds(max_age) {continue;}
+                }
                 if matches!(ev,MarketEvent::Heartbeat{..}){continue;}
                 incoming=Some(ev);
             }
@@ -1295,17 +1301,29 @@ pub async fn run_daemon_until_shutdown(
         } else {
             at.date_naive()
         };
+        // Split a running session at actual UTC midnight, preserving fractional seconds.
+        // Time away from the process, or with a cohort disabled, contributes no coverage.
         if date > day {
+            let midnight = date.and_time(chrono::NaiveTime::MIN).and_utc();
+            if live_clock && date.signed_duration_since(day).num_days() == 1 {
+                accrue(&mut pairs, checkpoint_at, midnight, feed_stale);
+                checkpoint_at = midnight;
+            } else {
+                checkpoint_at = now;
+            }
             flush!(cfg.report_dir.as_deref());
             day = date;
-            offset = 0;
-            stale = 0;
-            started = Instant::now();
-            last_tick = started;
             for slot in pairs.iter_mut().flat_map(|p| &mut p.slots) {
-                // Use the previous day's final mark, before the opening gap.
+                slot.coverage = Coverage::default();
+                if !slot.risk.manual_or_error_halted && slot.risk.daily_loss_halted {
+                    slot.local = KillSwitch::clear("shadow daily rollover").map_err(db)?;
+                }
                 slot.risk.on_utc_date(day, slot.equity(&market, &fx));
             }
+        }
+        if now > checkpoint_at {
+            accrue(&mut pairs, checkpoint_at, now, feed_stale);
+            checkpoint_at = now;
         }
 
         let prior_kill = kill.is_engaged();
@@ -1316,17 +1334,13 @@ pub async fn run_daemon_until_shutdown(
             }
         }
         if timer {
-            let elapsed = last_tick.elapsed();
-            last_tick += Duration::from_secs(elapsed.as_secs());
             let stale_now = market.disconnected
                 || (live_clock
                     && cfg
                         .symbols
                         .iter()
                         .any(|sym| !market.fresh(sym, now, max_age)));
-            if stale_now {
-                stale = stale.saturating_add(elapsed.as_secs());
-            }
+            feed_stale = stale_now;
             if live_clock && started.elapsed().as_secs() >= max_age as u64 {
                 health.set_feed_status(if stale_now {
                     FeedStatus::Stale
@@ -1399,10 +1413,23 @@ pub async fn run_daemon_until_shutdown(
                         .broker
                         .stuck_open_orders(now, chrono::Duration::minutes(5));
                     stuck += old;
-                    if live_clock && (old > 0 || stale_now) {
-                        slot.cancel_entries(&ledger)?;
+                    if live_clock {
+                        slot.broker.expire_entries(now);
+                        if stale_now {
+                            for sym in &cfg.symbols {
+                                if !market.fresh(sym, now, max_age) {
+                                    slot.broker.cancel_entries(Some(sym.as_str()));
+                                }
+                            }
+                        }
+                        if drain(&ledger, &slot.broker, slot.strategy.as_mut())? {
+                            slot.save(&ledger)?;
+                        }
                     }
                 }
+            }
+            for slot in pairs.iter().flat_map(|p| &p.slots) {
+                slot.broker.release_settled();
             }
             health.set_stuck_orders(stuck);
             if stuck > 0 && !stuck_alerted {
@@ -1454,7 +1481,13 @@ pub async fn run_daemon_until_shutdown(
             for pair in &mut pairs {
                 let control = pair.name == "control";
                 let reporting = pair.report();
-                for slot in &mut pair.slots {
+                let peers = [pair.slots[1].broker.clone(), pair.slots[0].broker.clone()];
+                let mut used = Decimal::ZERO;
+                for (slot, peer) in pair.slots.iter_mut().zip(peers) {
+                    if incoming.is_some() {
+                        slot.broker
+                            .expire_entries(if live_clock { now } else { at });
+                    }
                     if kill.is_engaged()
                         || slot.local.is_engaged()
                         || slot.risk.profit_locked
@@ -1464,6 +1497,12 @@ pub async fn run_daemon_until_shutdown(
                         slot.cancel_entries(&ledger)?;
                     }
                     if !reporting {
+                        // A newly enabled shadow needs an unbroken snapshot + delta chain.
+                        if let Some(ev) = &incoming {
+                            if slot.settle(ev, &peer, &mut used, &ledger, &mut audit)? {
+                                return Err("unexpected inactive fill".into());
+                            }
+                        }
                         continue;
                     }
                     let Some(ev) = &incoming else {
@@ -1499,7 +1538,7 @@ pub async fn run_daemon_until_shutdown(
                         slot.risk.record_success();
                         slot.save(&ledger)?;
                     }
-                    let filled = slot.settle(ev, &ledger, &mut audit)?;
+                    let filled = slot.settle(ev, &peer, &mut used, &ledger, &mut audit)?;
                     dirty |= filled;
                     pair.final_mark |= filled && !pair.enabled;
                     if !bars.is_empty() || crate::session::tick(ev).is_some() || dirty {
@@ -1565,6 +1604,7 @@ pub async fn run_daemon_until_shutdown(
             };
             for bar in &bars {
                 execution.bar(
+                    if live_clock { now } else { at },
                     &mut pairs,
                     bar,
                     spool_queue.as_ref(),
@@ -1589,7 +1629,18 @@ pub async fn run_daemon_until_shutdown(
             last_stats = Instant::now();
         }
         health.set_kill_switch(kill.is_engaged(), kill.reason().to_owned());
-        if timer || closed || last_telemetry.elapsed() >= Duration::from_secs(1) {
+        if timer || dirty || closed || last_telemetry.elapsed() >= Duration::from_secs(1) {
+            let positions = pairs
+                .iter()
+                .flat_map(|p| &p.slots)
+                .map(|s| {
+                    cfg.symbols
+                        .iter()
+                        .filter(|sym| s.broker.position_qty(sym.as_str()) > Decimal::ZERO)
+                        .count()
+                })
+                .sum();
+            health.set_open_positions(positions);
             health.set_regimes(
                 cfg.symbols
                     .iter()
@@ -1605,7 +1656,10 @@ pub async fn run_daemon_until_shutdown(
     }
     while let Some(result) = jobs.join_next().await {
         if let Ok(job) = result {
+            let tx = ledger.transaction().map_err(db)?;
+            job.record_cost(&ledger, &agent_cfg, api_cost_price_gbp, day)?;
             job.abandon(&ledger)?;
+            tx.commit().map_err(db)?;
         }
     }
     save_marks(&ledger, &market)?;

@@ -349,13 +349,31 @@ impl Worker {
                 let result = async {
                     if pinned.is_none() && Instant::now() >= next_probe {
                         next_probe = Instant::now() + Duration::from_secs(600);
-                        for provider in providers.iter().take(4) {
-                            let report = calibrate(provider, timeout_ms).await;
+                        let mut probes = tokio::task::JoinSet::new();
+                        for (order, provider) in providers.iter().take(4).cloned().enumerate() {
+                            probes.spawn(async move {
+                                let report = calibrate(&provider, timeout_ms).await;
+                                (order, provider, report)
+                            });
+                        }
+                        let mut candidates = Vec::new();
+                        let until = tokio::time::Instant::now() + Duration::from_secs(4);
+                        while let Ok(Some(result)) =
+                            tokio::time::timeout_at(until, probes.join_next()).await
+                        {
+                            let Ok((order, provider, report)) = result else {
+                                continue;
+                            };
                             if let Some(model) = report.model.filter(|_| report.calibrated) {
-                                pinned = Some((provider.clone(), model));
-                                break;
+                                let slowest =
+                                    report.latency_ms.into_iter().max().unwrap_or(u128::MAX);
+                                candidates.push(((slowest, order), (provider, model)));
                             }
                         }
+                        pinned = candidates
+                            .into_iter()
+                            .min_by_key(|(key, _)| *key)
+                            .map(|(_, model)| model);
                     }
                     let (provider, model) =
                         pinned.as_ref().ok_or("no calibrated resident model")?;
@@ -376,6 +394,7 @@ impl Worker {
                         status.error = Some("not corroborated by evidence".into());
                     }
                     Err(problem) => {
+                        pinned = None;
                         status.mode = "fallback".into();
                         status.error = Some(problem.into());
                     }

@@ -254,6 +254,23 @@ impl PaperFillBroker {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The daemon persists settled activity in SQLite. Replay retains the full fill history.
+    pub(crate) fn release_settled(&self) {
+        let mut st = self.lock_inner();
+        st.fills.clear();
+        if st.orders.len() > 1024 {
+            st.orders.retain(|_, o| {
+                matches!(o.status, OrderStatus::Open | OrderStatus::PartiallyFilled)
+            });
+            let SimInner {
+                orders,
+                client_id_index,
+                ..
+            } = &mut *st;
+            client_id_index.retain(|_, id| orders.contains_key(id));
+        }
+    }
+
     pub fn set_latency_ms(&self, ms: i64) {
         self.lock_inner().latency = Duration::milliseconds(ms.max(0));
     }
@@ -286,6 +303,24 @@ impl PaperFillBroker {
                     && now_utc - o.created_at >= max_age
             })
             .count()
+    }
+
+    /// Expire only aged buys. A fresh bid or protective sell survives another order timing out.
+    pub fn expire_entries(&self, now: UtcTimestamp) {
+        let mut st = self.lock_inner();
+        let expired: Vec<_> = st
+            .orders
+            .iter()
+            .filter(|(_, o)| {
+                o.req.side == Side::Buy
+                    && matches!(o.status, OrderStatus::Open | OrderStatus::PartiallyFilled)
+                    && now - o.created_at >= Duration::minutes(5)
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for oid in expired {
+            mark_cancelled(&mut st, &oid);
+        }
     }
 
     pub fn register_instrument(&self, meta: InstrumentMeta) {
@@ -397,6 +432,26 @@ impl PaperFillBroker {
 
     /// Feed a normalized [`MarketEvent`] into the simulator.
     pub fn on_market_event(&self, event: &MarketEvent) -> Vec<PaperFill> {
+        self.receive(event, &mut Decimal::default())
+    }
+
+    /// Allocate liquidity once across both slots, with deterministic slot priority.
+    pub(crate) fn on_portfolio_event(
+        &self,
+        event: &MarketEvent,
+        peer: &Self,
+        used: &mut Decimal,
+    ) -> Vec<PaperFill> {
+        let fills = self.receive(event, used);
+        for fill in fills.iter().filter(|f| !f.is_maker) {
+            if let Some(book) = peer.lock_inner().books.get_mut(&fill.symbol) {
+                consume_depth(book, fill.side, fill.quantity);
+            }
+        }
+        fills
+    }
+
+    fn receive(&self, event: &MarketEvent, used: &mut Decimal) -> Vec<PaperFill> {
         let mut st = self.lock_inner();
         let mut new_fills = Vec::new();
 
@@ -441,16 +496,15 @@ impl PaperFillBroker {
                 } else {
                     Side::Sell
                 };
-                let mut used = Decimal::ZERO;
                 for oid in eligible_orders(&st, symbol, *timestamp, Some(maker)) {
                     let fill = if st.orders[&oid].req.order_type == OrderType::Market {
                         try_fill_market_from_book(&mut st, &oid, symbol.as_str(), *timestamp)
                     } else {
-                        try_fill_limit_on_trade(&mut st, &oid, *timestamp, *price, *quantity, used)
+                        try_fill_limit_on_trade(&mut st, &oid, *timestamp, *price, *quantity, *used)
                     };
                     if let Some(f) = fill {
                         if f.is_maker {
-                            used += f.quantity;
+                            *used += f.quantity;
                         }
                         new_fills.push(f);
                     }
@@ -680,7 +734,15 @@ fn try_fill_market_from_book(
         return None;
     };
     let book = st.books.get_mut(sym)?;
-    let levels = match ord.req.side {
+    consume_depth(book, ord.req.side, walked_qty);
+    if walked_qty < rem && ord.req.time_in_force == TimeInForce::Ioc {
+        mark_cancelled(st, oid);
+    }
+    Some(fill)
+}
+
+fn consume_depth(book: &mut OrderBookState, side: Side, walked_qty: Decimal) {
+    let levels = match side {
         Side::Buy => &mut book.asks,
         Side::Sell => &mut book.bids,
     };
@@ -694,10 +756,6 @@ fn try_fill_market_from_book(
         }
     }
     levels.retain(|l| !l.quantity.is_zero());
-    if walked_qty < rem && ord.req.time_in_force == TimeInForce::Ioc {
-        mark_cancelled(st, oid);
-    }
-    Some(fill)
 }
 
 fn try_fill_limit_on_trade(
@@ -1138,5 +1196,63 @@ impl Broker for PaperFillBroker {
                 status: o.status,
             })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod portfolio_tests {
+    use super::*;
+    #[test]
+    fn two_slots_cannot_use_the_same_depth_or_print_twice() {
+        for maker in [true, false] {
+            let brokers = [
+                PaperFillBroker::new("a", 1000.into(), Default::default()),
+                PaperFillBroker::new("b", 1000.into(), Default::default()),
+            ];
+            let now = Utc::now();
+            let sym = Symbol::parse("BTC/GBP").unwrap();
+            let book = MarketEvent::BookSnapshot {
+                symbol: sym.clone(),
+                timestamp: now,
+                bids: vec![BookLevel {
+                    price: 99.into(),
+                    quantity: 2.into(),
+                }],
+                asks: vec![BookLevel {
+                    price: 101.into(),
+                    quantity: 1.into(),
+                }],
+                sequence: 1,
+            };
+            let print = MarketEvent::Trade {
+                symbol: sym,
+                timestamp: now + Duration::seconds(1),
+                price: 100.into(),
+                quantity: 2.into(),
+                is_buyer_maker: true,
+            };
+            for broker in &brokers {
+                broker.on_market_event(&book);
+                let mut order = OrderRequest::market("order", "BTC/GBP", Side::Buy, "1");
+                order.created_at_utc = Some(now);
+                if maker {
+                    order.order_type = OrderType::Limit;
+                    order.limit_price = Some(100.into());
+                    order.time_in_force = TimeInForce::Gtc;
+                }
+                broker.submit(&order).unwrap();
+            }
+            let mut used = Decimal::ZERO;
+            for (i, broker) in brokers.iter().enumerate() {
+                broker.on_portfolio_event(&print, &brokers[1 - i], &mut used);
+            }
+            assert_eq!(
+                brokers
+                    .iter()
+                    .map(|b| b.position_qty("BTC/GBP"))
+                    .sum::<Decimal>(),
+                Decimal::ONE
+            );
+        }
     }
 }

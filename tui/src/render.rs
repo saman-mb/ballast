@@ -374,7 +374,7 @@ fn render_header(
     if let Some(brain) = state.agent_brain() {
         row1.push(Span::raw(" "));
         let (lbl, tone) = if brain.auto_steer_enabled {
-            (" Agent: AUTO ", Tone::Ok)
+            (" Agent: SHADOWS ", Tone::Ok)
         } else {
             (" Agent: ADVISORY ", Tone::Warn)
         };
@@ -600,7 +600,7 @@ fn render_footer(
                 "Click or Up/Down browse | a assign Slot A | b assign Slot B | s/Esc back | h halt | q quit"
             }
             ActiveView::AgentBrain => {
-                "Click/Up/Down decisions | n/p news | e toggle Auto-Steer | g/Esc back | h halt | q quit"
+                "Click/Up/Down decisions | n/p news | e toggle shadows | g/Esc back | h halt | q quit"
             }
         };
         lines.push(Line::from(Span::styled(hint, theme.style(Tone::Muted))));
@@ -898,7 +898,7 @@ fn agent_summary_panel(state: &ViewState, theme: &Theme, width: usize) -> Panel 
     let mut lines = Vec::new();
     if let Some(brain) = state.agent_brain() {
         let (mode_lbl, mode_tone) = if brain.auto_steer_enabled {
-            ("AUTONOMOUS", Tone::Ok)
+            ("SHADOWS", Tone::Ok)
         } else {
             ("ADVISORY", Tone::Warn)
         };
@@ -1108,14 +1108,14 @@ fn render_agent_brain_body(
     let brain = state.agent_brain();
     let auto_enabled = brain.is_some_and(|b| b.auto_steer_enabled);
     let (mode_lbl, mode_tone) = if auto_enabled {
-        (" AUTONOMOUS STEERING: ON ", Tone::Ok)
+        (" PAPER SHADOWS ON ", Tone::Ok)
     } else {
-        (" AUTONOMOUS STEERING: OFF (ADVISORY) ", Tone::Warn)
+        (" PAPER SHADOWS OFF ", Tone::Warn)
     };
     let toggle_lbl = if auto_enabled {
-        " [Pause Auto-Steer] "
+        " [Pause shadows] "
     } else {
-        " [Enable Auto-Steer] "
+        " [Enable shadows] "
     };
     let toggle_w = u16::try_from(toggle_lbl.chars().count()).unwrap_or(0);
     let mut bar_spans = vec![
@@ -1234,6 +1234,21 @@ fn render_agent_brain_body(
     );
 
     let mut dec_lines = Vec::new();
+    if let Some(local) = brain.and_then(|b| b.local_model.as_ref()) {
+        let latency = local
+            .latency_ms
+            .map_or(String::new(), |n| format!(" · {n} ms"));
+        let error = local
+            .error
+            .as_ref()
+            .map_or(String::new(), |e| format!(" · {e}"));
+        let name = local.model.as_deref().unwrap_or("Local classifier");
+        let line = format!(
+            "Current model · {name} · {} · {}{latency}{error}",
+            local.mode, local.action
+        );
+        push_wrapped(&mut dec_lines, &line, rw, Tone::Muted, theme);
+    }
     let selected_dec = brain.and_then(|b| {
         b.recent_decisions
             .get(state.selected_decision_idx)
@@ -1251,9 +1266,18 @@ fn render_agent_brain_body(
         push_wrapped(&mut dec_lines, &dec.summary, rw, Tone::Text, theme);
         dec_lines.push(Line::from(""));
         dec_lines.push(Line::from(Span::styled(
-            "Autonomous Reasoning Trace",
+            "Decision inputs",
             theme.bold(Tone::Accent),
         )));
+        for (cohort, source) in &dec.effective_sources {
+            push_wrapped(
+                &mut dec_lines,
+                &format!("{cohort} shadow · {source}"),
+                rw,
+                Tone::Muted,
+                theme,
+            );
+        }
         for step in &dec.reasoning_steps {
             push_wrapped(&mut dec_lines, step, rw, Tone::Text, theme);
         }

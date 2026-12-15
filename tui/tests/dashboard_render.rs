@@ -559,6 +559,7 @@ fn fullscreen_chart_agent_brain_and_mouse_clicks_work_end_to_end() {
           ],
           "agent_brain": {
             "auto_steer_enabled": true,
+            "local_model": {"mode":"local", "model":"offline-pilot", "action":"neutral", "latency_ms":72},
             "analyst_mode": "Built-in Market & News Analyst",
             "updated_at_utc": "2026-12-15T14:00:00Z",
             "fear_greed": {"value": 24, "classification": "Extreme Fear", "updated_utc": "1797292800"},
@@ -653,7 +654,9 @@ fn fullscreen_chart_agent_brain_and_mouse_clicks_work_end_to_end() {
         "{agent_screen}"
     );
     assert!(
-        agent_screen.contains("Autonomous Reasoning Trace"),
+        agent_screen.contains("SHADOWS ON")
+            && agent_screen.contains("offline-pilot")
+            && agent_screen.contains("72 ms"),
         "{agent_screen}"
     );
     assert!(agent_screen.contains("Extreme Fear"), "{agent_screen}");

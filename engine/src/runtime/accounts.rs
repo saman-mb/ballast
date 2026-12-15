@@ -21,7 +21,34 @@ pub(super) const PAIRS: [(&str, [&str; 2]); 6] = [
     ("local_model", ["local_model_a", "local_model_b"]),
 ];
 
+#[derive(Default, Clone, Copy)]
+pub(super) struct Coverage {
+    pub active: chrono::Duration,
+    pub stale: chrono::Duration,
+}
+
+impl Coverage {
+    fn accrue(&mut self, start: UtcTimestamp, end: UtcTimestamp, enabled: bool, stale: bool) {
+        if !enabled || end <= start {
+            return;
+        }
+        self.active += end - start;
+        if stale {
+            self.stale += end - start;
+        }
+    }
+}
+
+pub(super) fn accrue(pairs: &mut [Pair], start: UtcTimestamp, end: UtcTimestamp, stale: bool) {
+    for pair in pairs {
+        for slot in &mut pair.slots {
+            slot.coverage.accrue(start, end, pair.enabled, stale);
+        }
+    }
+}
+
 pub(super) struct Slot {
+    pub coverage: Coverage,
     pub id: &'static str,
     pub active: String,
     pub requested: String,
@@ -188,10 +215,12 @@ impl Slot {
     pub fn settle(
         &mut self,
         ev: &MarketEvent,
+        peer: &PaperFillBroker,
+        used: &mut Decimal,
         l: &PaperLedger,
         audit: &mut MemoryAuditLog,
     ) -> Result<bool, String> {
-        let fills = self.broker.on_market_event(ev);
+        let fills = self.broker.on_portfolio_event(ev, peer, used);
         for fill in &fills {
             tracing::info!(trace_id=%uuid::Uuid::new_v4(),account=self.id,fill_id=%fill.fill_id,"paper fill");
             if !l.record_fill_idempotent(self.id, fill, audit).map_err(db)? {
@@ -251,16 +280,10 @@ pub(super) fn targets(
     name: &str,
     now: UtcTimestamp,
 ) -> [String; 2] {
-    let mut target = ["paused".to_string(), "paused".to_string()];
-    for r in &decision.recommendations {
-        if r.is_active(now) {
-            target = [r.slot_a.clone(), r.slot_b.clone()];
-        }
-        if r.cohort == name {
-            return target;
-        }
-    }
-    ["paused".into(), "paused".into()]
+    decision.effective(name, now).map_or_else(
+        || ["paused".into(), "paused".into()],
+        |r| [r.slot_a.clone(), r.slot_b.clone()],
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -418,8 +441,28 @@ pub(super) fn recover_pairs(
             }
             strategy.rehydrate_symbol_states(states.into_iter().collect());
             strategy.seed_seq(rec.next_seq);
-            let local = KillSwitch::clear("paper comparison").map_err(db)?;
+            let local = if name != "control"
+                && (risk.manual_or_error_halted
+                    || (risk.current_utc_date == today && risk.daily_loss_halted))
+            {
+                KillSwitch::engage("restored shadow halt").map_err(db)?
+            } else {
+                KillSwitch::clear("paper comparison").map_err(db)?
+            };
+            let prior = l.load_daily_stats(id, 1).map_err(db)?;
+            let coverage =
+                prior
+                    .last()
+                    .filter(|d| d.utc_date == today)
+                    .map_or_else(Coverage::default, |d| Coverage {
+                        active: chrono::Duration::seconds(d.uptime_seconds.min(86400) as i64),
+                        stale: chrono::Duration::seconds(d.stale_feed_seconds.min(86400) as i64),
+                    });
+            if cfg.ws_url_override.is_none() {
+                broker.expire_entries(Utc::now());
+            }
             let mut slot = Slot {
+                coverage,
                 id,
                 active: active.into(),
                 requested: requested.into(),
@@ -451,4 +494,56 @@ pub(super) fn recover_pairs(
     }
     tx.commit().map_err(db)?;
     Ok((pairs, rec.kill_switch))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn midnight_preserves_fractional_seconds_and_disabled_time_is_excluded() {
+        let midnight = "2026-12-15T00:00:00Z".parse::<UtcTimestamp>().unwrap();
+        let end = midnight + chrono::Duration::days(1);
+        let mut stats = Coverage::default();
+        let first = midnight + chrono::Duration::milliseconds(800);
+        stats.accrue(midnight, first, true, true);
+        stats.accrue(first, end, true, false);
+        assert_eq!(stats.active.num_seconds(), 86400);
+        let late = end - chrono::Duration::seconds(60);
+        let mut shadow = Coverage::default();
+        shadow.accrue(midnight, late, false, false);
+        shadow.accrue(late, end, true, true);
+        assert_eq!(shadow.active.num_seconds(), 60);
+        assert_eq!(shadow.stale.num_seconds(), 60);
+    }
+
+    #[test]
+    fn model_requires_a_fresh_response_to_inherit_an_earlier_layer() {
+        let now = Utc::now();
+        let expiry = now + chrono::Duration::seconds(55);
+        let mut record = AgentDecisionRecord::default();
+        for cohort in ["regime", "news", "macro", "local_model"] {
+            record
+                .recommendations
+                .push(crate::agent_brain::ShadowRecommendation {
+                    cohort: cohort.into(),
+                    slot_a: "a".into(),
+                    slot_b: "b".into(),
+                    enabled: cohort == "regime",
+                    decided_at_utc: now,
+                    expires_at_utc: expiry,
+                    reason: String::new(),
+                    provenance: vec![],
+                });
+        }
+        assert_eq!(targets(&record, "news", now), ["a", "b"]);
+        assert_eq!(targets(&record, "local_model", now), ["paused", "paused"]);
+        record.local_model.mode = "local".into();
+        record.local_model.completed_at_utc = Some(now);
+        record.local_model.expires_at_utc = Some(now + chrono::Duration::seconds(20));
+        assert_eq!(targets(&record, "local_model", now), ["a", "b"]);
+        assert_eq!(
+            targets(&record, "local_model", now + chrono::Duration::seconds(21)),
+            ["paused", "paused"]
+        );
+    }
 }

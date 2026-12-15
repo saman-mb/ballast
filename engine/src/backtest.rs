@@ -412,6 +412,7 @@ pub fn run_deterministic_replay_with_audit(
         {
             rm.record_success();
         }
+        broker.expire_entries(at);
         let fills = broker.on_market_event(ev);
         cancel_replay(&broker, strategy);
         for f in fills {

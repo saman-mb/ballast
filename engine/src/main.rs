@@ -86,7 +86,7 @@ enum Command {
     },
     /// List all built-in strategies in the strategy library.
     Strategies,
-    /// Assign a strategy from the library to an account slot (hot-swaps live).
+    /// Choose a paper strategy. Existing inventory keeps its original exit policy.
     SetStrategy {
         #[arg(long, default_value = "data/ballast.sqlite")]
         db: PathBuf,
@@ -95,7 +95,7 @@ enum Command {
         #[arg(long)]
         strategy: String,
     },
-    /// Enable or disable autonomous agent strategy steering.
+    /// Enable or disable paper shadow comparisons. Controls remain operator-managed.
     SetAutonomy {
         #[arg(long, default_value = "data/ballast.sqlite")]
         db: PathBuf,

@@ -313,6 +313,8 @@ pub struct FearGreedView {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct AgentDecisionView {
     #[serde(default)]
+    pub effective_sources: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
     pub timestamp_utc: String,
     #[serde(default)]
     pub source: String,
@@ -335,7 +337,17 @@ pub struct AgentDecisionView {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct LocalModelView {
+    pub mode: String,
+    pub model: Option<String>,
+    pub action: String,
+    pub latency_ms: Option<u64>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct AgentBrainView {
+    pub local_model: Option<LocalModelView>,
     #[serde(default)]
     pub auto_steer_enabled: bool,
     #[serde(default)]

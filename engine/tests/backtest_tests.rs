@@ -515,10 +515,8 @@ fn replay_cost_gate_prices_taker_fees_slippage_and_adverse_selection() {
     let legacy_entry = rows_legacy
         .first()
         .expect("the wide-channel breakout emits an intent");
-    // 181 bps (the 4-bar fast channel) clears the legacy 125 bps gate, so the
-    // entry is accepted and no further intents are emitted in that run.
-    assert!(legacy_entry.snapshot.expected_move_bps >= 180);
-    assert!(legacy_entry.accepted, "legacy placeholder clears 181 bps");
+    assert_eq!(legacy_entry.snapshot.expected_move_bps, 306);
+    assert!(legacy_entry.accepted);
 
     let retail = VenueFeeSchedule {
         maker_bps: Decimal::new(40, 0),
@@ -532,12 +530,12 @@ fn replay_cost_gate_prices_taker_fees_slippage_and_adverse_selection() {
         .iter()
         .find(|r| r.snapshot.expected_move_bps >= 300)
         .expect("the 10-bar breakout still emits an intent");
-    assert!((300..450).contains(&retail_entry.snapshot.expected_move_bps));
+    assert_eq!(retail_entry.snapshot.expected_move_bps, 306);
     // 2 * (80 taker + 5 slippage + 5 adverse selection) = 180 bps.
     assert_eq!(retail_entry.snapshot.round_trip_cost_bps, 180);
     assert!(
         !retail_entry.accepted,
-        "303 bps must not clear 2.5 x 180 bps retail round trip"
+        "306 bps must not clear 2.5 x 180 bps retail round trip"
     );
 }
 
@@ -656,6 +654,7 @@ fn multi_year_locked_out_of_sample_reports_trade_and_risk_kpis() {
     let fx = load_gbp_fx_yaml(Path::new("../config/fx.example.yaml")).unwrap();
     let candidates = multi_year_candidates();
 
+    let mut weeks = std::collections::BTreeMap::<chrono::NaiveDate, (usize, Decimal)>::new();
     let mut total_locked_trades = 0usize;
     let mut total_locked_round_trips = 0usize;
     for (instrument, start_price, seed) in MULTI_YEAR_INSTRUMENTS {
@@ -732,6 +731,17 @@ fn multi_year_locked_out_of_sample_reports_trade_and_risk_kpis() {
             assert!(double_tier.kpis.total_fees_gbp > base_tier.kpis.total_fees_gbp);
         }
 
+        // Each instrument runs independently. Add changes in marked equity,
+        // including unrealized PnL, rather than pooling order budgets.
+        let mut prior = Decimal::from(1000);
+        for (day, equity) in &locked.day_end_equity_gbp {
+            use chrono::Datelike;
+            let monday = *day - Duration::days(day.weekday().num_days_from_monday().into());
+            let (count, net) = weeks.entry(monday).or_default();
+            *count += 1;
+            *net += *equity - prior;
+            prior = *equity;
+        }
         total_locked_trades += locked.total_fills;
         total_locked_round_trips += locked.trades.round_trips;
 
@@ -751,6 +761,24 @@ fn multi_year_locked_out_of_sample_reports_trade_and_risk_kpis() {
         assert_eq!(repeat.train_kpis, result.train_kpis);
         assert_eq!(&repeat.locked_out_of_sample_kpis, locked);
     }
+    let full: Vec<_> = weeks
+        .values()
+        .filter(|(n, _)| *n == 7 * MULTI_YEAR_INSTRUMENTS.len())
+        .map(|(_, net)| *net)
+        .collect();
+    assert_eq!(full.len(), 25);
+    let green = full
+        .iter()
+        .filter(|v| v.is_sign_positive() && !v.is_zero())
+        .count();
+    let flat = full.iter().filter(|v| v.is_zero()).count();
+    eprintln!(
+        "full UTC weeks={} green={green} red={} flat={flat} net={} worst={}",
+        full.len(),
+        full.len() - green - flat,
+        full.iter().sum::<Decimal>().round_dp(4),
+        full.iter().min().unwrap().round_dp(4)
+    );
     eprintln!(
         "locked OOS totals: fills={total_locked_trades} round_trips={total_locked_round_trips}"
     );

@@ -1093,6 +1093,15 @@ async fn scale_up_above_strategy_intent_is_rejected_with_no_shadow_order() {
     );
     run_fixture(&db, agent, None, ws).await;
     assert_shadow_flat_and_control_trading(&db, &hits).await;
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let usage: i64 = conn
+        .query_row(
+            "SELECT SUM(prompt_tokens + completion_tokens) FROM api_costs",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(usage, hits.load(Ordering::SeqCst) as i64 * 150);
 }
 
 #[tokio::test]

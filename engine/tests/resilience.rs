@@ -129,3 +129,24 @@ fn minute_rewind_cannot_reopen_the_budget() {
     assert!(rm.check_new_entry(snap, 19).is_err());
     assert_eq!(rm.last_order_minute, 20);
 }
+
+#[test]
+fn expiry_drops_only_old_bids_even_after_a_restart() {
+    use ballast_engine::broker::{Broker, OrderRequest, OrderType, TimeInForce};
+    use ballast_engine::paper_broker::PaperFillBroker;
+    let broker = PaperFillBroker::new("fixture", 1000.into(), Default::default());
+    let now = Utc::now();
+    for (name, age) in [("old", 300), ("new", 1)] {
+        let mut bid = OrderRequest::market(name, "BTC/GBP", Side::Buy, "1");
+        bid.time_in_force = TimeInForce::Gtc;
+        bid.created_at_utc = Some(now - Duration::seconds(age));
+        bid.order_type = OrderType::Limit;
+        bid.limit_price = Some(100.into());
+        broker.submit(&bid).unwrap();
+    }
+    broker.expire_entries(now);
+    let open = broker.open_orders().unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].client_order_id, "new");
+    assert_eq!(broker.take_cancelled_orders()[0].client_order_id, "old");
+}

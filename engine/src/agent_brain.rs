@@ -67,8 +67,46 @@ pub struct AgentDecisionRecord {
     pub action_taken: String,
     pub expires_at_utc: DateTime<Utc>,
     pub recommendations: Vec<ShadowRecommendation>,
+    pub effective_sources: std::collections::BTreeMap<String, String>,
     pub features: ContextFeatures,
     pub local_model: ModelStatus,
+}
+
+impl AgentDecisionRecord {
+    /// Comparisons add one input at a time. An uncalibrated or unavailable
+    /// classifier cannot inherit a strategy and appear to have acted.
+    pub(crate) fn effective(
+        &self,
+        name: &str,
+        now: DateTime<Utc>,
+    ) -> Option<&ShadowRecommendation> {
+        let mut previous = None;
+        if name == "local_model" {
+            let status = &self.local_model;
+            if status.mode != "local"
+                || status.error.is_some()
+                || status.expires_at_utc.is_none_or(|t| now >= t)
+                || status.completed_at_utc.is_none_or(|t| t > now)
+            {
+                return None;
+            }
+        }
+        for r in &self.recommendations {
+            if r.is_active(now) {
+                previous = Some(r);
+            }
+            if r.cohort == name {
+                if name == "local_model"
+                    && !r.is_active(now)
+                    && self.local_model.action != Action::Neutral
+                {
+                    return None;
+                }
+                return previous;
+            }
+        }
+        None
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -354,7 +392,7 @@ impl AgentBrain {
         }
         let action = self.gate(&mut recommendations, now);
         let (rec_a, rec_b) = regime.unwrap_or((active_a, active_b));
-        let record = AgentDecisionRecord {
+        let mut record = AgentDecisionRecord {
             timestamp_utc: now_utc,
             source: self.analyst_mode.clone(),
             market_bias: self.news_bias(),
@@ -377,9 +415,17 @@ impl AgentBrain {
                 .min()
                 .unwrap_or(deadline),
             recommendations,
+            effective_sources: Default::default(),
             features,
             local_model: self.model_status.clone(),
         };
+        for name in ["regime", "news", "macro", "local_model"] {
+            let effective = record
+                .effective(name, now)
+                .map_or("paused", |r| r.cohort.as_str())
+                .to_owned();
+            record.effective_sources.insert(name.into(), effective);
+        }
         if monotonic {
             self.record(record.clone());
         }

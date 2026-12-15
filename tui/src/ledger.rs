@@ -742,7 +742,7 @@ mod tests {
         let version: u32 = verify
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
         let accounts: i64 = verify
             .query_row("SELECT COUNT(*) FROM paper_accounts", [], |row| row.get(0))
             .unwrap();

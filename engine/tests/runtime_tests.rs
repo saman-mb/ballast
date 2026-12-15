@@ -1472,13 +1472,15 @@ async fn daemon_restart_rehydrates_persisted_strategy_order_and_risk_state_mid_p
         let (mut sink, mut read) = ws.split();
         let reader = tokio::spawn(async move { while let Some(Ok(_)) = read.next().await {} });
 
+        // Align the dip and the last H1 close. A working bid now expires after five minutes.
+        let eth_base = base + ChronoDur::minutes(1130);
         let _ = sink
             .send(Message::Text(
-                book_frame("ETH/GBP", base, "49950", "50050", "5", 1).into(),
+                book_frame("ETH/GBP", eth_base, "49950", "50050", "5", 1).into(),
             ))
             .await;
         for i in 0..25i64 {
-            let t_open = base + ChronoDur::minutes(i * 5);
+            let t_open = eth_base + ChronoDur::minutes(i * 5);
             let _ = sink
                 .send(Message::Text(
                     candle_frame(
@@ -1496,7 +1498,7 @@ async fn daemon_restart_rehydrates_persisted_strategy_order_and_risk_state_mid_p
                 .await;
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        let t_dip = base + ChronoDur::minutes(125);
+        let t_dip = eth_base + ChronoDur::minutes(125);
         sink.send(Message::Text(
             book_frame(
                 "ETH/GBP",
@@ -1689,7 +1691,9 @@ async fn daemon_restart_rehydrates_persisted_strategy_order_and_risk_state_mid_p
         let (mut sink, mut read) = ws.split();
         let reader = tokio::spawn(async move { while let Some(Ok(_)) = read.next().await {} });
 
-        let t_base = base + ChronoDur::hours(21) + ChronoDur::minutes(1);
+        // Replay the same recent M5 history during recovery. The print arrives
+        // 70 seconds after the original submission, within the bid lifetime.
+        let t_base = base + ChronoDur::minutes(1131);
         let _ = sink
             .send(Message::Text(
                 book_frame("ETH/GBP", t_base, "49950", "50050", "100", 3).into(),

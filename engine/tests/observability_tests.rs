@@ -109,11 +109,13 @@ fn health_state_reports_optional_regimes_and_feed_latency_defaulting_to_empty_an
     assert_eq!(v["feed_latency_ms"], 42);
 
     // New fields remain present alongside halt/stale/stuck fields.
+    health.set_open_positions(2);
     health.set_kill_switch(true, "drawdown halt");
     let v: serde_json::Value = serde_json::from_str(&health.render_body()).unwrap();
     assert_eq!(v["status"], "halt");
     assert_eq!(v["reason"], "drawdown halt");
     assert_eq!(v["kill_switch_engaged"], true);
+    assert_eq!(v["open_positions"], 2);
     assert_eq!(v["regimes"]["BTC/GBP"], "trend");
     assert_eq!(v["feed_latency_ms"], 42);
 }

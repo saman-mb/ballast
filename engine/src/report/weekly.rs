@@ -12,6 +12,7 @@ pub struct WeeklyReport {
     pub accounts: BTreeMap<String, Summary>,
     pub cohorts: BTreeMap<String, Summary>,
     pub comparisons: BTreeMap<String, Comparison>,
+    pub layer_comparisons: BTreeMap<String, Comparison>,
 }
 
 #[derive(Default, Serialize)]
@@ -169,6 +170,21 @@ pub fn weekly_report(
                         .comparisons
                         .insert(name.into(), compare(control, base, candidate));
                 }
+            }
+        }
+    }
+    if account.is_none() {
+        for (layer, prior) in [
+            ("regime", "control"),
+            ("news", "regime"),
+            ("macro", "news"),
+            ("local_model", "macro"),
+        ] {
+            if let (Some(base), Some(next)) = (report.cohorts.get(prior), report.cohorts.get(layer))
+            {
+                report
+                    .layer_comparisons
+                    .insert(layer.into(), compare(prior, base, next));
             }
         }
     }

@@ -13,6 +13,7 @@ pub(super) struct Pending {
     submitted: Instant,
     intent: Intent,
     snapshot: FeatureSnapshotV1,
+    usage: Option<crate::agent_client::TokenUsage>,
     result: Result<MetaFilterEvaluation, String>,
 }
 
@@ -141,6 +142,7 @@ impl Execution<'_> {
 
     pub fn bar(
         &mut self,
+        decision_time: UtcTimestamp,
         pairs: &mut [Pair],
         bar: &Bar,
         spool: Option<&SpoolQueue>,
@@ -168,6 +170,8 @@ impl Execution<'_> {
                     .strategy
                     .on_closed_candle(candle, bar.regime, pos, equity);
                 if let Some(mut intent) = candidate {
+                    // Creation and risk use receipt time. Evidence keeps the original bar close.
+                    intent.candle_close_utc = decision_time;
                     if intent.kind != IntentKind::EnterLong {
                         self.order(slot, &intent, candle.close, gross, None)?;
                     } else if pair.name == "meta" || slot.active != slot.requested || !pair.enabled
@@ -198,7 +202,7 @@ impl Execution<'_> {
                         intent.intent_id = format!("{}-{}", slot.id, intent.intent_id);
                         if !self.m.fresh(
                             sym,
-                            candle.close_time,
+                            decision_time,
                             slot.risk.controls.stale_feed_halt_seconds,
                         ) || !bar.regime.allows_new_entries()
                         {
@@ -266,11 +270,10 @@ impl Execution<'_> {
                                         let trace_id = self.trace_id.to_owned();
                                         let submitted = Instant::now();
                                         jobs.spawn(async move {
-                                            let result = client
-                                                .evaluate_with_usage(&snapshot)
-                                                .await
-                                                .map_err(|_| "unavailable".to_owned());
+                                            let (usage, result) =
+                                                client.metered_request(&snapshot).await;
                                             Pending {
+                                                usage,
                                                 slot: i,
                                                 trace_id,
                                                 generation,
@@ -301,6 +304,7 @@ impl Execution<'_> {
         day: chrono::NaiveDate,
         at: UtcTimestamp,
     ) -> Result<(), String> {
+        job.record_cost(self.l, agent, unit_cost, day)?;
         let gross = pair.gross(self.m, self.fx);
         let brokers = [pair.slots[0].broker.clone(), pair.slots[1].broker.clone()];
         let slot = &mut pair.slots[job.slot];
@@ -309,16 +313,6 @@ impl Execution<'_> {
         let sym = &symbol;
         let result = match job.result {
             Ok(eval) => {
-                self.l
-                    .record_api_cost(
-                        slot.id,
-                        day,
-                        &agent.api_cost_label,
-                        eval.usage.prompt_tokens,
-                        eval.usage.completion_tokens,
-                        estimate_api_cost_gbp(eval.usage, unit_cost),
-                    )
-                    .map_err(db)?;
                 let qty = filtered_quantity(intent.quantity, &eval.response);
                 match qty {
                     Ok(Some(q))
@@ -391,6 +385,27 @@ impl Execution<'_> {
     }
 }
 impl Pending {
+    pub fn record_cost(
+        &self,
+        l: &PaperLedger,
+        agent: &AgentConfig,
+        unit_cost: Decimal,
+        day: chrono::NaiveDate,
+    ) -> Result<(), String> {
+        if let Some(usage) = self.usage {
+            l.record_api_cost(
+                PAIRS[1].1[self.slot],
+                day,
+                &agent.api_cost_label,
+                usage.prompt_tokens,
+                usage.completion_tokens,
+                estimate_api_cost_gbp(usage, unit_cost),
+            )
+            .map_err(db)?;
+        }
+        Ok(())
+    }
+
     pub fn abandon(&self, l: &PaperLedger) -> Result<(), String> {
         l.record_intent_rejection(
             PAIRS[1].1[self.slot],

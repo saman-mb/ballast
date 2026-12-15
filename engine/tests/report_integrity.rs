@@ -321,7 +321,18 @@ fn cohort_comparisons_match_both_accounts_on_complete_calendar_weeks() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("cohorts.sqlite");
     let ledger = PaperLedger::open(&path).unwrap();
-    for account in ["strategy_a", "strategy_b", "news_a", "news_b"] {
+    for account in [
+        "strategy_a",
+        "strategy_b",
+        "news_a",
+        "news_b",
+        "regime_a",
+        "regime_b",
+        "macro_a",
+        "macro_b",
+        "local_model_a",
+        "local_model_b",
+    ] {
         let mut equity = 100;
         for i in 0..14 {
             if account == "news_b" && i == 0 {
@@ -372,6 +383,19 @@ fn cohort_comparisons_match_both_accounts_on_complete_calendar_weeks() {
     assert_eq!(report["comparisons"]["news"]["delta_after_costs_gbp"], "28");
     assert_eq!(report["comparisons"]["news_a"]["matched_weeks"], 2);
     assert_eq!(report["comparisons"]["news_b"]["matched_weeks"], 1);
+    assert_eq!(report["layer_comparisons"]["news"]["matched_weeks"], 1);
+    assert_eq!(
+        report["layer_comparisons"]["local_model"]["control"],
+        "macro"
+    );
+    assert_eq!(
+        report["layer_comparisons"]["local_model"]["matched_weeks"],
+        2
+    );
+    assert_eq!(
+        report["layer_comparisons"]["local_model"]["delta_after_costs_gbp"],
+        "0"
+    );
 }
 
 #[test]
