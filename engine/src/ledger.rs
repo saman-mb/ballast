@@ -112,7 +112,9 @@ impl PaperLedger {
     }
 
     fn init_conn(conn: Connection) -> Result<Self, LedgerError> {
-        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
+        conn.execute_batch(
+            "PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;",
+        )?;
         let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version > CURRENT_SCHEMA_VERSION {
             return Err(LedgerError::UnsupportedSchemaVersion(version));
@@ -135,6 +137,8 @@ impl PaperLedger {
             }
             if version <= 5 {
                 migrate_v5_to_v6(&conn)?;
+            }
+            if version <= 6 {
                 migrate_v6_to_v7(&conn)?;
             }
         }
@@ -162,7 +166,7 @@ impl PaperLedger {
     /// WAL setup, and no writes to the database file.
     pub fn open_read_only(path: &Path) -> Result<Self, LedgerError> {
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        conn.execute_batch("PRAGMA query_only = ON;")?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA query_only = ON;")?;
         let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version > CURRENT_SCHEMA_VERSION {
             return Err(LedgerError::UnsupportedSchemaVersion(version));
@@ -219,6 +223,27 @@ impl PaperLedger {
             engaged: ks.is_engaged(),
             reason: ks.reason().to_owned(),
         });
+        Ok(())
+    }
+
+    pub fn latest_kill_switch(&self) -> Result<KillSwitch, LedgerError> {
+        let (engaged, reason): (i32, String) = self.conn.query_row(
+            "SELECT engaged, reason FROM kill_switch_events ORDER BY rowid DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(if engaged != 0 {
+            KillSwitch::engage(reason).unwrap_or_else(|_| KillSwitch::engaged_by_default())
+        } else {
+            KillSwitch::clear(reason).unwrap_or_else(|_| KillSwitch::engaged_by_default())
+        })
+    }
+
+    pub fn clear_error_halts(&self) -> Result<(), LedgerError> {
+        self.conn.execute(
+            "UPDATE risk_state SET manual_or_error_halted = 0, error_streak = 0, stale_feed_halted = 0",
+            [],
+        )?;
         Ok(())
     }
 
@@ -358,6 +383,23 @@ impl PaperLedger {
         let lp_str = limit_price.map(|p| p.to_string());
 
         let tx = self.conn.unchecked_transaction()?;
+        let existing: Option<(String, String)> = tx
+            .query_row(
+                "SELECT order_id, account_id FROM paper_open_orders WHERE client_order_id = ?1",
+                params![client_order_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((existing_oid, existing_acct)) = existing {
+            if existing_oid != order_id || existing_acct != account_id {
+                return Err(LedgerError::Sqlite(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE),
+                    Some(format!(
+                        "client_order_id {client_order_id} already belongs to order {existing_oid} ({existing_acct})"
+                    )),
+                )));
+            }
+        }
         tx.execute(
             "INSERT OR IGNORE INTO signals (signal_id, received_at_utc, source, venue, symbol, base_asset, quote_asset, side, intent, confidence, horizon, rationale, raw_json)
              VALUES (?1, ?2, 'strategy', 'paper', ?3, ?4, ?5, ?6, 'enter', '1.0', 'intraday', 'deterministic', '{}')",
@@ -1343,10 +1385,16 @@ impl PaperLedger {
         let order_count: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM orders", [], |r| r.get(0))?;
-        let mut max_parsed: u64 = 0;
-        let mut id_stmt = self
+        let signal_count: i64 = self
             .conn
-            .prepare("SELECT order_id FROM orders UNION ALL SELECT fill_id FROM fills")?;
+            .query_row("SELECT COUNT(*) FROM signals", [], |r| r.get(0))?;
+        let mut max_parsed: u64 = 0;
+        let mut id_stmt = self.conn.prepare(
+            "SELECT order_id FROM orders
+             UNION ALL SELECT fill_id FROM fills
+             UNION ALL SELECT signal_id FROM signals
+             UNION ALL SELECT client_order_id FROM paper_open_orders",
+        )?;
         let ids = id_stmt
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1355,7 +1403,7 @@ impl PaperLedger {
                 max_parsed = max_parsed.max(seq_num);
             }
         }
-        let next_seq = max_parsed.max((order_count + fill_count).max(0) as u64) + 1;
+        let next_seq = max_parsed.max((order_count + fill_count + signal_count).max(0) as u64) + 1;
 
         Ok(RecoveredState {
             kill_switch,
@@ -1410,8 +1458,6 @@ fn migrate_v5_to_v6(conn: &Connection) -> Result<(), LedgerError> {
 fn migrate_v6_to_v7(conn: &Connection) -> Result<(), LedgerError> {
     conn.execute_batch(
         "
-        PRAGMA user_version = 7;
-
         CREATE TABLE IF NOT EXISTS drift_samples (
           sample_id TEXT PRIMARY KEY,
           recorded_at_utc TEXT NOT NULL,
@@ -1433,6 +1479,8 @@ fn migrate_v6_to_v7(conn: &Connection) -> Result<(), LedgerError> {
           breached INTEGER NOT NULL CHECK (breached IN (0, 1))
         );
         CREATE INDEX IF NOT EXISTS idx_drift_samples_venue_date ON drift_samples (venue, utc_date);
+
+        PRAGMA user_version = 7;
         ",
     )?;
     Ok(())

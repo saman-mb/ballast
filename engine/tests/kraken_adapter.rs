@@ -335,3 +335,116 @@ async fn kraken_require_book_resync_drops_deltas_after_checksum_desync_until_sna
         "deltas before the post-desync snapshot must be dropped"
     );
 }
+
+#[test]
+fn kraken_ws_v2_subscriptions_use_btc_and_surface_errors_and_numeric_book_and_ohlc_rollover() {
+    let adapter = KrakenAdapter::new(KrakenBookDepth::D10);
+
+    // 1. WS v2 subscribe_messages must send BTC/GBP and BTC/USD (not XBT/...).
+    let subs = adapter
+        .subscribe_messages(
+            &[
+                Symbol::parse("BTC/GBP").unwrap(),
+                Symbol::parse("BTC/USD").unwrap(),
+            ],
+            &[CandleInterval::M5, CandleInterval::H1],
+        )
+        .unwrap();
+    assert!(subs.iter().all(|m| !m.contains("XBT")));
+    assert!(subs.iter().any(|m| m.contains("BTC/GBP")));
+    assert!(subs.iter().any(|m| m.contains("BTC/USD")));
+    let ohlc_subs: Vec<&String> = subs
+        .iter()
+        .filter(|m| m.contains(r#""channel":"ohlc""#))
+        .collect();
+    assert_eq!(
+        ohlc_subs.len(),
+        1,
+        "Kraken allows one ohlc interval per symbol"
+    );
+    assert!(ohlc_subs[0].contains(r#""interval":5"#));
+
+    // 2. Subscribe rejection error envelope must surface as AdapterError::Transient.
+    let err = adapter
+        .parse_ws_message(
+            r#"{"method":"subscribe","success":false,"error":"Currency pair not supported"}"#,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, AdapterError::Transient(msg) if msg.contains("Currency pair not supported"))
+    );
+
+    // 3. Real Kraken WS v2 unquoted numeric book JSON with trailing zeros + scientific notation.
+    let c_snap = kraken_checksum_for(&[("95001.00", "0.10000")], &[("95000.00", "0.00001")]);
+    let snap = format!(
+        r#"{{"channel":"book","type":"snapshot","data":[{{"symbol":"BTC/GBP","bids":[{{"price":95000.00,"qty":1e-5}}],"asks":[{{"price":95001.00,"qty":0.10000}}],"checksum":{c_snap},"timestamp":"2026-12-12T18:00:00Z"}}]}}"#
+    );
+    let snap_events = adapter.parse_ws_message(&snap).unwrap();
+    assert!(matches!(
+        &snap_events[0],
+        MarketEvent::BookSnapshot { symbol, .. } if symbol.as_str() == "BTC/GBP"
+    ));
+
+    let c_delta = kraken_checksum_for(&[("95001.00", "0.20000")], &[("95000.00", "0.00001")]);
+    let delta = format!(
+        r#"{{"channel":"book","type":"update","data":[{{"symbol":"BTC/GBP","bids":[],"asks":[{{"price":95001.00,"qty":0.20000}}],"checksum":{c_delta},"timestamp":"2026-12-12T18:00:01Z"}}]}}"#
+    );
+    assert!(adapter.parse_ws_message(&delta).is_ok());
+
+    // 4. Real Kraken WS v2 OHLC without "closed" or "timestamp" emits closed: true on rollover.
+    let bar1_a = r#"{"channel":"ohlc","type":"update","data":[{"symbol":"BTC/GBP","interval":5,"interval_begin":"2026-12-12T18:00:00Z","open":95000,"high":95100,"low":94900,"close":95050,"volume":1.5}]}"#;
+    let bar1_b = r#"{"channel":"ohlc","type":"update","data":[{"symbol":"BTC/GBP","interval":5,"interval_begin":"2026-12-12T18:00:00Z","open":95000,"high":95120,"low":94900,"close":95080,"volume":2.0}]}"#;
+    let bar2 = r#"{"channel":"ohlc","type":"update","data":[{"symbol":"BTC/GBP","interval":5,"interval_begin":"2026-12-12T18:05:00Z","open":95080,"high":95090,"low":95070,"close":95085,"volume":0.5}]}"#;
+
+    let ev1 = adapter.parse_ws_message(bar1_a).unwrap();
+    assert_eq!(ev1.len(), 1);
+    assert!(matches!(ev1[0], MarketEvent::Candle { closed: false, .. }));
+
+    let ev1b = adapter.parse_ws_message(bar1_b).unwrap();
+    assert_eq!(ev1b.len(), 1);
+    assert!(matches!(ev1b[0], MarketEvent::Candle { closed: false, .. }));
+
+    let ev2 = adapter.parse_ws_message(bar2).unwrap();
+    assert_eq!(ev2.len(), 2);
+    assert!(matches!(
+        ev2[0],
+        MarketEvent::Candle {
+            closed: true,
+            close,
+            ..
+        } if close == Decimal::from_str("95080").unwrap()
+    ));
+    assert!(matches!(ev2[1], MarketEvent::Candle { closed: false, .. }));
+
+    // 5. Out-of-order older OHLC update must not overwrite pending or cause a second close.
+    let stale_bar1 = r#"{"channel":"ohlc","type":"update","data":[{"symbol":"BTC/GBP","interval":5,"interval_begin":"2026-12-12T18:00:00Z","open":95000,"high":95000,"low":95000,"close":95000,"volume":1.0}]}"#;
+    assert!(adapter.parse_ws_message(stale_bar1).unwrap().is_empty());
+
+    // An older non-closed update against a newer pending bar (18:05 vs 18:10) is ignored.
+    let bar3 = r#"{"channel":"ohlc","type":"update","data":[{"symbol":"BTC/GBP","interval":5,"interval_begin":"2026-12-12T18:10:00Z","open":95085,"high":95100,"low":95080,"close":95095,"volume":0.8}]}"#;
+    assert_eq!(adapter.parse_ws_message(bar3).unwrap().len(), 2);
+    let stale_bar2 = r#"{"channel":"ohlc","type":"update","data":[{"symbol":"BTC/GBP","interval":5,"interval_begin":"2026-12-12T18:05:00Z","open":95080,"high":95090,"low":95070,"close":95081,"volume":0.5}]}"#;
+    assert!(adapter.parse_ws_message(stale_bar2).unwrap().is_empty());
+
+    // An older explicit close must not wipe the newer 18:10 pending bar.
+    let stale_explicit_close = r#"{"channel":"ohlc","type":"update","data":[{"symbol":"BTC/GBP","interval":5,"interval_begin":"2026-12-12T18:05:00Z","open":95080,"high":95090,"low":95070,"close":95081,"volume":0.5,"closed":true}]}"#;
+    assert!(adapter
+        .parse_ws_message(stale_explicit_close)
+        .unwrap()
+        .is_empty());
+
+    // Duplicate explicit closed: true for the same bar emits only once.
+    let explicit_bar3 = r#"{"channel":"ohlc","type":"update","data":[{"symbol":"BTC/GBP","interval":5,"interval_begin":"2026-12-12T18:10:00Z","open":95085,"high":95100,"low":95080,"close":95099,"volume":1.1,"closed":true}]}"#;
+    let closed_once = adapter.parse_ws_message(explicit_bar3).unwrap();
+    assert_eq!(closed_once.len(), 1);
+    assert!(matches!(
+        closed_once[0],
+        MarketEvent::Candle { closed: true, .. }
+    ));
+    assert!(adapter.parse_ws_message(explicit_bar3).unwrap().is_empty());
+
+    // 6. Hard-coded CRC32 literal (non-circular check against exact wire decimal text).
+    let fixed_adapter = KrakenAdapter::new(KrakenBookDepth::D10);
+    let fixed_frame = r#"{"channel":"book","type":"snapshot","data":[{"symbol":"BTC/GBP","bids":[{"price":95000.00,"qty":1.00000}],"asks":[{"price":95001.00,"qty":0.10000}],"checksum":1888041301,"timestamp":"2026-12-12T18:00:00Z"}]}"#;
+    assert!(fixed_adapter.parse_ws_message(fixed_frame).is_ok());
+}

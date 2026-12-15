@@ -16,7 +16,9 @@ use crate::paper_broker::PaperFillBroker;
 use crate::regime::Regime;
 use crate::risk::{Allowlist, ExposureSnapshot, RiskManager};
 use crate::signal::{validate_signal, Side, Signal, Venue};
+use chrono::{TimeZone, Utc};
 use rust_decimal::Decimal;
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClosedCandle {
@@ -137,6 +139,10 @@ pub trait Strategy: Send + Sync {
 
     /// Restore persisted per-symbol trade state after a restart.
     fn rehydrate_symbol_states(&mut self, _states: Vec<(Symbol, SymbolTradeState)>) {}
+
+    /// Seed the intent sequence counter after a restart to avoid colliding
+    /// with prior `client_order_id`s in `paper_open_orders`.
+    fn seed_seq(&mut self, _next_seq: u64) {}
 }
 
 /// Build the `AuditEvent::StrategyConfigured` record emitted when a strategy
@@ -183,6 +189,108 @@ impl CandleAggregator {
             }),
             _ => None,
         }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PendingH1Bar {
+    open_time: UtcTimestamp,
+    last_m5_open_time: UtcTimestamp,
+    open: Decimal,
+    high: Decimal,
+    low: Decimal,
+    close: Decimal,
+    volume: Decimal,
+    started_at_open: bool,
+}
+
+/// Synthesizes closed `H1` candles from closed `M5` candles per symbol.
+/// Used for venues (Kraken WS v2, Coinbase WS) that stream a single candle
+/// interval per symbol so Strategy A (`H1`/`H4`) still receives `H1` bars.
+#[derive(Debug, Default)]
+pub struct H1Rollup {
+    buckets: HashMap<Symbol, PendingH1Bar>,
+}
+
+impl H1Rollup {
+    /// Feed a closed `M5` candle. Returns a completed `H1` candle when the
+    /// `:55` bar closes or when a new UTC hour begins after a complete hour.
+    pub fn push_m5(&mut self, candle: &ClosedCandle) -> Option<ClosedCandle> {
+        if candle.interval != CandleInterval::M5 {
+            return None;
+        }
+        let ts = candle.open_time.timestamp();
+        let bucket_secs = ts - ts.rem_euclid(3_600);
+        let bucket_start = Utc.timestamp_opt(bucket_secs, 0).single()?;
+        let bucket_end = bucket_start + chrono::Duration::seconds(3_600);
+        let mut emitted = None;
+
+        if let Some(prev) = self.buckets.get(&candle.symbol) {
+            if bucket_start > prev.open_time {
+                if prev.started_at_open {
+                    emitted = Some(ClosedCandle {
+                        symbol: candle.symbol.clone(),
+                        interval: CandleInterval::H1,
+                        open_time: prev.open_time,
+                        close_time: prev.open_time + chrono::Duration::seconds(3_600),
+                        open: prev.open,
+                        high: prev.high,
+                        low: prev.low,
+                        close: prev.close,
+                        volume: prev.volume,
+                    });
+                }
+                self.buckets.remove(&candle.symbol);
+            } else if bucket_start < prev.open_time {
+                return None;
+            }
+        }
+
+        if let Some(entry) = self.buckets.get_mut(&candle.symbol) {
+            if candle.open_time <= entry.last_m5_open_time {
+                return emitted;
+            }
+            entry.last_m5_open_time = candle.open_time;
+            entry.high = entry.high.max(candle.high);
+            entry.low = entry.low.min(candle.low);
+            entry.close = candle.close;
+            entry.volume += candle.volume;
+        } else {
+            self.buckets.insert(
+                candle.symbol.clone(),
+                PendingH1Bar {
+                    open_time: bucket_start,
+                    last_m5_open_time: candle.open_time,
+                    open: candle.open,
+                    high: candle.high,
+                    low: candle.low,
+                    close: candle.close,
+                    volume: candle.volume,
+                    started_at_open: candle.open_time == bucket_start,
+                },
+            );
+        }
+
+        if candle.close_time >= bucket_end {
+            let done = self.buckets.remove(&candle.symbol);
+            if let Some(done) = done {
+                if done.started_at_open && emitted.is_none() {
+                    emitted = Some(ClosedCandle {
+                        symbol: candle.symbol.clone(),
+                        interval: CandleInterval::H1,
+                        open_time: done.open_time,
+                        close_time: bucket_end,
+                        open: done.open,
+                        high: done.high,
+                        low: done.low,
+                        close: done.close,
+                        volume: done.volume,
+                    });
+                }
+            }
+        }
+
+        emitted
     }
 }
 
@@ -281,4 +389,92 @@ pub fn route_intent_to_paper_broker(
         submitted_at_utc: now_str,
     });
     Ok(ack.broker_order_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[allow(clippy::too_many_arguments)]
+    fn m5_candle(
+        symbol: &Symbol,
+        hour: u32,
+        minute: u32,
+        o: i64,
+        h: i64,
+        l: i64,
+        c: i64,
+        v: i64,
+    ) -> ClosedCandle {
+        let open_time = Utc.with_ymd_and_hms(2026, 12, 15, hour, minute, 0).unwrap();
+        ClosedCandle {
+            symbol: symbol.clone(),
+            interval: CandleInterval::M5,
+            open_time,
+            close_time: open_time + chrono::Duration::minutes(5),
+            open: Decimal::new(o, 0),
+            high: Decimal::new(h, 0),
+            low: Decimal::new(l, 0),
+            close: Decimal::new(c, 0),
+            volume: Decimal::new(v, 0),
+        }
+    }
+
+    #[test]
+    fn h1_rollup_emits_on_55_bar_skips_partial_hour_and_flushes_on_rollover() {
+        let sym = Symbol::parse("BTC/GBP").unwrap();
+        let mut rollup = H1Rollup::default();
+
+        // Partial startup hour starting at :20 must not emit at :55 or rollover.
+        for m in (20..=55).step_by(5) {
+            assert!(rollup
+                .push_m5(&m5_candle(&sym, 10, m, 100, 105, 95, 102, 1))
+                .is_none());
+        }
+
+        // Full hour 11:00..11:55 emits immediately on 11:55.
+        for m in (0..=50).step_by(5) {
+            let o = 100 + i64::from(m);
+            assert!(rollup
+                .push_m5(&m5_candle(&sym, 11, m, o, o + 10, o - 5, o + 2, 2))
+                .is_none());
+        }
+        // Duplicate 11:50 M5 candle must be ignored and not double-counted in volume.
+        assert!(rollup
+            .push_m5(&m5_candle(&sym, 11, 50, 150, 160, 145, 152, 99))
+            .is_none());
+        let h1 = rollup
+            .push_m5(&m5_candle(&sym, 11, 55, 155, 180, 90, 160, 3))
+            .expect("11:55 closes H1 immediately");
+        assert_eq!(h1.interval, CandleInterval::H1);
+        assert_eq!(
+            h1.open_time,
+            Utc.with_ymd_and_hms(2026, 12, 15, 11, 0, 0).unwrap()
+        );
+        assert_eq!(
+            h1.close_time,
+            Utc.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap()
+        );
+        assert_eq!(h1.open, Decimal::new(100, 0));
+        assert_eq!(h1.high, Decimal::new(180, 0));
+        assert_eq!(h1.low, Decimal::new(90, 0));
+        assert_eq!(h1.close, Decimal::new(160, 0));
+        assert_eq!(h1.volume, Decimal::new(25, 0));
+
+        // Missed :55 bar still flushes 12:00..12:50 when 13:00 arrives.
+        for m in (0..=50).step_by(5) {
+            assert!(rollup
+                .push_m5(&m5_candle(&sym, 12, m, 200, 210, 195, 205, 1))
+                .is_none());
+        }
+        let rolled = rollup
+            .push_m5(&m5_candle(&sym, 13, 0, 300, 305, 295, 302, 4))
+            .expect("13:00 flushes previous hour");
+        assert_eq!(
+            rolled.open_time,
+            Utc.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap()
+        );
+        assert_eq!(rolled.close, Decimal::new(205, 0));
+        assert_eq!(rolled.volume, Decimal::new(11, 0));
+    }
 }

@@ -72,4 +72,11 @@ impl MemoryAuditLog {
     pub fn events(&self) -> &[AuditEvent] {
         &self.events
     }
+
+    pub fn retain_recent(&mut self, max_len: usize) {
+        if self.events.len() > max_len {
+            let drain_count = self.events.len() - max_len;
+            self.events.drain(..drain_count);
+        }
+    }
 }

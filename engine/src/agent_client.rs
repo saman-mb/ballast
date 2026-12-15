@@ -788,8 +788,10 @@ impl SpoolQueue {
             if let Some(oldest) = paths.first() {
                 if std::fs::remove_file(oldest).is_ok() {
                     report.evicted_overflow += 1;
+                    paths.remove(0);
+                } else {
+                    break;
                 }
-                paths.remove(0);
             } else {
                 break;
             }
@@ -860,7 +862,7 @@ impl SpoolQueue {
         paths.sort();
         while paths.len() > self.max_entries {
             if let Some(oldest) = paths.first() {
-                let _ = std::fs::remove_file(oldest);
+                std::fs::remove_file(oldest).map_err(|e| format!("spool eviction failed: {e}"))?;
                 paths.remove(0);
             } else {
                 break;

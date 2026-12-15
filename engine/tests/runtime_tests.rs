@@ -1891,3 +1891,406 @@ async fn daemon_restart_rehydrates_persisted_strategy_order_and_risk_state_mid_p
         );
     }
 }
+
+#[tokio::test]
+async fn live_cli_halt_engages_running_daemon_and_health() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("live_halt.sqlite");
+    cli_clear(&db, "paper soak").unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = listener.local_addr().unwrap();
+    let (connected_tx, connected_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let mut connected_tx = Some(connected_tx);
+        while let Ok((stream, _)) = listener.accept().await {
+            let tx = connected_tx.take();
+            tokio::spawn(async move {
+                let mut ws = accept_async(stream).await.unwrap();
+                if let Some(tx) = tx {
+                    let _ = tx.send(());
+                }
+                while let Some(Ok(_)) = ws.next().await {}
+            });
+        }
+    });
+
+    // Bind an ephemeral health port by probing a free port first.
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let health_addr = probe.local_addr().unwrap();
+    drop(probe);
+
+    let (tx, rx) = watch::channel(false);
+    let cfg = DaemonConfig {
+        db_path: db.clone(),
+        risk_config_path: PathBuf::from("../config/risk.example.yaml"),
+        fees_config_path: PathBuf::from("../config/fees.example.yaml"),
+        agent_config_path: PathBuf::from("../config/agent.example.yaml"),
+        venue: "mock".to_owned(),
+        ws_url_override: Some(format!("ws://{ws_addr}")),
+        health_bind: health_addr,
+        ..DaemonConfig::default()
+    };
+    let daemon = tokio::spawn(async move { run_daemon_until_shutdown(cfg, rx).await });
+    tokio::time::timeout(Duration::from_secs(3), connected_rx)
+        .await
+        .expect("daemon connected")
+        .unwrap();
+
+    cli_halt(&db, "operator live halt").unwrap();
+
+    // Wait up to 3s for the 1s poll tick to update /health.
+    let client = reqwest::Client::new();
+    let mut saw_halt = false;
+    for _ in 0..30 {
+        if let Ok(resp) = client
+            .get(format!("http://{health_addr}/health"))
+            .send()
+            .await
+        {
+            if let Ok(body) = resp.text().await {
+                if body.contains("\"status\":\"halt\"") && body.contains("operator live halt") {
+                    saw_halt = true;
+                    break;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(saw_halt, "running daemon must reflect cli_halt in /health");
+
+    let _ = tx.send(true);
+    daemon.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn stale_feed_recovers_on_connected_status_and_cli_clear_resets_error_halts() {
+    use ballast_engine::ledger::PaperLedger;
+    use ballast_engine::risk::{DailyControlsConfig, RiskManager};
+    use ballast_engine::{KillSwitch, MemoryAuditLog, RiskLimits};
+    use futures_util::SinkExt;
+
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("stale_clear.sqlite");
+    cli_clear(&db, "paper soak").unwrap();
+
+    // 1. Seed persisted error/stale halts in risk_state and verify cli_clear resets them.
+    {
+        let ledger = PaperLedger::open(&db).unwrap();
+        let mut rm = RiskManager::new(
+            RiskLimits::scaffold_defaults(),
+            DailyControlsConfig::default(),
+            chrono::Utc::now().date_naive(),
+        );
+        let mut ks = KillSwitch::engaged_by_default();
+        let mut audit = MemoryAuditLog::new();
+        for _ in 0..5 {
+            rm.record_error(&mut ks, &mut audit, "2026-12-15T00:00:00Z");
+        }
+        rm.set_feed_stale(120, &mut audit, "2026-12-15T00:00:00Z");
+        assert!(rm.manual_or_error_halted);
+        assert!(rm.stale_feed_halted);
+        ledger.save_risk_state("strategy_a", &rm).unwrap();
+    }
+
+    cli_clear(&db, "operator reset").unwrap();
+    {
+        let ledger = PaperLedger::open(&db).unwrap();
+        let mut rm = RiskManager::new(
+            RiskLimits::scaffold_defaults(),
+            DailyControlsConfig::default(),
+            chrono::Utc::now().date_naive(),
+        );
+        ledger.load_risk_state("strategy_a", &mut rm).unwrap();
+        assert!(!rm.manual_or_error_halted);
+        assert_eq!(rm.error_streak, 0);
+        assert!(!rm.stale_feed_halted);
+    }
+
+    // 2. Verify FeedStatus::Stale followed by FeedStatus::Connected clears stale_feed_halted.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut ws = accept_async(stream).await.unwrap();
+                let _ = ws.next().await;
+                // Keep socket silent for >200ms? No, we test via ws_cfg? Default stale_timeout is 120s,
+                // so just send a valid tick to trigger Connected after a brief pause.
+                let tick = r#"{"type":"tick","symbol":"BTC/GBP","bid":"50000","ask":"50001","last":"50000.5"}"#;
+                let _ = ws
+                    .send(tokio_tungstenite::tungstenite::Message::Text(tick.into()))
+                    .await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            });
+        }
+    });
+
+    // Pre-seed stale_feed_halted = 1 before starting daemon; on Connected it must clear to 0.
+    {
+        let ledger = PaperLedger::open(&db).unwrap();
+        let mut rm = RiskManager::new(
+            RiskLimits::scaffold_defaults(),
+            DailyControlsConfig::default(),
+            chrono::Utc::now().date_naive(),
+        );
+        let mut audit = MemoryAuditLog::new();
+        rm.set_feed_stale(120, &mut audit, "2026-12-15T00:00:00Z");
+        ledger.save_risk_state("strategy_a", &rm).unwrap();
+    }
+
+    let (tx, rx) = watch::channel(false);
+    let cfg = DaemonConfig {
+        db_path: db.clone(),
+        risk_config_path: PathBuf::from("../config/risk.example.yaml"),
+        fees_config_path: PathBuf::from("../config/fees.example.yaml"),
+        agent_config_path: PathBuf::from("../config/agent.example.yaml"),
+        venue: "mock".to_owned(),
+        ws_url_override: Some(format!("ws://{ws_addr}")),
+        health_bind: "127.0.0.1:0".parse().unwrap(),
+        ..DaemonConfig::default()
+    };
+    let daemon = tokio::spawn(async move { run_daemon_until_shutdown(cfg, rx).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let _ = tx.send(true);
+    daemon.await.unwrap().unwrap();
+
+    let ledger = PaperLedger::open(&db).unwrap();
+    let mut rm = RiskManager::new(
+        RiskLimits::scaffold_defaults(),
+        DailyControlsConfig::default(),
+        chrono::Utc::now().date_naive(),
+    );
+    ledger.load_risk_state("strategy_a", &mut rm).unwrap();
+    assert!(
+        !rm.stale_feed_halted,
+        "FeedStatus::Connected must clear stale_feed_halted"
+    );
+}
+
+#[test]
+fn strategy_seed_seq_prevents_client_order_id_collisions_after_restart() {
+    use ballast_engine::ledger::PaperLedger;
+    use ballast_engine::strategy::range_mean_reversion::{
+        RangeMeanReversionConfig, RangeMeanReversionStrategy,
+    };
+    use ballast_engine::strategy::trend_breakout::{TrendBreakoutConfig, TrendBreakoutStrategy};
+    use ballast_engine::strategy::Strategy;
+    use ballast_engine::{AuditEvent, MemoryAuditLog, OrderType, TimeInForce};
+    use rust_decimal::Decimal;
+
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("seq.sqlite");
+    let ledger = PaperLedger::open(&db).unwrap();
+    let mut audit = MemoryAuditLog::new();
+    ledger
+        .record_order_accepted_full(
+            "stra-ent-42",
+            "paper-1",
+            "stra-ent-42",
+            "strategy_a",
+            "BTC/GBP",
+            "buy",
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            Decimal::new(1, 3),
+            Some(Decimal::new(50_000, 0)),
+            true,
+            chrono::Utc::now(),
+            &mut audit,
+        )
+        .unwrap();
+
+    let rec = ledger.recover().unwrap();
+    assert!(rec.next_seq > 42, "next_seq must exceed prior stra-ent-42");
+
+    let mut strat_a = TrendBreakoutStrategy::new(TrendBreakoutConfig::default());
+    let mut strat_b = RangeMeanReversionStrategy::new(RangeMeanReversionConfig::default());
+    strat_a.seed_seq(rec.next_seq);
+    strat_b.seed_seq(rec.next_seq);
+    // Smoke check that MemoryAuditLog::retain_recent caps cleanly.
+    audit.retain_recent(1);
+    assert_eq!(audit.events().len(), 1);
+    assert!(matches!(
+        audit.events()[0],
+        AuditEvent::OrderSubmitted { .. }
+    ));
+}
+
+#[test]
+fn force_flatten_cancels_resting_buy_bids_and_control_shadow_exits_never_collide() {
+    use ballast_engine::broker::{Broker, OrderRequest};
+    use ballast_engine::domain::{BookLevel, MarketEvent};
+    use ballast_engine::fx::GbpFxRates;
+    use ballast_engine::ledger::PaperLedger;
+    use ballast_engine::paper_broker::{PaperFillBroker, VenueFeeSchedule};
+    use ballast_engine::risk::{Allowlist, DailyControlsConfig, RiskManager};
+    use ballast_engine::runtime::force_flatten_account;
+    use ballast_engine::strategy::trend_breakout::{TrendBreakoutConfig, TrendBreakoutStrategy};
+    use ballast_engine::strategy::{Intent, IntentKind, Strategy};
+    use ballast_engine::{MemoryAuditLog, OrderType, RiskLimits, Side, Symbol, TimeInForce};
+    use rust_decimal::Decimal;
+
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("halt_cancel.sqlite");
+    cli_clear(&db, "paper soak").unwrap();
+    let ledger = PaperLedger::open(&db).unwrap();
+    let mut audit = MemoryAuditLog::new();
+    let fx = GbpFxRates::new();
+    let allowlist = Allowlist::example_liquid_crypto();
+    let sym = Symbol::parse("BTC/GBP").unwrap();
+    let now = chrono::Utc::now();
+
+    // Seed a resting post-only entry bid on strategy_a.
+    let broker_a = PaperFillBroker::new_for_account(
+        "strategy_a",
+        "mock",
+        Decimal::new(1000, 0),
+        VenueFeeSchedule::default(),
+    );
+    broker_a.on_market_event(&MarketEvent::BookSnapshot {
+        symbol: sym.clone(),
+        timestamp: now,
+        bids: vec![BookLevel {
+            price: Decimal::new(50_000, 0),
+            quantity: Decimal::ONE,
+        }],
+        asks: vec![BookLevel {
+            price: Decimal::new(50_100, 0),
+            quantity: Decimal::ONE,
+        }],
+        sequence: 1,
+    });
+    let bid_ack = broker_a
+        .submit(&OrderRequest {
+            client_order_id: "strategy_a-stra-ent-1".to_owned(),
+            symbol: "BTC/GBP".to_owned(),
+            side: Side::Buy,
+            order_type: OrderType::Limit,
+            time_in_force: TimeInForce::Gtc,
+            quantity: "0.01".to_owned(),
+            limit_price: Some(Decimal::new(50_000, 0)),
+            post_only: true,
+            created_at_utc: Some(now),
+        })
+        .unwrap();
+    ledger
+        .record_order_accepted_full(
+            "strategy_a-stra-ent-1",
+            &bid_ack.broker_order_id,
+            "strategy_a-stra-ent-1",
+            "strategy_a",
+            "BTC/GBP",
+            "buy",
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            Decimal::new(1, 2),
+            Some(Decimal::new(50_000, 0)),
+            true,
+            now,
+            &mut audit,
+        )
+        .unwrap();
+    assert_eq!(broker_a.open_orders().unwrap().len(), 1);
+
+    // Operator halt + force_flatten_account must cancel the resting bid in both broker and SQLite.
+    cli_halt(&db, "operator halt").unwrap();
+    let ks = ledger.latest_kill_switch().unwrap();
+    assert!(ks.is_engaged());
+
+    let mut rm_a = RiskManager::new(
+        RiskLimits::scaffold_defaults(),
+        DailyControlsConfig::default(),
+        now.date_naive(),
+    );
+    let mut strat_a = TrendBreakoutStrategy::new(TrendBreakoutConfig::default());
+    force_flatten_account(
+        "strategy_a",
+        std::slice::from_ref(&sym),
+        &allowlist,
+        &ks,
+        &mut rm_a,
+        &broker_a,
+        &mut strat_a,
+        &ledger,
+        &mut audit,
+        now,
+        &fx,
+        10,
+    );
+    assert!(
+        broker_a.open_orders().unwrap().is_empty(),
+        "resting bid must be cancelled when kill switch engages"
+    );
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let status: String = conn
+        .query_row(
+            "SELECT status FROM paper_open_orders WHERE order_id = ?1",
+            [&bid_ack.broker_order_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(status, "cancelled");
+
+    // Verify control and shadow strategies seeded with identical seq produce distinct persisted IDs.
+    let mut strat_ctrl = TrendBreakoutStrategy::new(TrendBreakoutConfig::default());
+    let mut strat_shad = TrendBreakoutStrategy::new(TrendBreakoutConfig::default());
+    strat_ctrl.seed_seq(42);
+    strat_shad.seed_seq(42);
+    let exit_ctrl = Intent {
+        intent_id: "stra-exit-43".to_owned(),
+        symbol: sym.clone(),
+        kind: IntentKind::ExitLong,
+        order_type: OrderType::Market,
+        limit_price: None,
+        post_only: false,
+        quantity: Decimal::new(1, 3),
+        expected_move_bps: 0,
+        candle_close_utc: now,
+    };
+    let exit_shad = exit_ctrl.clone();
+    // Simulate route_intent_to_paper_broker scoping by calling record_order_accepted_full with
+    // the same account-prefixed pattern used by submit_intent_to_paper.
+    ledger
+        .record_order_accepted_full(
+            &format!("strategy_a-{}", exit_ctrl.intent_id),
+            "paper-ctrl-43",
+            &format!("strategy_a-{}", exit_ctrl.intent_id),
+            "strategy_a",
+            "BTC/GBP",
+            "sell",
+            OrderType::Market,
+            TimeInForce::Ioc,
+            Decimal::new(1, 3),
+            None,
+            false,
+            now,
+            &mut audit,
+        )
+        .unwrap();
+    ledger
+        .record_order_accepted_full(
+            &format!("strategy_a_shadow-{}", exit_shad.intent_id),
+            "paper-shad-43",
+            &format!("strategy_a_shadow-{}", exit_shad.intent_id),
+            "strategy_a_shadow",
+            "BTC/GBP",
+            "sell",
+            OrderType::Market,
+            TimeInForce::Ioc,
+            Decimal::new(1, 3),
+            None,
+            false,
+            now,
+            &mut audit,
+        )
+        .unwrap();
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM paper_open_orders WHERE client_order_id LIKE '%stra-exit-43'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 2);
+}

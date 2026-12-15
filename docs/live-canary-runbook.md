@@ -16,6 +16,7 @@ This runbook covers the micro-capital canary and the paper-vs-live drift monitor
 ## Drift monitor and reporting
 
 - Every live fill is paired with the paper simulator fill for the same signal and order, then recorded by `DriftMonitor` in `engine/src/drift.rs`. Deltas are stored as decimal text in `drift_samples`: adverse price/slippage divergence in bps, fee divergence in bps, and latency divergence in ms.
+- **Note on current build:** `DriftMonitor` daemon wiring is deferred to the separately reviewed live-routing PR (`runtime.rs` currently runs paper-only). Because `canary-check` requires at least 5 recorded clean paired fills in `drift_samples` before returning `GO`, the live-routing PR must also define how those initial 5 bootstrap pairs are recorded.
 - Reviewed thresholds from `config/canary.example.yaml`: price divergence 15 bps, fee divergence 5 bps, latency divergence 500 ms. A value at or above a threshold breaches. Three consecutive breaching pairs trip the monitor: it engages the kill switch and writes a `kill_switch_events` audit row with actor `drift_monitor`. Live adapters engaged by that switch cancel all open orders (`engage_kill_switch` / cancel-all) and refuse new submits.
 - Observe the UTC-daily drift summary with `ballast-engine drift --db data/ballast.sqlite --venue kraken --date YYYY-MM-DD` (omit `--date` for all recorded samples). The command exits non-zero when any recorded sample breached.
 - The monitor's persistence and CLI are read-only observations against the ledger; the CLI never creates a ledger or prints secret values.
