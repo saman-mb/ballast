@@ -1,6 +1,9 @@
 //! Structured JSON observability, localhost-only health endpoint, and optional webhook.
 
+use crate::domain::FeedStatus;
 use std::net::SocketAddr;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -43,10 +46,109 @@ impl ObservabilityConfig {
     }
 }
 
+/// Snapshot of daemon runtime state served by `/health`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HealthSnapshot {
+    pub kill_switch_engaged: bool,
+    pub kill_switch_reason: String,
+    pub feed_status: Option<FeedStatus>,
+    pub stuck_orders: usize,
+}
+
+/// Shared mutable health state updated by the daemon and read by `/health`.
+#[derive(Debug, Clone, Default)]
+pub struct HealthState {
+    inner: Arc<RwLock<HealthSnapshot>>,
+}
+
+impl HealthState {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set_kill_switch(&self, engaged: bool, reason: impl Into<String>) {
+        let mut st = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        st.kill_switch_engaged = engaged;
+        st.kill_switch_reason = reason.into();
+    }
+
+    pub fn set_feed_status(&self, status: FeedStatus) {
+        self.inner
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .feed_status = Some(status);
+    }
+
+    pub fn set_stuck_orders(&self, count: usize) {
+        self.inner
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .stuck_orders = count;
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> HealthSnapshot {
+        self.inner.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Render the `/health` JSON body; paper mode is always reported.
+    #[must_use]
+    pub fn render_body(&self) -> String {
+        let s = self.snapshot();
+        if s.kill_switch_engaged {
+            return serde_json::json!({
+                "status": "halt",
+                "mode": "paper",
+                "reason": s.kill_switch_reason,
+                "kill_switch_engaged": true,
+                "stuck_orders": s.stuck_orders,
+            })
+            .to_string();
+        }
+        let stale_reason = match s.feed_status {
+            Some(FeedStatus::Stale) => Some("feed stale"),
+            Some(FeedStatus::Disconnected) => Some("feed disconnected"),
+            Some(FeedStatus::Reconnecting) => Some("feed reconnecting"),
+            _ => None,
+        };
+        if let Some(reason) = stale_reason {
+            return serde_json::json!({
+                "status": "stale",
+                "mode": "paper",
+                "reason": reason,
+                "kill_switch_engaged": false,
+                "stuck_orders": s.stuck_orders,
+            })
+            .to_string();
+        }
+        if s.stuck_orders > 0 {
+            return serde_json::json!({
+                "status": "stuck",
+                "mode": "paper",
+                "reason": format!("{} open order(s) stuck", s.stuck_orders),
+                "kill_switch_engaged": false,
+                "stuck_orders": s.stuck_orders,
+            })
+            .to_string();
+        }
+        r#"{"status":"ok","mode":"paper"}"#.to_owned()
+    }
+}
+
 /// Bind and serve `/health` and `/metrics` on a loopback address only.
 pub async fn serve_health_endpoint(
     cfg: ObservabilityConfig,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<SocketAddr, String> {
+    serve_health_endpoint_with_state(cfg, shutdown_rx, HealthState::new()).await
+}
+
+/// Bind and serve `/health` on loopback with live daemon health state.
+pub async fn serve_health_endpoint_with_state(
+    cfg: ObservabilityConfig,
     mut shutdown_rx: watch::Receiver<bool>,
+    health: HealthState,
 ) -> Result<SocketAddr, String> {
     cfg.validate()?;
     let listener = TcpListener::bind(cfg.health_bind)
@@ -64,10 +166,11 @@ pub async fn serve_health_endpoint(
                 }
                 res = listener.accept() => {
                     if let Ok((mut stream, _)) = res {
+                        let health = health.clone();
                         tokio::spawn(async move {
                             let mut buf = [0u8; 512];
                             let _ = stream.read(&mut buf).await;
-                            let body = r#"{"status":"ok","mode":"paper"}"#;
+                            let body = health.render_body();
                             let resp = format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
                                 body.len(),
@@ -84,17 +187,36 @@ pub async fn serve_health_endpoint(
     Ok(local_addr)
 }
 
-/// Send an alert only if `alert_webhook_url` is explicitly configured.
-pub async fn maybe_send_alert(cfg: &ObservabilityConfig, message: &str) -> Result<bool, String> {
+/// POST a small JSON alert to the configured webhook. `None` is a no-op.
+pub async fn send_alert(
+    cfg: &ObservabilityConfig,
+    alert_type: &str,
+    message: &str,
+) -> Result<bool, String> {
     let Some(url) = &cfg.alert_webhook_url else {
         return Ok(false);
     };
-    let client = reqwest::Client::new();
-    client
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
         .post(url)
-        .json(&serde_json::json!({ "text": message }))
+        .json(&serde_json::json!({
+            "type": alert_type,
+            "text": message,
+            "mode": "paper",
+        }))
         .send()
         .await
         .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("alert webhook returned HTTP {}", resp.status()));
+    }
     Ok(true)
+}
+
+/// Send an alert only if `alert_webhook_url` is explicitly configured.
+pub async fn maybe_send_alert(cfg: &ObservabilityConfig, message: &str) -> Result<bool, String> {
+    send_alert(cfg, "alert", message).await
 }

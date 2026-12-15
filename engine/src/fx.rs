@@ -28,15 +28,20 @@ impl GbpFxRates {
         self.rates.insert(symbol, gbp_per_quote_unit);
     }
 
-    /// GBP per one quote-currency unit of `symbol` (`Decimal::ONE` unless a
-    /// strictly positive rate is configured).
+    /// Explicit strictly-positive rate configured for `symbol`, if any.
     #[must_use]
-    pub fn gbp_per_quote_unit(&self, symbol: &Symbol) -> Decimal {
+    pub fn configured_rate(&self, symbol: &Symbol) -> Option<Decimal> {
         self.rates
             .get(symbol)
             .copied()
             .filter(|r| *r > Decimal::ZERO)
-            .unwrap_or(Decimal::ONE)
+    }
+
+    /// GBP per one quote-currency unit of `symbol` (`Decimal::ONE` unless a
+    /// strictly positive rate is configured).
+    #[must_use]
+    pub fn gbp_per_quote_unit(&self, symbol: &Symbol) -> Decimal {
+        self.configured_rate(symbol).unwrap_or(Decimal::ONE)
     }
 
     /// Convert a quote-currency notional to GBP.

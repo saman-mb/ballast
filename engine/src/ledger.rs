@@ -343,10 +343,20 @@ impl PaperLedger {
         )?;
         let cur_cash =
             Decimal::from_str(&cash_str).map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?;
-        let notional = fill.quantity * fill.price;
+        let quote_notional = fill.quantity * fill.price;
+        let gbp_rate = if fill.economics.quote_asset == "GBP" {
+            Decimal::ONE
+        } else {
+            Decimal::from_str(&fill.economics.gbp_fx_rate)
+                .ok()
+                .filter(|r| *r > Decimal::ZERO)
+                .unwrap_or(Decimal::ONE)
+        };
+        let cash_notional = quote_notional * gbp_rate;
+        let cash_fee = fill.fee_amount * gbp_rate;
         let new_cash = match fill.side {
-            Side::Buy => cur_cash - notional - fill.fee_amount,
-            Side::Sell => cur_cash + notional - fill.fee_amount,
+            Side::Buy => cur_cash - cash_notional - cash_fee,
+            Side::Sell => cur_cash + cash_notional - cash_fee,
         };
         tx.execute(
             "UPDATE paper_accounts SET cash_gbp = ?2, updated_at_utc = ?3 WHERE account_id = ?1",

@@ -11,7 +11,8 @@ use crate::broker::{
     Broker, BrokerError, CancelAck, OpenOrder, OrderAck, OrderRequest, OrderStatus, OrderType,
     TimeInForce,
 };
-use crate::domain::{BookLevel, InstrumentMeta, MarketEvent, UtcTimestamp};
+use crate::domain::{BookLevel, InstrumentMeta, MarketEvent, Symbol, UtcTimestamp};
+use crate::fx::GbpFxRates;
 use crate::signal::Side;
 use chrono::{DateTime, Duration, Utc};
 use rust_decimal::Decimal;
@@ -104,7 +105,10 @@ struct SimInner {
     fee_schedule: VenueFeeSchedule,
     latency: Duration,
     max_fill_fraction_of_trade: Decimal,
+    /// Fallback GBP-per-quote-unit rate for non-GBP symbols without a
+    /// per-symbol entry in `fx_rates`.
     gbp_fx_rate: Decimal,
+    fx_rates: GbpFxRates,
     quote_cash: Decimal,
     inventory: HashMap<String, Decimal>,
     instruments: HashMap<String, InstrumentMeta>,
@@ -148,6 +152,7 @@ impl PaperFillBroker {
                 latency: Duration::milliseconds(50),
                 max_fill_fraction_of_trade: Decimal::new(5, 1), // 0.5
                 gbp_fx_rate: Decimal::ONE,
+                fx_rates: GbpFxRates::new(),
                 quote_cash: starting_quote_cash,
                 inventory: HashMap::new(),
                 instruments: HashMap::new(),
@@ -171,7 +176,29 @@ impl PaperFillBroker {
     }
 
     pub fn set_gbp_fx_rate(&self, rate: Decimal) {
-        self.lock_inner().gbp_fx_rate = rate;
+        self.lock_inner().gbp_fx_rate = if rate > Decimal::ZERO {
+            rate
+        } else {
+            Decimal::ONE
+        };
+    }
+
+    /// Configure per-symbol GBP-per-quote-unit rates (GBP-quoted symbols stay 1:1).
+    pub fn set_gbp_fx_rates(&self, rates: GbpFxRates) {
+        self.lock_inner().fx_rates = rates;
+    }
+
+    /// Count open/partially-filled orders older than `max_age` at `now_utc`.
+    #[must_use]
+    pub fn stuck_open_orders(&self, now_utc: DateTime<Utc>, max_age: Duration) -> usize {
+        self.lock_inner()
+            .orders
+            .values()
+            .filter(|o| {
+                matches!(o.status, OrderStatus::Open | OrderStatus::PartiallyFilled)
+                    && now_utc - o.created_at >= max_age
+            })
+            .count()
     }
 
     pub fn register_instrument(&self, meta: InstrumentMeta) {
@@ -536,9 +563,25 @@ fn record_fill(
     };
     let fee_amount = (notional * fee_bps / Decimal::new(10_000, 0)).round_dp(8);
 
+    let parts: Vec<&str> = ord.req.symbol.split('/').collect();
+    let base_asset = parts.first().copied().unwrap_or("BTC").to_owned();
+    let quote_asset = parts.get(1).copied().unwrap_or("USD").to_owned();
+    let (gbp_fx_rate, gbp_fx_source) = if quote_asset == "GBP" {
+        (Decimal::ONE, "native_gbp".to_owned())
+    } else {
+        let configured = Symbol::parse(&ord.req.symbol)
+            .ok()
+            .and_then(|sym| st.fx_rates.configured_rate(&sym));
+        (configured.unwrap_or(st.gbp_fx_rate), "paper_fx".to_owned())
+    };
+    // Cash is held in GBP; quote-currency notional and fees convert at the
+    // fill's FX rate. GBP-quoted symbols stay 1:1 native_gbp.
+    let cash_notional = notional * gbp_fx_rate;
+    let cash_fee = fee_amount * gbp_fx_rate;
+
     match ord.req.side {
         Side::Buy => {
-            let total_debit = notional + fee_amount;
+            let total_debit = cash_notional + cash_fee;
             if st.quote_cash < total_debit {
                 return None;
             }
@@ -559,7 +602,7 @@ fn record_fill(
             *st.inventory
                 .entry(ord.req.symbol.clone())
                 .or_insert(Decimal::ZERO) -= fill_qty;
-            st.quote_cash += notional - fee_amount;
+            st.quote_cash += cash_notional - cash_fee;
         }
     }
 
@@ -572,20 +615,12 @@ fn record_fill(
 
     let seq = st.next_seq;
     st.next_seq += 1;
-    let parts: Vec<&str> = ord.req.symbol.split('/').collect();
-    let base_asset = parts.first().copied().unwrap_or("BTC").to_owned();
-    let quote_asset = parts.get(1).copied().unwrap_or("USD").to_owned();
-    let gbp_value = (notional * st.gbp_fx_rate).round_dp(4);
+    let gbp_value = cash_notional.round_dp(4);
 
     let fill_id = if st.account_id.is_empty() {
         format!("pfill-{seq}")
     } else {
         format!("pfill-{}-{seq}", st.account_id)
-    };
-    let gbp_fx_source = if quote_asset == "GBP" {
-        "native_gbp".to_owned()
-    } else {
-        "paper_fx".to_owned()
     };
 
     let fill = PaperFill {
@@ -608,7 +643,7 @@ fn record_fill(
             fee_amount: fee_amount.to_string(),
             fee_asset: parts.get(1).copied().unwrap_or("USD").to_owned(),
             gbp_value: gbp_value.to_string(),
-            gbp_fx_rate: st.gbp_fx_rate.to_string(),
+            gbp_fx_rate: gbp_fx_rate.to_string(),
             gbp_fx_source: Some(gbp_fx_source),
         },
     };

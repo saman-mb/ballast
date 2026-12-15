@@ -172,7 +172,8 @@ async fn kraken_ws_crc32_desync_triggers_reconnect_resync() {
         },
         ping_interval: Duration::from_secs(30),
         stale_timeout: Duration::from_secs(5),
-        require_book_resync: false,
+        require_book_resync: true,
+        book_resync: None,
         max_session_duration: None,
     };
     let h = tokio::spawn(run_public_ws_loop(cfg, adapter, ev_tx, sd_rx));

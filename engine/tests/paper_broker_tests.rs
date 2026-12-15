@@ -455,3 +455,196 @@ fn paper_broker_reports_ioc_zero_fill_and_remainder_cancellations() {
     assert_eq!(cancels[0].broker_order_id, rem_ack.broker_order_id);
     assert_eq!(cancels[0].client_order_id, "cid-rem");
 }
+
+#[test]
+fn paper_broker_default_latency_is_nonzero_and_configurable() {
+    let broker = PaperFillBroker::new(
+        "kraken",
+        Decimal::new(100_000, 0),
+        VenueFeeSchedule::default(),
+    );
+    let sym = Symbol::parse("BTC/USD").unwrap();
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 12, 18, 0, 0).unwrap();
+
+    let mut req = OrderRequest::market("cid-default-latency", "BTC/USD", Side::Buy, "0.01");
+    req.created_at_utc = Some(t0);
+    broker.submit(&req).unwrap();
+
+    let early = broker.on_market_event(&MarketEvent::Tick {
+        symbol: sym.clone(),
+        timestamp: t0 + Duration::milliseconds(10),
+        bid: Decimal::new(9990, 0),
+        ask: Decimal::new(10_000, 0),
+        last: Decimal::new(10_000, 0),
+    });
+    assert!(early.is_empty(), "default latency must block a 10ms fill");
+
+    let filled = broker.on_market_event(&MarketEvent::Tick {
+        symbol: sym.clone(),
+        timestamp: t0 + Duration::milliseconds(60),
+        bid: Decimal::new(9990, 0),
+        ask: Decimal::new(10_000, 0),
+        last: Decimal::new(10_000, 0),
+    });
+    assert_eq!(filled.len(), 1);
+
+    let tuned = PaperFillBroker::new(
+        "kraken",
+        Decimal::new(100_000, 0),
+        VenueFeeSchedule::default(),
+    );
+    tuned.set_latency_ms(200);
+    let mut req2 = OrderRequest::market("cid-tuned-latency", "BTC/USD", Side::Buy, "0.01");
+    req2.created_at_utc = Some(t0);
+    tuned.submit(&req2).unwrap();
+    let not_yet = tuned.on_market_event(&MarketEvent::Tick {
+        symbol: sym.clone(),
+        timestamp: t0 + Duration::milliseconds(60),
+        bid: Decimal::new(9990, 0),
+        ask: Decimal::new(10_000, 0),
+        last: Decimal::new(10_000, 0),
+    });
+    assert!(not_yet.is_empty());
+    let after_tuned = tuned.on_market_event(&MarketEvent::Tick {
+        symbol: sym,
+        timestamp: t0 + Duration::milliseconds(250),
+        bid: Decimal::new(9990, 0),
+        ask: Decimal::new(10_000, 0),
+        last: Decimal::new(10_000, 0),
+    });
+    assert_eq!(after_tuned.len(), 1);
+}
+
+#[test]
+fn paper_broker_books_non_gbp_cash_at_fx_rate_and_gbp_at_identity() {
+    use ballast_engine::fx::GbpFxRates;
+
+    let fees = VenueFeeSchedule {
+        maker_bps: Decimal::new(25, 0),
+        taker_bps: Decimal::new(40, 0),
+        default_slippage_bps: Decimal::ZERO,
+    };
+    let sym_usd = Symbol::parse("BTC/USD").unwrap();
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 12, 18, 0, 0).unwrap();
+
+    // Scalar setter applies to non-GBP quotes.
+    let broker = PaperFillBroker::new("kraken", Decimal::new(100_000, 0), fees.clone());
+    broker.set_latency_ms(0);
+    broker.set_gbp_fx_rate(Decimal::from_str("0.79").unwrap());
+    let mut req = OrderRequest::market("cid-fx-usd", "BTC/USD", Side::Buy, "1");
+    req.created_at_utc = Some(t0);
+    broker.submit(&req).unwrap();
+    broker.on_market_event(&MarketEvent::Tick {
+        symbol: sym_usd.clone(),
+        timestamp: t0 + Duration::seconds(1),
+        bid: Decimal::new(9990, 0),
+        ask: Decimal::new(10_000, 0),
+        last: Decimal::new(10_000, 0),
+    });
+    let fills = broker.fills();
+    assert_eq!(fills.len(), 1);
+    assert_eq!(
+        fills[0].economics.gbp_fx_source.as_deref(),
+        Some("paper_fx")
+    );
+    assert_eq!(fills[0].economics.gbp_fx_rate, "0.79");
+    assert_eq!(
+        Decimal::from_str(&fills[0].economics.gbp_value).unwrap(),
+        Decimal::from_str("7900").unwrap()
+    );
+    // 100000 - (£10000 + £40 fee) * 0.79 = 92068.4
+    assert_eq!(broker.quote_cash(), Decimal::from_str("92068.4").unwrap());
+
+    // GBP quote ignores the non-GBP FX rate and stays 1:1 native_gbp.
+    let broker_gbp = PaperFillBroker::new("kraken", Decimal::new(100_000, 0), fees.clone());
+    broker_gbp.set_latency_ms(0);
+    broker_gbp.set_gbp_fx_rate(Decimal::from_str("0.79").unwrap());
+    let mut req_gbp = OrderRequest::market("cid-fx-gbp", "BTC/GBP", Side::Buy, "1");
+    req_gbp.created_at_utc = Some(t0);
+    broker_gbp.submit(&req_gbp).unwrap();
+    broker_gbp.on_market_event(&MarketEvent::Tick {
+        symbol: Symbol::parse("BTC/GBP").unwrap(),
+        timestamp: t0 + Duration::seconds(1),
+        bid: Decimal::new(999, 0),
+        ask: Decimal::new(1000, 0),
+        last: Decimal::new(1000, 0),
+    });
+    let gbp_fills = broker_gbp.fills();
+    assert_eq!(gbp_fills.len(), 1);
+    assert_eq!(
+        gbp_fills[0].economics.gbp_fx_source.as_deref(),
+        Some("native_gbp")
+    );
+    assert_eq!(gbp_fills[0].economics.gbp_fx_rate, "1");
+    assert_eq!(
+        Decimal::from_str(&gbp_fills[0].economics.gbp_value).unwrap(),
+        Decimal::from_str("1000").unwrap()
+    );
+    assert_eq!(broker_gbp.quote_cash(), Decimal::new(98_996, 0));
+
+    // Per-symbol map takes precedence for non-GBP and still ignores GBP entries.
+    let mut rates = GbpFxRates::new();
+    rates.set(sym_usd.clone(), Decimal::new(4, 1));
+    rates.set(Symbol::parse("BTC/GBP").unwrap(), Decimal::new(4, 1));
+    let broker_map = PaperFillBroker::new("kraken", Decimal::new(100_000, 0), fees);
+    broker_map.set_latency_ms(0);
+    broker_map.set_gbp_fx_rates(rates);
+    let mut req_map = OrderRequest::market("cid-fx-map", "BTC/USD", Side::Buy, "1");
+    req_map.created_at_utc = Some(t0);
+    broker_map.submit(&req_map).unwrap();
+    broker_map.on_market_event(&MarketEvent::Tick {
+        symbol: sym_usd,
+        timestamp: t0 + Duration::seconds(1),
+        bid: Decimal::new(1990, 0),
+        ask: Decimal::new(2000, 0),
+        last: Decimal::new(2000, 0),
+    });
+    let map_fills = broker_map.fills();
+    assert_eq!(
+        map_fills[0].economics.gbp_fx_source.as_deref(),
+        Some("paper_fx")
+    );
+    assert_eq!(map_fills[0].economics.gbp_fx_rate, "0.4");
+    // 100000 - (£2000 + £8 fee) * 0.4 = 99196.8
+    assert_eq!(
+        broker_map.quote_cash(),
+        Decimal::from_str("99196.8").unwrap()
+    );
+}
+
+#[test]
+fn paper_broker_reports_stuck_open_orders_after_max_age() {
+    let broker = PaperFillBroker::new(
+        "kraken",
+        Decimal::new(10_000, 0),
+        VenueFeeSchedule::default(),
+    );
+    broker.set_latency_ms(0);
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 12, 18, 0, 0).unwrap();
+    let limit = OrderRequest {
+        client_order_id: "cid-stuck".to_owned(),
+        symbol: "BTC/USD".to_owned(),
+        side: Side::Buy,
+        order_type: OrderType::Limit,
+        time_in_force: TimeInForce::Gtc,
+        quantity: "0.01".to_owned(),
+        limit_price: Some(Decimal::new(9_000, 0)),
+        post_only: false,
+        created_at_utc: Some(t0),
+    };
+    let ack = broker.submit(&limit).unwrap();
+    let max_age = Duration::minutes(5);
+    assert_eq!(
+        broker.stuck_open_orders(t0 + Duration::minutes(2), max_age),
+        0
+    );
+    assert_eq!(
+        broker.stuck_open_orders(t0 + Duration::minutes(6), max_age),
+        1
+    );
+    broker.cancel(&ack.broker_order_id).unwrap();
+    assert_eq!(
+        broker.stuck_open_orders(t0 + Duration::minutes(6), max_age),
+        0
+    );
+}

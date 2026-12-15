@@ -328,6 +328,25 @@ impl MarketDataAdapter for BinanceAdapter {
         }
     }
 
+    fn default_instrument_meta(&self, symbol: &Symbol) -> Result<InstrumentMeta, AdapterError> {
+        // Mirror Binance PRICE_FILTER / LOT_SIZE / MIN_NOTIONAL shapes per base
+        // asset when live exchangeInfo metadata is not available in paper mode.
+        self.to_native_symbol(symbol)?;
+        let (order_min, cost_min, tick_decimals, lot_decimals) = match symbol.base() {
+            "BTC" => (Decimal::new(1, 5), Decimal::new(10, 0), 2, 5),
+            "ETH" => (Decimal::new(1, 4), Decimal::new(10, 0), 2, 4),
+            "SOL" => (Decimal::new(1, 3), Decimal::new(10, 0), 2, 3),
+            _ => (Decimal::new(1, 4), Decimal::new(10, 0), 2, 4),
+        };
+        Ok(InstrumentMeta {
+            symbol: symbol.clone(),
+            order_min,
+            cost_min,
+            tick_decimals,
+            lot_decimals,
+        })
+    }
+
     fn parse_instrument_meta(&self, raw_json: &str) -> Result<Vec<InstrumentMeta>, AdapterError> {
         let v: serde_json::Value = serde_json::from_str(raw_json)
             .map_err(|e| AdapterError::Transient(format!("invalid binance exchangeInfo: {e}")))?;

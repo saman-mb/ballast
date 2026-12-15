@@ -850,3 +850,451 @@ async fn daemon_calls_on_cancel_on_zero_fill_ioc_exit_and_retries_after_cancel()
     assert_eq!(entry_price, None);
     assert_eq!(pending_exit, 0);
 }
+
+#[test]
+fn venue_instrument_meta_uses_kraken_and_binance_filter_shapes() {
+    use ballast_engine::AdapterRegistry;
+    use ballast_engine::Symbol;
+    use rust_decimal::Decimal;
+    use std::str::FromStr;
+
+    let reg = AdapterRegistry::with_builtin();
+    let kraken = reg.create("kraken").unwrap();
+    let btc_gbp = kraken
+        .default_instrument_meta(&Symbol::parse("BTC/GBP").unwrap())
+        .unwrap();
+    assert_eq!(btc_gbp.order_min, Decimal::from_str("0.0001").unwrap());
+    assert_eq!(btc_gbp.cost_min, Decimal::from_str("0.50").unwrap());
+    assert_eq!(btc_gbp.tick_decimals, 1);
+    assert_eq!(btc_gbp.lot_decimals, 8);
+    let eth_gbp = kraken
+        .default_instrument_meta(&Symbol::parse("ETH/GBP").unwrap())
+        .unwrap();
+    assert_eq!(eth_gbp.order_min, Decimal::from_str("0.001").unwrap());
+    assert_ne!(eth_gbp.tick_decimals, btc_gbp.tick_decimals);
+
+    let binance = reg.create("binance").unwrap();
+    let btc_usdt = binance
+        .default_instrument_meta(&Symbol::parse("BTC/USDT").unwrap())
+        .unwrap();
+    assert_eq!(btc_usdt.order_min, Decimal::from_str("0.00001").unwrap());
+    assert_eq!(btc_usdt.cost_min, Decimal::new(10, 0));
+    assert_eq!(btc_usdt.tick_decimals, 2);
+    assert_eq!(btc_usdt.lot_decimals, 5);
+    let eth_usdt = binance
+        .default_instrument_meta(&Symbol::parse("ETH/USDT").unwrap())
+        .unwrap();
+    assert_ne!(eth_usdt.lot_decimals, btc_usdt.lot_decimals);
+    assert!(binance
+        .default_instrument_meta(&Symbol::parse("BTC/GBP").unwrap())
+        .is_err());
+
+    for m in [&btc_gbp, &eth_gbp, &btc_usdt, &eth_usdt] {
+        assert!(m.order_min > Decimal::ZERO);
+        assert!(m.cost_min > Decimal::ZERO);
+    }
+}
+
+#[tokio::test]
+async fn daemon_rolls_daily_stats_at_utc_midnight_with_real_uptime() {
+    use ballast_engine::ledger::PaperLedger;
+    use chrono::{Duration as ChronoDur, Utc};
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("rollover.sqlite");
+    let report_dir = dir.path().join("reports");
+    cli_clear(&db, "paper soak").unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = listener.local_addr().unwrap();
+    let today = Utc::now().date_naive();
+    let tomorrow = today + ChronoDur::days(1);
+
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let ws = accept_async(stream).await.unwrap();
+        let (mut sink, mut read) = ws.split();
+        let reader = tokio::spawn(async move { while let Some(Ok(_)) = read.next().await {} });
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let late = today.and_hms_opt(23, 59, 50).unwrap().and_utc();
+        let early = tomorrow.and_hms_opt(0, 0, 10).unwrap().and_utc();
+        let _ = sink
+            .send(Message::Text(
+                serde_json::json!({
+                    "event_type": "tick",
+                    "symbol": "BTC/GBP",
+                    "timestamp": late.to_rfc3339(),
+                    "bid": "49990",
+                    "ask": "50010",
+                    "last": "50000"
+                })
+                .to_string()
+                .into(),
+            ))
+            .await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let _ = sink
+            .send(Message::Text(
+                serde_json::json!({
+                    "event_type": "tick",
+                    "symbol": "BTC/GBP",
+                    "timestamp": early.to_rfc3339(),
+                    "bid": "49995",
+                    "ask": "50005",
+                    "last": "50000"
+                })
+                .to_string()
+                .into(),
+            ))
+            .await;
+        let _ = reader.await;
+    });
+
+    let (tx, rx) = watch::channel(false);
+    let cfg = DaemonConfig {
+        db_path: db.clone(),
+        risk_config_path: PathBuf::from("../config/risk.example.yaml"),
+        fees_config_path: PathBuf::from("../config/fees.example.yaml"),
+        agent_config_path: PathBuf::from("../config/agent.example.yaml"),
+        venue: "mock".to_owned(),
+        ws_url_override: Some(format!("ws://{ws_addr}")),
+        health_bind: "127.0.0.1:0".parse().unwrap(),
+        report_dir: Some(report_dir.clone()),
+        symbols: vec![ballast_engine::Symbol::parse("BTC/GBP").unwrap()],
+        intervals: vec![ballast_engine::CandleInterval::H1],
+        ..DaemonConfig::default()
+    };
+    let daemon = tokio::spawn(async move { run_daemon_until_shutdown(cfg, rx).await });
+    tokio::time::sleep(Duration::from_millis(1700)).await;
+    let _ = tx.send(true);
+    daemon.await.unwrap().unwrap();
+
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT utc_date, uptime_seconds FROM daily_stats
+             WHERE account_id = 'strategy_a' ORDER BY utc_date ASC",
+        )
+        .unwrap();
+    let rows: Vec<(String, i64)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(
+        rows.len(),
+        2,
+        "expected the closing day flushed on rollover plus the new day: {rows:?}"
+    );
+    assert_eq!(rows[0].0, today.to_string());
+    assert_eq!(rows[1].0, tomorrow.to_string());
+    assert!(
+        rows[0].1 >= 1 && rows[0].1 < 86_400,
+        "uptime must be real elapsed seconds, got {}",
+        rows[0].1
+    );
+    assert!(
+        rows[1].1 >= 0 && rows[1].1 < 86_400,
+        "uptime must be real elapsed seconds, got {}",
+        rows[1].1
+    );
+    for account in ["strategy_a", "strategy_b"] {
+        for day in [today, tomorrow] {
+            assert!(report_dir.join(format!("{account}-{day}.json")).exists());
+            assert!(report_dir.join(format!("{account}-{day}.md")).exists());
+        }
+    }
+    let ledger = PaperLedger::open(&db).unwrap();
+    let hist = ledger.load_daily_stats("strategy_a", 30).unwrap();
+    assert_eq!(hist.len(), 2);
+}
+
+#[tokio::test]
+async fn daemon_health_and_webhook_reflect_stale_feed_and_kill_switch_fail_open() {
+    use ballast_engine::domain::FeedStatus;
+    use chrono::Utc;
+    use futures_util::SinkExt;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::Mutex;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("health.sqlite");
+    cli_clear(&db, "paper soak").unwrap();
+
+    // Health port: grab a free loopback port, then release it for the daemon.
+    let port_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let health_port = port_probe.local_addr().unwrap().port();
+    drop(port_probe);
+
+    // Webhook server that records alert bodies and deliberately fails with 500.
+    let hook_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hook_addr = hook_listener.local_addr().unwrap();
+    let alerts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let alerts_srv = Arc::clone(&alerts);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = hook_listener.accept().await else {
+                break;
+            };
+            let alerts = Arc::clone(&alerts_srv);
+            tokio::spawn(async move {
+                let mut data = Vec::new();
+                loop {
+                    let mut chunk = [0u8; 1024];
+                    let n = tokio::time::timeout(Duration::from_millis(300), sock.read(&mut chunk))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    data.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&data).to_string();
+                    if let Some(header_end) = text.find("\r\n\r\n") {
+                        let content_len = text[..header_end]
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if data.len() >= header_end + 4 + content_len {
+                            if let Some((_, body)) = text.split_once("\r\n\r\n") {
+                                alerts.lock().await.push(body.to_owned());
+                            }
+                            break;
+                        }
+                    }
+                }
+                let _ = sock
+                    .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            });
+        }
+    });
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = listener.local_addr().unwrap();
+    let frames_sent = Arc::new(AtomicUsize::new(0));
+    let sent_srv = Arc::clone(&frames_sent);
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let ws = accept_async(stream).await.unwrap();
+        let (mut sink, mut read) = ws.split();
+        let reader = tokio::spawn(async move { while let Some(Ok(_)) = read.next().await {} });
+        let status = |s: FeedStatus| {
+            serde_json::json!({
+                "event_type": "status",
+                "timestamp": Utc::now().to_rfc3339(),
+                "status": s,
+                "detail": "test"
+            })
+            .to_string()
+        };
+        let sequence = [
+            status(FeedStatus::Stale),
+            status(FeedStatus::Connected),
+            status(FeedStatus::Disconnected),
+            status(FeedStatus::Disconnected),
+            status(FeedStatus::Disconnected),
+            status(FeedStatus::Disconnected),
+            status(FeedStatus::Disconnected),
+            status(FeedStatus::Connected),
+        ];
+        for f in sequence {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let _ = sink.send(Message::Text(f.into())).await;
+            sent_srv.fetch_add(1, Ordering::SeqCst);
+        }
+        let _ = reader.await;
+    });
+
+    let (tx, rx) = watch::channel(false);
+    let cfg = DaemonConfig {
+        db_path: db.clone(),
+        risk_config_path: PathBuf::from("../config/risk.example.yaml"),
+        fees_config_path: PathBuf::from("../config/fees.example.yaml"),
+        agent_config_path: PathBuf::from("../config/agent.example.yaml"),
+        venue: "mock".to_owned(),
+        ws_url_override: Some(format!("ws://{ws_addr}")),
+        rest_base_override: None,
+        health_bind: format!("127.0.0.1:{health_port}").parse().unwrap(),
+        report_dir: None,
+        symbols: vec![ballast_engine::Symbol::parse("BTC/GBP").unwrap()],
+        intervals: vec![ballast_engine::CandleInterval::H1],
+        alert_webhook_url: Some(format!("http://{hook_addr}/alert")),
+        ..DaemonConfig::default()
+    };
+    let daemon = tokio::spawn(async move { run_daemon_until_shutdown(cfg, rx).await });
+
+    let health_url = format!("http://127.0.0.1:{health_port}/health");
+    let mut saw_ok = false;
+    let mut saw_stale = false;
+    let mut saw_halt = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline && !(saw_ok && saw_stale && saw_halt) {
+        if let Ok(resp) = reqwest::get(&health_url).await {
+            if let Ok(body) = resp.text().await {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+                    assert_eq!(v["mode"], "paper");
+                    match v["status"].as_str().unwrap_or("") {
+                        "ok" => saw_ok = true,
+                        "stale" => saw_stale = true,
+                        "halt" => saw_halt = true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Wait for both alerts to be delivered before shutdown.
+    let alert_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < alert_deadline {
+        let joined = alerts.lock().await.join("\n");
+        if joined.contains("stale_feed") && joined.contains("kill_switch") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let _ = tx.send(true);
+    daemon.await.unwrap().unwrap();
+    let joined = alerts.lock().await.join("\n");
+    assert!(saw_ok, "initial health should be ok");
+    assert!(saw_stale, "stale feed must surface as non-ok health");
+    assert!(saw_halt, "engaged kill switch must surface as halt health");
+    assert!(
+        joined.contains("\"type\":\"stale_feed\""),
+        "missing stale-feed alert: {joined}"
+    );
+    assert!(
+        joined.contains("\"type\":\"kill_switch\""),
+        "missing kill-switch alert: {joined}"
+    );
+    let _ = frames_sent.load(Ordering::SeqCst);
+}
+
+#[tokio::test]
+async fn daemon_reseeds_binance_depth_after_failed_seed_and_inner_reconnect() {
+    use ballast_engine::ledger::PaperLedger;
+    use futures_util::SinkExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("binance_seed.sqlite");
+    cli_clear(&db, "paper soak").unwrap();
+
+    // Local REST /depth server: first request fails, later requests succeed.
+    let rest_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rest_addr = rest_listener.local_addr().unwrap();
+    let rest_hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&rest_hits);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = rest_listener.accept().await else {
+                break;
+            };
+            let hits = Arc::clone(&hits_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let n = hits.fetch_add(1, Ordering::SeqCst);
+                let (status, body) = if n == 0 {
+                    ("500 Internal Server Error", String::new())
+                } else {
+                    (
+                        "200 OK",
+                        r#"{"lastUpdateId":100,"bids":[["50000.0","1.0"]],"asks":[["50010.0","1.0"]]}"#
+                            .to_owned(),
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // Local WS server: accept, read subscribe, emit a depth delta after the REST
+    // seed, then drop to force an inner reconnect.
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = ws_listener.local_addr().unwrap();
+    let ws_conns = Arc::new(AtomicUsize::new(0));
+    let ws_conns_srv = Arc::clone(&ws_conns);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = ws_listener.accept().await {
+            ws_conns_srv.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let Ok(mut ws) = accept_async(stream).await else {
+                    return;
+                };
+                let _ = ws.next().await;
+                let delta = serde_json::json!({
+                    "stream": "btcusdt@depth@100ms",
+                    "data": {
+                        "e": "depthUpdate",
+                        "E": 1_700_000_001_000i64,
+                        "s": "BTCUSDT",
+                        "U": 101,
+                        "u": 102,
+                        "b": [["50000.0", "2.0"]],
+                        "a": []
+                    }
+                })
+                .to_string();
+                let _ = ws.send(Message::Text(delta.into())).await;
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                let _ = ws.close(None).await;
+            });
+        }
+    });
+
+    let (tx, rx) = watch::channel(false);
+    let cfg = DaemonConfig {
+        db_path: db.clone(),
+        risk_config_path: PathBuf::from("../config/risk.example.yaml"),
+        fees_config_path: PathBuf::from("../config/fees.example.yaml"),
+        agent_config_path: PathBuf::from("../config/agent.example.yaml"),
+        venue: "binance".to_owned(),
+        ws_url_override: Some(format!("ws://{ws_addr}")),
+        rest_base_override: Some(format!("http://{rest_addr}")),
+        health_bind: "127.0.0.1:0".parse().unwrap(),
+        symbols: vec![ballast_engine::Symbol::parse("BTC/USDT").unwrap()],
+        intervals: vec![ballast_engine::CandleInterval::M5],
+        ..DaemonConfig::default()
+    };
+    let daemon = tokio::spawn(async move { run_daemon_until_shutdown(cfg, rx).await });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline
+        && !(ws_conns.load(Ordering::SeqCst) >= 2 && rest_hits.load(Ordering::SeqCst) >= 3)
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let _ = tx.send(true);
+    daemon.await.unwrap().unwrap();
+
+    assert!(
+        rest_hits.load(Ordering::SeqCst) >= 3,
+        "expected failed seed + seed for each connection, got {}",
+        rest_hits.load(Ordering::SeqCst)
+    );
+    assert!(
+        ws_conns.load(Ordering::SeqCst) >= 2,
+        "expected an inner reconnect after the seed recovered, got {}",
+        ws_conns.load(Ordering::SeqCst)
+    );
+    let _ = PaperLedger::open(&db).unwrap();
+}

@@ -437,3 +437,118 @@ fn strategy_state_roundtrips_per_account_and_migrates_v3_to_v4() {
     let loaded_a = ledger.load_strategy_states("strategy_a").unwrap();
     assert_eq!(loaded_a[0].1, updated);
 }
+
+#[test]
+fn ledger_cash_gbp_converts_non_gbp_fill_at_recorded_fx_rate() {
+    use ballast_engine::broker::{OrderType, TimeInForce};
+    use std::str::FromStr;
+
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("fx_cash.sqlite");
+    let ledger = PaperLedger::open(&db).unwrap();
+    ledger
+        .ensure_account("strategy_a", Decimal::new(1000, 0))
+        .unwrap();
+    let mut audit = MemoryAuditLog::new();
+    let t0 = Utc::now();
+    ledger
+        .record_order_accepted_full(
+            "sig-fx",
+            "ord-fx",
+            "cid-fx",
+            "strategy_a",
+            "ETH/USD",
+            "buy",
+            OrderType::Market,
+            TimeInForce::Ioc,
+            Decimal::new(1, 2),
+            None,
+            false,
+            t0,
+            &mut audit,
+        )
+        .unwrap();
+    let fill = PaperFill {
+        fill_id: "fill-fx".to_owned(),
+        broker_order_id: "ord-fx".to_owned(),
+        client_order_id: "cid-fx".to_owned(),
+        symbol: "ETH/USD".to_owned(),
+        side: Side::Buy,
+        quantity: Decimal::new(1, 2),
+        price: Decimal::new(2000, 0),
+        fee_amount: Decimal::new(8, 2),
+        fee_asset: "USD".to_owned(),
+        is_maker: false,
+        filled_at_utc: t0,
+        economics: FillEconomics {
+            filled_at_utc: t0.to_rfc3339(),
+            base_asset: "ETH".to_owned(),
+            quote_asset: "USD".to_owned(),
+            quantity: "0.01".to_owned(),
+            fee_amount: "0.08".to_owned(),
+            fee_asset: "USD".to_owned(),
+            gbp_value: "15.8".to_owned(),
+            gbp_fx_rate: "0.79".to_owned(),
+            gbp_fx_source: Some("paper_fx".to_owned()),
+        },
+    };
+    assert!(ledger
+        .record_fill_idempotent("strategy_a", &fill, &mut audit)
+        .unwrap());
+    let rec = ledger.recover().unwrap();
+    let cash = rec
+        .accounts
+        .iter()
+        .find(|(a, _)| a == "strategy_a")
+        .unwrap()
+        .1;
+    // 1000 - (£20 notional + £0.08 fee) * 0.79 = 984.1368
+    assert_eq!(cash, Decimal::from_str("984.1368").unwrap());
+}
+
+#[test]
+fn daily_stats_upsert_preserves_distinct_utc_days_with_real_uptime() {
+    use ballast_engine::report::DailyDayInput;
+    use chrono::NaiveDate;
+    use std::collections::BTreeMap;
+
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("rollover.sqlite");
+    let ledger = PaperLedger::open(&db).unwrap();
+    let day1 = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+    let day2 = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+    for (d, up) in [(day1, 37u64), (day2, 12u64)] {
+        let input = DailyDayInput {
+            utc_date: d,
+            realized_pnl_gbp: Decimal::ZERO,
+            unrealized_pnl_gbp: Decimal::ZERO,
+            gross_edge_gbp: Decimal::ZERO,
+            fees_gbp: Decimal::ZERO,
+            slippage_gbp: Decimal::ZERO,
+            trade_count: 0,
+            win_count: 0,
+            max_intraday_drawdown_bps: 0,
+            cost_gate_rejections: 0,
+            stale_feed_seconds: 0,
+            uptime_seconds: up,
+            halt_events: 0,
+            profit_lock_events: 0,
+            regime_seconds: BTreeMap::new(),
+        };
+        ledger
+            .upsert_daily_stats(
+                "strategy_a",
+                &input,
+                Decimal::new(1000, 0),
+                Decimal::new(1000, 0),
+                Decimal::new(1000, 0),
+            )
+            .unwrap();
+    }
+    let hist = ledger.load_daily_stats("strategy_a", 30).unwrap();
+    assert_eq!(hist.len(), 2);
+    assert_eq!(hist[0].utc_date, day1);
+    assert_eq!(hist[0].uptime_seconds, 37);
+    assert_eq!(hist[1].utc_date, day2);
+    assert_eq!(hist[1].uptime_seconds, 12);
+}

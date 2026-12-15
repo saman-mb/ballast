@@ -51,6 +51,7 @@ async fn e2e_fake_ws_to_paper_fill_and_sqlite_persistence() {
         ping_interval: std::time::Duration::from_secs(5),
         stale_timeout: std::time::Duration::from_secs(5),
         require_book_resync: false,
+        book_resync: None,
         max_session_duration: None,
     };
     let adapter = Arc::new(FixtureMockAdapter::new());
@@ -241,4 +242,113 @@ fn chaos_duplicate_fill_and_dual_account_restart_isolation() {
         rec.next_seq,
     );
     assert_eq!(brk_a.quote_cash(), Decimal::new(49875, 2));
+}
+
+#[test]
+fn e2e_non_gbp_fill_books_gbp_cash_and_ledger_matches_broker() {
+    use ballast_engine::fx::GbpFxRates;
+    use ballast_engine::paper_broker::VenueFeeSchedule;
+    use ballast_engine::risk::RiskManager;
+    use ballast_engine::{Allowlist, KillSwitch, MarketEvent};
+    use chrono::Duration;
+    use std::str::FromStr;
+
+    let mut fx = GbpFxRates::new();
+    let sol = Symbol::parse("SOL/USD").unwrap();
+    fx.set(sol.clone(), Decimal::from_str("0.4").unwrap());
+
+    let fees = VenueFeeSchedule {
+        maker_bps: Decimal::new(25, 0),
+        taker_bps: Decimal::new(40, 0),
+        default_slippage_bps: Decimal::ZERO,
+    };
+    let broker = PaperFillBroker::new("kraken", Decimal::new(1000, 0), fees);
+    broker.set_latency_ms(0);
+    broker.set_gbp_fx_rates(fx.clone());
+
+    let allowlist = Allowlist::example_liquid_crypto();
+    let kill_switch = KillSwitch::clear("e2e fx").unwrap();
+    let mut rm = RiskManager::new(
+        RiskLimits::scaffold_defaults(),
+        DailyControlsConfig::default(),
+        NaiveDate::from_ymd_opt(2026, 12, 12).unwrap(),
+    );
+    let mut audit = MemoryAuditLog::new();
+    let t0 = Utc::now();
+    let intent = Intent {
+        intent_id: "e2e-fx-int".to_owned(),
+        symbol: sol.clone(),
+        kind: IntentKind::EnterLong,
+        order_type: OrderType::Market,
+        limit_price: None,
+        post_only: false,
+        quantity: Decimal::ONE,
+        expected_move_bps: 200,
+        candle_close_utc: t0,
+    };
+    let notional_pence = fx
+        .gbp_pence(&sol, intent.quantity, Decimal::new(100, 0))
+        .unwrap();
+    let oid = route_intent_to_paper_broker(
+        &intent,
+        &allowlist,
+        &kill_switch,
+        &mut rm,
+        &broker,
+        &mut audit,
+        50,
+        0,
+        notional_pence,
+        0,
+    )
+    .unwrap();
+
+    let dir = tempdir().unwrap();
+    let ledger = PaperLedger::open(&dir.path().join("e2e_fx.sqlite")).unwrap();
+    ledger
+        .ensure_account("strategy_a", Decimal::new(1000, 0))
+        .unwrap();
+    ledger
+        .record_order_accepted_full(
+            "e2e-fx-sig",
+            &oid,
+            "e2e-fx-int",
+            "strategy_a",
+            "SOL/USD",
+            "buy",
+            OrderType::Market,
+            ballast_engine::TimeInForce::Ioc,
+            Decimal::ONE,
+            None,
+            false,
+            t0,
+            &mut audit,
+        )
+        .unwrap();
+    let fills = broker.on_market_event(&MarketEvent::Tick {
+        symbol: sol,
+        timestamp: t0 + Duration::seconds(1),
+        bid: Decimal::new(99, 0),
+        ask: Decimal::new(100, 0),
+        last: Decimal::new(100, 0),
+    });
+    assert_eq!(fills.len(), 1);
+    let f = &fills[0];
+    assert_eq!(f.economics.gbp_fx_source.as_deref(), Some("paper_fx"));
+    assert_eq!(f.economics.gbp_fx_rate, "0.4");
+    assert_eq!(f.economics.gbp_value, "40.0");
+    // £1000 - £40 notional - £0.16 fee = £959.84
+    assert_eq!(broker.quote_cash(), Decimal::from_str("959.84").unwrap());
+
+    ledger
+        .record_fill_idempotent("strategy_a", f, &mut audit)
+        .unwrap();
+    let rec = ledger.recover().unwrap();
+    let cash = rec
+        .accounts
+        .iter()
+        .find(|(a, _)| a == "strategy_a")
+        .unwrap()
+        .1;
+    assert_eq!(cash, broker.quote_cash());
 }

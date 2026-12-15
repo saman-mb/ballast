@@ -59,6 +59,7 @@ async fn transport_handles_disconnect_malformed_frames_and_book_resync() {
         ping_interval: Duration::from_secs(5),
         stale_timeout: Duration::from_secs(5),
         require_book_resync: true,
+        book_resync: None,
         max_session_duration: None,
     };
 
@@ -122,6 +123,7 @@ async fn transport_marks_silent_feed_stale_and_reconnects() {
         ping_interval: Duration::from_secs(5),
         stale_timeout: Duration::from_millis(80),
         require_book_resync: false,
+        book_resync: None,
         max_session_duration: None,
     };
 
@@ -217,6 +219,7 @@ async fn transport_emits_disconnected_on_repeated_connection_drops() {
         ping_interval: Duration::from_secs(5),
         stale_timeout: Duration::from_secs(5),
         require_book_resync: false,
+        book_resync: None,
         max_session_duration: None,
     };
 
@@ -241,4 +244,151 @@ async fn transport_emits_disconnected_on_repeated_connection_drops() {
         disconnects >= 2,
         "expected repeated Disconnected statuses, saw {disconnects}"
     );
+}
+
+#[tokio::test]
+async fn book_resync_gates_deltas_per_symbol_until_snapshot() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            let mut ws = accept_async(stream).await.unwrap();
+            let _sub = ws.next().await;
+            let frames = [
+                r#"{"event_type":"book_delta","symbol":"ETH/USD","timestamp":"2026-12-12T18:00:00Z","bids":[{"price":"3000","quantity":"1"}],"asks":[],"sequence":1}"#.to_owned(),
+                r#"{"event_type":"book_snapshot","symbol":"BTC/USD","timestamp":"2026-12-12T18:00:01Z","bids":[{"price":"95000","quantity":"1"}],"asks":[{"price":"95010","quantity":"1"}],"sequence":2}"#.to_owned(),
+                r#"{"event_type":"book_delta","symbol":"ETH/USD","timestamp":"2026-12-12T18:00:02Z","bids":[{"price":"3001","quantity":"1"}],"asks":[],"sequence":3}"#.to_owned(),
+                r#"{"event_type":"book_snapshot","symbol":"ETH/USD","timestamp":"2026-12-12T18:00:03Z","bids":[{"price":"3000","quantity":"1"}],"asks":[],"sequence":4}"#.to_owned(),
+                r#"{"event_type":"book_delta","symbol":"ETH/USD","timestamp":"2026-12-12T18:00:04Z","bids":[{"price":"3002","quantity":"1"}],"asks":[],"sequence":5}"#.to_owned(),
+            ];
+            for f in frames {
+                let _ = ws.send(Message::Text(f.into())).await;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    });
+
+    let (tx, mut rx) = mpsc::channel(32);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let cfg = WsTransportConfig {
+        url: format!("ws://{addr}"),
+        subscribe_frames: vec![r#"{"op":"subscribe"}"#.to_owned()],
+        ping_frame: None,
+        backoff: BackoffPolicy {
+            base: Duration::from_millis(20),
+            max: Duration::from_millis(50),
+            max_jitter_ms: 5,
+        },
+        ping_interval: Duration::from_secs(5),
+        stale_timeout: Duration::from_secs(5),
+        require_book_resync: true,
+        book_resync: None,
+        max_session_duration: None,
+    };
+    let adapter = Arc::new(FixtureMockAdapter::new());
+    let handle = tokio::spawn(run_public_ws_loop(cfg, adapter, tx, shutdown_rx));
+
+    let mut eth_deltas = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline && eth_deltas.is_empty() {
+        if let Ok(Some(MarketEvent::BookDelta {
+            symbol, sequence, ..
+        })) = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await
+        {
+            if symbol.as_str() == "ETH/USD" {
+                eth_deltas.push(sequence);
+            }
+        }
+    }
+    let _ = shutdown_tx.send(true);
+    let _ = handle.await;
+    assert_eq!(
+        eth_deltas,
+        vec![5],
+        "ETH/USD deltas must stay gated until ETH/USD has its own snapshot"
+    );
+}
+
+#[tokio::test]
+async fn book_resync_hook_reseeds_snapshot_before_each_connection() {
+    use ballast_engine::transport::BookResync;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let conns = Arc::new(AtomicUsize::new(0));
+    let conns_srv = Arc::clone(&conns);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            conns_srv.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                if let Ok(mut ws) = accept_async(stream).await {
+                    let _sub = ws.next().await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let _ = ws.close(None).await;
+                }
+            });
+        }
+    });
+
+    let hook_calls = Arc::new(AtomicUsize::new(0));
+    let hook_calls_c = Arc::clone(&hook_calls);
+    let resync = BookResync::new(move || {
+        let calls = Arc::clone(&hook_calls_c);
+        async move {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Err("seed failed once".to_owned())
+            } else {
+                Ok(vec![MarketEvent::BookSnapshot {
+                    symbol: ballast_engine::Symbol::parse("BTC/USD").unwrap(),
+                    timestamp: chrono::Utc::now(),
+                    bids: vec![ballast_engine::BookLevel {
+                        price: rust_decimal::Decimal::new(95_000, 0),
+                        quantity: rust_decimal::Decimal::new(1, 0),
+                    }],
+                    asks: vec![],
+                    sequence: u64::try_from(n).unwrap(),
+                }])
+            }
+        }
+    });
+
+    let (tx, mut rx) = mpsc::channel(32);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let cfg = WsTransportConfig {
+        url: format!("ws://{addr}"),
+        subscribe_frames: vec![r#"{"op":"subscribe"}"#.to_owned()],
+        ping_frame: None,
+        backoff: BackoffPolicy {
+            base: Duration::from_millis(20),
+            max: Duration::from_millis(50),
+            max_jitter_ms: 5,
+        },
+        ping_interval: Duration::from_secs(5),
+        stale_timeout: Duration::from_secs(5),
+        require_book_resync: true,
+        book_resync: Some(resync),
+        max_session_duration: None,
+    };
+    let adapter = Arc::new(FixtureMockAdapter::new());
+    let handle = tokio::spawn(run_public_ws_loop(cfg, adapter, tx, shutdown_rx));
+
+    let mut snapshots = 0usize;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline && snapshots < 2 {
+        if let Ok(Some(MarketEvent::BookSnapshot { .. })) =
+            tokio::time::timeout(Duration::from_millis(300), rx.recv()).await
+        {
+            snapshots += 1;
+        }
+    }
+    let _ = shutdown_tx.send(true);
+    let _ = handle.await;
+    assert_eq!(
+        snapshots, 2,
+        "each connection must be preceded by a resync snapshot"
+    );
+    assert!(hook_calls.load(Ordering::SeqCst) >= 3);
+    assert!(conns.load(Ordering::SeqCst) >= 2);
 }

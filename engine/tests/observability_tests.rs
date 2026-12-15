@@ -30,6 +30,132 @@ async fn localhost_health_endpoint_works_and_non_loopback_is_refused() {
     let _ = tx.send(true);
 }
 
+#[tokio::test]
+async fn health_endpoint_reports_halt_stale_disconnected_and_stuck_always_paper() {
+    use ballast_engine::domain::FeedStatus;
+    use ballast_engine::observability::{serve_health_endpoint_with_state, HealthState};
+
+    let cfg = ObservabilityConfig {
+        health_bind: "127.0.0.1:0".parse().unwrap(),
+        alert_webhook_url: None,
+    };
+    let health = HealthState::new();
+    let (tx, rx) = watch::channel(false);
+    let addr = serve_health_endpoint_with_state(cfg, rx, health.clone())
+        .await
+        .unwrap();
+    let url = format!("http://{addr}/health");
+
+    let body = reqwest::get(&url).await.unwrap().text().await.unwrap();
+    assert!(body.contains(r#""status":"ok""#));
+    assert!(body.contains(r#""mode":"paper""#));
+
+    health.set_kill_switch(true, "intraday drawdown halt at 240 bps");
+    let body = reqwest::get(&url).await.unwrap().text().await.unwrap();
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["status"], "halt");
+    assert_eq!(v["mode"], "paper");
+    assert!(v["reason"].as_str().unwrap().contains("drawdown"));
+
+    health.set_kill_switch(false, "");
+    health.set_feed_status(FeedStatus::Stale);
+    let body = reqwest::get(&url).await.unwrap().text().await.unwrap();
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_ne!(v["status"], "ok");
+    assert_eq!(v["mode"], "paper");
+
+    health.set_feed_status(FeedStatus::Disconnected);
+    let body = reqwest::get(&url).await.unwrap().text().await.unwrap();
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_ne!(v["status"], "ok");
+    assert_eq!(v["mode"], "paper");
+
+    health.set_feed_status(FeedStatus::Connected);
+    health.set_stuck_orders(2);
+    let body = reqwest::get(&url).await.unwrap().text().await.unwrap();
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_ne!(v["status"], "ok");
+    assert_eq!(v["mode"], "paper");
+
+    health.set_stuck_orders(0);
+    let body = reqwest::get(&url).await.unwrap().text().await.unwrap();
+    assert!(body.contains(r#""status":"ok""#));
+    assert!(body.contains(r#""mode":"paper""#));
+    let _ = tx.send(true);
+}
+
+#[tokio::test]
+async fn configured_alert_webhook_posts_json_and_none_is_noop() {
+    use ballast_engine::observability::send_alert;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let none_cfg = ObservabilityConfig {
+        health_bind: "127.0.0.1:0".parse().unwrap(),
+        alert_webhook_url: None,
+    };
+    assert!(!send_alert(&none_cfg, "kill_switch", "test").await.unwrap());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured = Arc::new(tokio::sync::Mutex::new(Vec::<u8>::new()));
+    let captured_srv = Arc::clone(&captured);
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut data = Vec::new();
+            loop {
+                let mut chunk = [0u8; 1024];
+                let n = tokio::time::timeout(
+                    std::time::Duration::from_millis(500),
+                    sock.read(&mut chunk),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                data.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&data).to_string();
+                if let Some(header_end) = text.find("\r\n\r\n") {
+                    let content_len = text[..header_end]
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    if data.len() >= header_end + 4 + content_len {
+                        break;
+                    }
+                }
+            }
+            *captured_srv.lock().await = data;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        }
+    });
+
+    let cfg = ObservabilityConfig {
+        health_bind: "127.0.0.1:0".parse().unwrap(),
+        alert_webhook_url: Some(format!("http://{addr}/hook")),
+    };
+    assert!(send_alert(&cfg, "stuck_order", "2 open orders stuck")
+        .await
+        .unwrap());
+    let req = String::from_utf8_lossy(&captured.lock().await).to_string();
+    assert!(req.contains("POST /hook"));
+    let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(v["type"], "stuck_order");
+    assert!(v["text"].as_str().unwrap().contains("stuck"));
+    assert_eq!(v["mode"], "paper");
+}
+
 #[test]
 fn daily_consistency_report_math_and_markdown_json_rendering() {
     let d1 = DailyDayInput {

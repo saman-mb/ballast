@@ -1,6 +1,6 @@
 //! 24/7 paper-only runtime supervisor, recovery, and graceful shutdown.
 
-use crate::adapter::AdapterRegistry;
+use crate::adapter::{AdapterRegistry, MarketDataAdapter};
 use crate::agent_client::{FeatureSnapshotV1, MetaFilterAction, OpenAiMetaFilterClient};
 use crate::audit::MemoryAuditLog;
 use crate::config::{
@@ -12,15 +12,18 @@ use crate::fx::GbpFxRates;
 use crate::indicators::{atr_bps, spread_bps, OhlcBar};
 use crate::kill_switch::KillSwitch;
 use crate::ledger::{LedgerLease, PaperLedger};
-use crate::observability::{init_json_tracing, serve_health_endpoint, ObservabilityConfig};
-use crate::paper_broker::PaperFillBroker;
+use crate::observability::{
+    init_json_tracing, send_alert, serve_health_endpoint_with_state, HealthState,
+    ObservabilityConfig,
+};
+use crate::paper_broker::{PaperFill, PaperFillBroker};
 use crate::regime::RegimeRouter;
 use crate::report::{compute_report, render_markdown, DailyDayInput};
 use crate::risk::{Allowlist, DailyControlsConfig, ProfitLockMode, RiskManager, SharedOrderBudget};
 use crate::strategy::range_mean_reversion::RangeMeanReversionStrategy;
 use crate::strategy::trend_breakout::TrendBreakoutStrategy;
 use crate::strategy::{route_intent_to_paper_broker, CandleAggregator, Intent, Strategy};
-use crate::transport::{run_public_ws_loop, BackoffPolicy, WsTransportConfig};
+use crate::transport::{run_public_ws_loop, BackoffPolicy, BookResync, WsTransportConfig};
 use chrono::Utc;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
@@ -29,7 +32,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch, Mutex};
 use tokio::task::JoinHandle;
 
@@ -62,6 +65,8 @@ pub struct DaemonConfig {
     pub profit_lock_mode: ProfitLockMode,
     pub symbols: Vec<Symbol>,
     pub intervals: Vec<CandleInterval>,
+    /// Optional webhook for operational alerts; `None` disables delivery.
+    pub alert_webhook_url: Option<String>,
 }
 
 impl Default for DaemonConfig {
@@ -80,6 +85,7 @@ impl Default for DaemonConfig {
             profit_lock_mode: ProfitLockMode::FixedTarget { target_bps: 75 },
             symbols: vec![Symbol::parse("BTC/GBP").unwrap()],
             intervals: vec![CandleInterval::M5, CandleInterval::H1],
+            alert_webhook_url: None,
         }
     }
 }
@@ -165,6 +171,99 @@ pub fn cli_clear(db_path: &Path, reason: &str) -> Result<(), String> {
     ledger
         .record_kill_switch(&ks, "operator_cli", &mut audit)
         .map_err(|e| e.to_string())
+}
+
+/// Event UTC timestamp used for daily rollover and stuck-order age checks.
+fn event_timestamp(ev: &MarketEvent) -> Option<chrono::DateTime<Utc>> {
+    match ev {
+        MarketEvent::Tick { timestamp, .. }
+        | MarketEvent::Trade { timestamp, .. }
+        | MarketEvent::BookSnapshot { timestamp, .. }
+        | MarketEvent::BookDelta { timestamp, .. }
+        | MarketEvent::Status { timestamp, .. }
+        | MarketEvent::Heartbeat { timestamp } => Some(*timestamp),
+        MarketEvent::Candle { close_time, .. } => Some(*close_time),
+    }
+}
+
+async fn emit_alert(cfg: &ObservabilityConfig, alert_type: &str, message: String) {
+    if let Err(err) = send_alert(cfg, alert_type, &message).await {
+        tracing::warn!(error = %err, alert_type, "alert webhook delivery failed; continuing");
+    }
+}
+
+/// Flush one UTC day's equity snapshot, risk state, daily_stats, and optional
+/// JSON/Markdown report for every account. Called on UTC rollover and shutdown.
+#[allow(clippy::too_many_arguments)]
+async fn flush_day_stats(
+    ledger: &Arc<Mutex<PaperLedger>>,
+    report_dir: Option<&Path>,
+    accounts: &[(&str, &PaperFillBroker, &RiskManager, &dyn Strategy)],
+    last_prices: &HashMap<String, Decimal>,
+    fx: &GbpFxRates,
+    day: chrono::NaiveDate,
+    starting_equity: Decimal,
+    stale_feed_seconds: u64,
+    uptime_seconds: u64,
+) {
+    let l = ledger.lock().await;
+    for &(acct, brk, rm, strat) in accounts {
+        let open_exp = open_exposure_gbp(brk, last_prices, fx);
+        let eq = brk.quote_cash() + open_exp;
+        let _ = l.record_equity_snapshot(acct, eq);
+        let _ = l.save_risk_state(acct, rm);
+        persist_strategy_states(&l, acct, strat);
+        let day_open = if rm.day_open_equity_gbp > Decimal::ZERO {
+            rm.day_open_equity_gbp
+        } else {
+            starting_equity
+        };
+        let day_fills: Vec<PaperFill> = brk
+            .fills()
+            .into_iter()
+            .filter(|f| f.filled_at_utc.date_naive() == day)
+            .collect();
+        let fees_gbp: Decimal = day_fills
+            .iter()
+            .map(|f| {
+                let rate = Symbol::parse(&f.symbol)
+                    .map(|s| fx.gbp_per_quote_unit(&s))
+                    .unwrap_or(Decimal::ONE);
+                f.fee_amount * rate
+            })
+            .sum();
+        let day_in = DailyDayInput {
+            utc_date: day,
+            realized_pnl_gbp: eq - day_open,
+            unrealized_pnl_gbp: Decimal::ZERO,
+            gross_edge_gbp: (eq - day_open).max(Decimal::ZERO),
+            fees_gbp,
+            slippage_gbp: Decimal::ZERO,
+            trade_count: day_fills.len(),
+            win_count: 0,
+            max_intraday_drawdown_bps: rm.max_intraday_drawdown_bps,
+            cost_gate_rejections: 0,
+            stale_feed_seconds,
+            uptime_seconds,
+            halt_events: usize::from(rm.daily_loss_halted || rm.manual_or_error_halted),
+            profit_lock_events: usize::from(rm.profit_locked),
+            regime_seconds: BTreeMap::new(),
+        };
+        let _ = l.upsert_daily_stats(acct, &day_in, day_open, eq, rm.day_peak_equity_gbp);
+        if let Some(dir) = report_dir {
+            let _ = std::fs::create_dir_all(dir);
+            let hist = l.load_daily_stats(acct, 30).unwrap_or_default();
+            let rep = compute_report(&day_in, &hist);
+            let _ = std::fs::write(
+                dir.join(format!("{acct}-{}.json", rep.utc_date)),
+                serde_json::to_string_pretty(&rep).unwrap_or_default(),
+            );
+            let _ = std::fs::write(
+                dir.join(format!("{acct}-{}.md", rep.utc_date)),
+                render_markdown(&rep),
+            );
+        }
+    }
 }
 
 /// Day P&L in bps measured from the day's opening equity.
@@ -424,9 +523,12 @@ pub async fn run_daemon_until_shutdown(
 
     let obs_cfg = ObservabilityConfig {
         health_bind: cfg.health_bind,
-        alert_webhook_url: None,
+        alert_webhook_url: cfg.alert_webhook_url.clone(),
     };
-    let _health_addr = serve_health_endpoint(obs_cfg, shutdown_rx.clone()).await?;
+    let health = HealthState::new();
+    let _health_addr =
+        serve_health_endpoint_with_state(obs_cfg.clone(), shutdown_rx.clone(), health.clone())
+            .await?;
 
     let ledger = Arc::new(Mutex::new(
         PaperLedger::open(&cfg.db_path).map_err(|e| e.to_string())?,
@@ -437,6 +539,23 @@ pub async fn run_daemon_until_shutdown(
     let controls = DailyControlsConfig {
         profit_lock: cfg.profit_lock_mode,
         ..DailyControlsConfig::default()
+    };
+
+    let registry = AdapterRegistry::with_builtin();
+    let binance_adapter: Option<Arc<crate::adapter::binance::BinanceAdapter>> =
+        if cfg.venue == "binance" {
+            Some(Arc::new(crate::adapter::binance::BinanceAdapter::new()))
+        } else {
+            None
+        };
+    let adapter: Arc<dyn MarketDataAdapter> = if let Some(ba) = &binance_adapter {
+        Arc::clone(ba) as Arc<dyn MarketDataAdapter>
+    } else {
+        Arc::from(
+            registry
+                .create(&cfg.venue)
+                .ok_or_else(|| format!("unknown adapter: {}", cfg.venue))?,
+        )
     };
 
     let mut strat_a = TrendBreakoutStrategy::new_with_fx(
@@ -460,16 +579,12 @@ pub async fn run_daemon_until_shutdown(
         starting_equity,
         fee_schedule.clone(),
     ));
-    broker_a.set_latency_ms(0);
-    broker_b.set_latency_ms(0);
+    broker_a.set_gbp_fx_rates(fx.clone());
+    broker_b.set_gbp_fx_rates(fx.clone());
     for sym in &cfg.symbols {
-        let meta = crate::domain::InstrumentMeta {
-            symbol: sym.clone(),
-            order_min: Decimal::new(1, 4),
-            cost_min: Decimal::ONE,
-            tick_decimals: 2,
-            lot_decimals: 6,
-        };
+        let meta = adapter
+            .default_instrument_meta(sym)
+            .map_err(|e| e.to_string())?;
         broker_a.register_instrument(meta.clone());
         broker_b.register_instrument(meta);
     }
@@ -546,22 +661,18 @@ pub async fn run_daemon_until_shutdown(
         strat_b.rehydrate_symbol_states(states_b);
     }
 
-    let registry = AdapterRegistry::with_builtin();
-    let binance_adapter: Option<Arc<crate::adapter::binance::BinanceAdapter>> =
-        if cfg.venue == "binance" {
-            Some(Arc::new(crate::adapter::binance::BinanceAdapter::new()))
-        } else {
-            None
-        };
-    let adapter: Arc<dyn crate::adapter::MarketDataAdapter> = if let Some(ba) = &binance_adapter {
-        Arc::clone(ba) as Arc<dyn crate::adapter::MarketDataAdapter>
-    } else {
-        Arc::from(
-            registry
-                .create(&cfg.venue)
-                .ok_or_else(|| format!("unknown adapter: {}", cfg.venue))?,
+    health.set_kill_switch(kill_switch.is_engaged(), kill_switch.reason().to_owned());
+    let initial_stuck = broker_a.stuck_open_orders(Utc::now(), chrono::Duration::minutes(5))
+        + broker_b.stuck_open_orders(Utc::now(), chrono::Duration::minutes(5));
+    health.set_stuck_orders(initial_stuck);
+    if initial_stuck > 0 {
+        emit_alert(
+            &obs_cfg,
+            "stuck_order",
+            format!("{initial_stuck} recovered open paper order(s) older than 5 minutes"),
         )
-    };
+        .await;
+    }
     let subscribe_frames = adapter
         .subscribe_messages(&cfg.symbols, &cfg.intervals)
         .map_err(|e| e.to_string())?;
@@ -578,15 +689,14 @@ pub async fn run_daemon_until_shutdown(
         backoff: BackoffPolicy::default(),
         ping_interval: Duration::from_secs(20),
         stale_timeout: Duration::from_secs(120),
-        require_book_resync: false,
+        require_book_resync: true,
+        book_resync: None,
         max_session_duration: if cfg.venue == "binance" {
             Some(Duration::from_secs(24 * 3600))
         } else {
             None
         },
     };
-
-    let ws_shutdown_rx = shutdown_rx.clone();
     let seed_symbols = cfg.symbols.clone();
     let seed_rest_base = cfg.rest_base_override.clone().or_else(|| {
         if cfg.ws_url_override.is_none() {
@@ -595,6 +705,30 @@ pub async fn run_daemon_until_shutdown(
             None
         }
     });
+    let book_resync = match (&binance_adapter, &seed_rest_base) {
+        (Some(ba), Some(rest_base)) => {
+            let ba = Arc::clone(ba);
+            let rest_base = rest_base.clone();
+            let symbols = seed_symbols.clone();
+            Some(BookResync::new(move || {
+                let ba = Arc::clone(&ba);
+                let rest_base = rest_base.clone();
+                let symbols = symbols.clone();
+                async move {
+                    let http =
+                        crate::transport::PublicHttpClient::new(5).map_err(|e| e.to_string())?;
+                    ba.seed_depth_snapshots(&rest_base, &http, &symbols, 100)
+                        .await
+                        .map_err(|e| e.to_string())
+                }
+            }))
+        }
+        _ => None,
+    };
+    let mut ws_cfg = ws_cfg;
+    ws_cfg.book_resync = book_resync;
+
+    let ws_shutdown_rx = shutdown_rx.clone();
     let ws_handle = spawn_supervised(
         "market_data_adapter",
         BackoffPolicy::default(),
@@ -602,29 +736,9 @@ pub async fn run_daemon_until_shutdown(
         move || {
             let ws_cfg = ws_cfg.clone();
             let adapter = Arc::clone(&adapter);
-            let binance_adapter = binance_adapter.clone();
-            let seed_symbols = seed_symbols.clone();
-            let seed_rest_base = seed_rest_base.clone();
             let ev_tx = ev_tx.clone();
             let srx = ws_shutdown_rx.clone();
             async move {
-                if let (Some(ba), Some(rest_base)) = (&binance_adapter, &seed_rest_base) {
-                    if let Ok(http) = crate::transport::PublicHttpClient::new(5) {
-                        match ba
-                            .seed_depth_snapshots(rest_base, &http, &seed_symbols, 100)
-                            .await
-                        {
-                            Ok(snaps) => {
-                                for s in snaps {
-                                    let _ = ev_tx.send(s).await;
-                                }
-                            }
-                            Err(err) => {
-                                tracing::warn!(error = %err, "binance depth snapshot seed failed");
-                            }
-                        }
-                    }
-                }
                 run_public_ws_loop(ws_cfg, adapter, ev_tx, srx).await;
                 Ok(())
             }
@@ -644,6 +758,11 @@ pub async fn run_daemon_until_shutdown(
     let mut bars: HashMap<(Symbol, CandleInterval), Vec<OhlcBar>> = HashMap::new();
     let mut last_prices: HashMap<String, Decimal> = HashMap::new();
     let mut audit = MemoryAuditLog::new();
+    let mut current_day = today;
+    let started_at = Instant::now();
+    let mut stale_feed_seconds: u64 = 0;
+    let mut stale_alerted = false;
+    let mut stuck_alerted = false;
     let start_ts = Utc::now().to_rfc3339();
     audit.append(crate::audit::AuditEvent::StrategyConfigured {
         occurred_at_utc: start_ts.clone(),
@@ -673,12 +792,47 @@ pub async fn run_daemon_until_shutdown(
                 // force-flattens open longs at the end of the event.
                 let was_engaged_before_event = kill_switch.is_engaged();
 
+                // UTC rollover is driven by event timestamps on ticks, trades,
+                // and closed candles, flushing the closing day before the new
+                // day's baseline is captured.
+                if let Some(day) = event_timestamp(&ev).map(|ts| ts.date_naive()) {
+                    if day > current_day {
+                        flush_day_stats(
+                            &ledger,
+                            cfg.report_dir.as_deref(),
+                            &[
+                                ("strategy_a", &broker_a, &rm_a, &strat_a as &dyn Strategy),
+                                ("strategy_b", &broker_b, &rm_b, &strat_b as &dyn Strategy),
+                            ],
+                            &last_prices,
+                            &fx,
+                            current_day,
+                            starting_equity,
+                            stale_feed_seconds,
+                            started_at.elapsed().as_secs().min(86_400),
+                        )
+                        .await;
+                        current_day = day;
+                        stale_feed_seconds = 0;
+                    }
+                }
+
                 if let MarketEvent::Status { status, .. } = &ev {
                     let now_s = Utc::now().to_rfc3339();
                     match status {
                         FeedStatus::Stale => {
                             rm_a.set_feed_stale(120, &mut audit, &now_s);
                             rm_b.set_feed_stale(120, &mut audit, &now_s);
+                            stale_feed_seconds = stale_feed_seconds.saturating_add(120);
+                            if !stale_alerted {
+                                stale_alerted = true;
+                                emit_alert(
+                                    &obs_cfg,
+                                    "stale_feed",
+                                    "market data feed stale for 120s".to_owned(),
+                                )
+                                .await;
+                            }
                         }
                         FeedStatus::Disconnected => {
                             rm_a.record_error(&mut kill_switch, &mut audit, &now_s);
@@ -687,11 +841,13 @@ pub async fn run_daemon_until_shutdown(
                         FeedStatus::Connected => {
                             rm_a.record_success();
                             rm_b.record_success();
+                            stale_alerted = false;
                         }
                         FeedStatus::Reconnecting => {}
                     }
                     // Feed health gates the regime: stale feeds yield Regime::Stale.
                     feed_stale = !matches!(status, FeedStatus::Connected);
+                    health.set_feed_status(*status);
                     let l = ledger.lock().await;
                     let _ = l.save_risk_state("strategy_a", &rm_a);
                     let _ = l.save_risk_state("strategy_b", &rm_b);
@@ -996,62 +1152,54 @@ pub async fn run_daemon_until_shutdown(
                         persist_strategy_states(&l, acct, &*strat);
                     }
                 }
+
+                let engaged_now = kill_switch.is_engaged();
+                health.set_kill_switch(engaged_now, kill_switch.reason().to_owned());
+                if !was_engaged_before_event && engaged_now {
+                    emit_alert(
+                        &obs_cfg,
+                        "kill_switch",
+                        format!("kill switch engaged: {}", kill_switch.reason()),
+                    )
+                    .await;
+                }
+
+                let now_for_stuck = event_timestamp(&ev).unwrap_or_else(Utc::now);
+                let stuck = broker_a.stuck_open_orders(now_for_stuck, chrono::Duration::minutes(5))
+                    + broker_b.stuck_open_orders(now_for_stuck, chrono::Duration::minutes(5));
+                health.set_stuck_orders(stuck);
+                if stuck > 0 && !stuck_alerted {
+                    stuck_alerted = true;
+                    emit_alert(
+                        &obs_cfg,
+                        "stuck_order",
+                        format!("{stuck} open paper order(s) older than 5 minutes"),
+                    )
+                    .await;
+                } else if stuck == 0 {
+                    stuck_alerted = false;
+                }
             }
         }
     }
 
-    // Flush final snapshots, daily_stats, and optional JSON/Markdown report on shutdown.
-    {
-        let l = ledger.lock().await;
-        for (acct, brk, rm, strat) in [
+    // Flush the current UTC day's snapshots, daily_stats, and optional
+    // JSON/Markdown report on graceful shutdown.
+    flush_day_stats(
+        &ledger,
+        cfg.report_dir.as_deref(),
+        &[
             ("strategy_a", &broker_a, &rm_a, &strat_a as &dyn Strategy),
             ("strategy_b", &broker_b, &rm_b, &strat_b as &dyn Strategy),
-        ] {
-            let open_exp = open_exposure_gbp(brk.as_ref(), &last_prices, &fx);
-            let eq = brk.quote_cash() + open_exp;
-            let _ = l.record_equity_snapshot(acct, eq);
-            let _ = l.save_risk_state(acct, rm);
-            persist_strategy_states(&l, acct, strat);
-            // Daily stats measure from the day's opening equity, not the
-            // original funded stake; a day that opened above the stake can be red.
-            let day_open = if rm.day_open_equity_gbp > Decimal::ZERO {
-                rm.day_open_equity_gbp
-            } else {
-                starting_equity
-            };
-            let day_in = DailyDayInput {
-                utc_date: Utc::now().date_naive(),
-                realized_pnl_gbp: eq - day_open,
-                unrealized_pnl_gbp: Decimal::ZERO,
-                gross_edge_gbp: (eq - day_open).max(Decimal::ZERO),
-                fees_gbp: brk.fills().iter().map(|f| f.fee_amount).sum(),
-                slippage_gbp: Decimal::ZERO,
-                trade_count: brk.fills().len(),
-                win_count: 0,
-                max_intraday_drawdown_bps: rm.max_intraday_drawdown_bps,
-                cost_gate_rejections: 0,
-                stale_feed_seconds: 0,
-                uptime_seconds: 86_400,
-                halt_events: usize::from(rm.daily_loss_halted || rm.manual_or_error_halted),
-                profit_lock_events: usize::from(rm.profit_locked),
-                regime_seconds: BTreeMap::new(),
-            };
-            let _ = l.upsert_daily_stats(acct, &day_in, day_open, eq, rm.day_peak_equity_gbp);
-            if let Some(dir) = &cfg.report_dir {
-                let _ = std::fs::create_dir_all(dir);
-                let hist = l.load_daily_stats(acct, 30).unwrap_or_default();
-                let rep = compute_report(&day_in, &hist);
-                let _ = std::fs::write(
-                    dir.join(format!("{acct}-{}.json", rep.utc_date)),
-                    serde_json::to_string_pretty(&rep).unwrap_or_default(),
-                );
-                let _ = std::fs::write(
-                    dir.join(format!("{acct}-{}.md", rep.utc_date)),
-                    render_markdown(&rep),
-                );
-            }
-        }
-    }
+        ],
+        &last_prices,
+        &fx,
+        current_day,
+        starting_equity,
+        stale_feed_seconds,
+        started_at.elapsed().as_secs().min(86_400),
+    )
+    .await;
 
     let _ = ws_handle.await;
     Ok(())

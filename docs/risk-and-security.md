@@ -29,7 +29,7 @@ The engine is the authority for limits. Prompts, signal rationale, and `suggeste
 
 ## GBP conversion
 
-Exposure and signal sizing are GBP-denominated. Non-GBP-quoted symbols convert through a GBP-per-quote-unit rate loaded from `config/fx.example.yaml` via `load_gbp_fx_yaml` in `engine/src/config.rs` (`GbpFxRates` in `engine/src/fx.rs`). GBP-quoted pairs, symbols missing from the map, and zero or negative configured rates all convert 1:1, never to zero. The rates are reviewed paper-phase placeholders, not market data; the paper broker's own cash accounting is converted in a later phase.
+Exposure and signal sizing are GBP-denominated. Non-GBP-quoted symbols convert through a GBP-per-quote-unit rate loaded from `config/fx.example.yaml` via `load_gbp_fx_yaml` in `engine/src/config.rs` (`GbpFxRates` in `engine/src/fx.rs`). GBP-quoted pairs, symbols missing from the map, and zero or negative configured rates all convert 1:1, never to zero. The rates are reviewed paper-phase placeholders, not market data. The daemon wires these rates into the paper broker and ledger so non-GBP fill notional and fees debit/credit GBP cash at the fill's recorded `gbp_fx_rate` (tagged `paper_fx`); GBP-quoted fills stay 1:1 and tagged `native_gbp`.
 
 ## Kill switch
 

@@ -49,6 +49,7 @@ pub fn run_deterministic_replay(
 ) -> (BacktestKpis, Vec<FeatureTrainingRow>) {
     let broker = PaperFillBroker::new("paper", starting_equity_gbp, fee_schedule.clone());
     broker.set_latency_ms(0);
+    broker.set_gbp_fx_rates(fx.clone());
     let allowlist = Allowlist::example_liquid_crypto();
     let mut kill_switch = KillSwitch::clear("backtest replay").unwrap();
     let mut rm = RiskManager::new(
