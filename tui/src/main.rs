@@ -1,0 +1,84 @@
+//! `ballast-tui`: read-only operator shell for the ballast paper trading engine.
+
+#![forbid(unsafe_code)]
+
+use ballast_tui::app::{poll_once, run_tui, use_plain_mode, App};
+use ballast_tui::{render_plain, HealthUrl, ViewState};
+use clap::Parser;
+use std::io::{IsTerminal, Write};
+use std::path::PathBuf;
+use std::time::Duration;
+
+#[derive(Parser)]
+#[command(
+    name = "ballast-tui",
+    version,
+    about = "Read-only operator shell for the ballast paper trading engine"
+)]
+struct Cli {
+    /// Print one plain-text status snapshot instead of the full-screen TUI.
+    #[arg(long)]
+    plain: bool,
+    /// SQLite audit ledger path, opened query_only and never written.
+    #[arg(long, env = "BALLAST_AUDIT_DB", default_value = "data/ballast.sqlite")]
+    db: PathBuf,
+    /// Loopback-only engine health endpoint URL.
+    #[arg(
+        long,
+        env = "BALLAST_HEALTH_URL",
+        default_value = "http://127.0.0.1:9100/health"
+    )]
+    health_url: String,
+    /// Health poll interval in milliseconds.
+    #[arg(long, default_value_t = 1000)]
+    poll_ms: u64,
+}
+
+#[tokio::main]
+async fn main() {
+    std::process::exit(run().await);
+}
+
+async fn run() -> i32 {
+    let cli = Cli::parse();
+    let health_url = match HealthUrl::parse(&cli.health_url) {
+        Ok(url) => url,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return 2;
+        }
+    };
+    let outcome = poll_once(&cli.db, &health_url);
+    let ledger_ok = outcome.ledger.is_ok();
+    let mut state = ViewState::new();
+    state.apply_poll(&outcome);
+
+    let term = std::env::var("TERM").ok();
+    let plain = use_plain_mode(cli.plain, std::io::stdout().is_terminal(), term.as_deref());
+    if plain {
+        print_plain(&state);
+        return if ledger_ok { 0 } else { 1 };
+    }
+
+    let poll_interval = Duration::from_millis(cli.poll_ms.max(50));
+    let app = App::new(state.clone(), poll_interval);
+    match run_tui(app, cli.db, health_url).await {
+        Ok(()) => 0,
+        Err(err) => {
+            eprintln!("tui error: {err}");
+            print_plain(&state);
+            if ledger_ok {
+                0
+            } else {
+                1
+            }
+        }
+    }
+}
+
+fn print_plain(state: &ViewState) {
+    let text = render_plain(state);
+    let mut out = std::io::stdout();
+    let _ = out.write_all(text.as_bytes());
+    let _ = out.flush();
+}

@@ -1,0 +1,7 @@
+{
+  "status": "stuck",
+  "mode": "paper",
+  "reason": "2 open order(s) stuck",
+  "kill_switch_engaged": false,
+  "stuck_orders": 2
+}
