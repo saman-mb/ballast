@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 mod analyst;
 mod charts;
+mod local;
 mod model;
 mod research;
 mod resident;
@@ -199,6 +200,7 @@ struct Desk {
     capture: Option<PathBuf>,
     frames: u8,
     forced_demo: bool,
+    local: local::Local,
 }
 impl Desk {
     fn new(ctx: &Context, root: PathBuf, mut prefs: Prefs, opt: Options) -> Self {
@@ -299,6 +301,7 @@ impl Desk {
             capture: opt.capture,
             frames: 0,
             forced_demo: opt.demo,
+            local: local::Local::default(),
         };
         app.request_chart();
         app

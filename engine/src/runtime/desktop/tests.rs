@@ -23,6 +23,8 @@ async fn isolated_desktop_session_controls_only_its_own_paper_engine() {
          INSERT INTO risk_rejections VALUES ('r1','signal1','2026-01-01T10:01:00Z','stale','feed stale','strategy_a');
          INSERT INTO equity_snapshots VALUES ('3','strategy_a','2026-01-01T10:01:00Z','999');
          INSERT INTO equity_snapshots VALUES ('4','strategy_b','2026-01-01T10:01:01Z','123');
+         INSERT INTO daily_stats SELECT '2025-12-30',account_id,'100','111.11','120','0','0','0','0','0','0','0',0,0,0,0,0,0,0,0,'{}',NULL FROM paper_accounts;
+         INSERT INTO daily_stats SELECT '2025-12-31',account_id,'100','112.01','120','0','0','0','0','0','0','0',0,0,0,0,0,0,0,0,'{}',NULL FROM paper_accounts WHERE account_id='strategy_b';
          INSERT INTO equity_snapshots VALUES ('5','strategy_a_shadow','2026-01-01T10:00:00Z','987');"
     ).unwrap();
     let (tx, rx) = watch::channel(false);
@@ -56,15 +58,17 @@ async fn isolated_desktop_session_controls_only_its_own_paper_engine() {
     assert_eq!(snapshot["equity"][1]["account_id"], "strategy_b");
     assert_eq!(snapshot["positions"][0]["quantity"], "0.01");
     assert_eq!(snapshot["positions"].as_array().unwrap().len(), 1);
-    assert_eq!(snapshot["risk"][0]["day_peak_equity_gbp"],"108");
-    assert_eq!(snapshot["accounts"][0]["exit_owner"],"owner_a");
-    assert_eq!(snapshot["positions"][0]["peak_since_entry"],"8");
-    assert_eq!(snapshot["positions"][0]["trailing_stop"],"6.50");
-    assert_eq!(snapshot["rejections"][0]["reason"],"feed stale");
-    assert_eq!(snapshot["rejections"][0]["symbol"],"BTC/GBP");
-    assert_eq!(snapshot["signals"][0]["account_id"],"strategy_a");
-    assert_eq!(snapshot["portfolio_equity"].as_array().unwrap().len(),1);
-    assert_eq!(snapshot["portfolio_equity"][0]["equity_gbp"],"305.05");
+    assert_eq!(snapshot["risk"][0]["day_peak_equity_gbp"], "108");
+    assert_eq!(snapshot["accounts"][0]["exit_owner"], "owner_a");
+    assert_eq!(snapshot["positions"][0]["peak_since_entry"], "8");
+    assert_eq!(snapshot["positions"][0]["trailing_stop"], "6.50");
+    assert_eq!(snapshot["rejections"][0]["reason"], "feed stale");
+    assert_eq!(snapshot["rejections"][0]["symbol"], "BTC/GBP");
+    assert_eq!(snapshot["signals"][0]["account_id"], "strategy_a");
+    assert_eq!(snapshot["portfolio_equity"].as_array().unwrap().len(), 2);
+    assert_eq!(snapshot["portfolio_equity"][0]["source"], "day_end");
+    assert_eq!(snapshot["portfolio_equity"][0]["equity_gbp"], "222.22");
+    assert_eq!(snapshot["portfolio_equity"][1]["equity_gbp"], "305.05");
     assert!(snapshot["weekly"].is_object());
     assert!(snapshot.get("secret").is_none());
     assert!(client

@@ -4,6 +4,9 @@
 #[path = "charts/tests.rs"]
 mod tests;
 
+#[path = "charts/layout.rs"]
+mod layout;
+use layout::{prior_curve, Plot};
 #[path = "charts/paint.rs"]
 mod paint;
 #[path = "charts/studies.rs"]
@@ -46,7 +49,7 @@ fn marker_index(bars: &[Bar], time: i64, replay: bool) -> Option<usize> {
     bars.partition_point(|b| b.time <= time).checked_sub(1)
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 enum Style {
     #[default]
     Candles,
@@ -195,6 +198,7 @@ struct Alert {
     above: bool,
 }
 
+#[derive(Clone, Copy, PartialEq)]
 struct View {
     count: usize,
     offset: f32,
@@ -230,12 +234,13 @@ impl View {
 pub struct Charts {
     symbol: String,
     interval: String,
-    style: Style,
-    enabled: [bool; STUDIES.len()],
-    studies: Studies,
+    plots: [Plot; 2],
+    studies: [Studies; 2],
     view: View,
-    overview: bool,
-    events: bool,
+    detached: bool,
+    window_size: [f32; 2],
+    restored: bool,
+    crosshair: [Option<i64>; 2],
     tool: Tool,
     drawings: Vec<Drawing>,
     anchor: Option<Anchor>,
@@ -248,18 +253,16 @@ pub struct Charts {
 
 impl Default for Charts {
     fn default() -> Self {
-        let mut enabled = [false; STUDIES.len()];
-        enabled[Study::Volume as usize] = true;
-        enabled[Study::Ema as usize] = true;
         Self {
             symbol: String::new(),
             interval: String::new(),
-            style: Style::default(),
-            enabled,
-            studies: Studies::default(),
+            plots: [Plot::default(), Plot::comparison()],
+            studies: Default::default(),
             view: View::default(),
-            overview: true,
-            events: true,
+            detached: false,
+            window_size: [940., 640.],
+            restored: false,
+            crosshair: [None; 2],
             tool: Tool::Cursor,
             drawings: Vec::new(),
             anchor: None,
@@ -317,8 +320,13 @@ impl Charts {
         });
     }
 
+    pub fn replaying(&self) -> bool {
+        self.replay.is_some()
+    }
+
     fn reset_view(&mut self) {
-        self.view = View::default();
+        self.view.offset = 0.;
+        self.crosshair = [None; 2];
         self.anchor = None;
         self.tool = Tool::Cursor;
         self.drawings.clear();
@@ -339,6 +347,7 @@ impl Charts {
             self.replay = None;
             self.reset_view();
         }
+        self.restore_layout(ui.ctx());
         self.toolbar(ui, symbol, bars);
         if let Some(latest) = bars.last().filter(|_| !self.quotes.contains_key(symbol)) {
             self.check_alerts(symbol, latest.close);
@@ -359,17 +368,33 @@ impl Charts {
             bars
         };
 
-        let active: Vec<_> = STUDIES
-            .into_iter()
-            .filter(|s| self.enabled[*s as usize])
-            .collect();
-        self.studies.update(bars, self.enabled);
+        if !self.detached {
+            self.crosshair[1] = None;
+        }
+        self.show_plot(ui, bars, markers, 0, replaying);
+        if self.detached {
+            self.show_comparison(ui.ctx(), bars, markers, replaying);
+        }
+        self.replay = replay;
+        self.save_layout(ui.ctx());
+    }
+
+    fn show_plot(
+        &mut self,
+        ui: &mut Ui,
+        bars: &[Bar],
+        markers: &[Marker],
+        pane: usize,
+        replaying: bool,
+    ) {
+        self.studies[pane].update(bars, self.plots[pane].enabled);
+        self.crosshair[pane] = None;
         let (rect, response) = ui.allocate_exact_size(
             ui.available_size().max(vec2(1., 1.)),
             egui::Sense::click_and_drag(),
         );
         if !bars.is_empty() && rect.width() >= 180. && rect.height() >= 100. {
-            self.canvas(ui, response, bars, markers, &active, replaying);
+            self.canvas(ui, response, bars, markers, pane, replaying);
         } else {
             let message = if bars.is_empty() {
                 "No bars for this market and interval"
@@ -384,31 +409,16 @@ impl Charts {
                 ui.visuals().weak_text_color(),
             );
         }
-        self.replay = replay;
     }
 
     fn toolbar(&mut self, ui: &mut Ui, symbol: &str, bars: &[Bar]) {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 5.;
-            egui::ComboBox::from_id_salt("chart-type")
-                .width(90.)
-                .selected_text(self.style.title())
-                .show_ui(ui, |ui| {
-                    for style in STYLES {
-                        ui.selectable_value(&mut self.style, style, style.title());
-                    }
-                });
-            ui.menu_button("Indicators", |ui| {
-                for study in STUDIES {
-                    if study == Study::Volume {
-                        ui.separator();
-                    }
-                    ui.checkbox(&mut self.enabled[study as usize], study.title());
-                }
-                ui.separator();
-                ui.checkbox(&mut self.events, "Event markers");
-                ui.checkbox(&mut self.overview, "Overview strip");
-            });
+            self.plots[0].controls(ui);
+            ui.toggle_value(&mut self.detached, "Compare")
+                .on_hover_text(
+                    "Open a linked chart window with independent indicators for a second display.",
+                );
             ui.menu_button(self.tool.title(), |ui| {
                 for tool in [
                     Tool::Cursor,

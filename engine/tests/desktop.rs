@@ -31,6 +31,42 @@ fn desktop_flag_cannot_be_combined_with_live_preflight() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn desktop_can_detach_and_attach_to_the_same_isolated_paper_daemon() {
     let tmp = tempfile::tempdir().unwrap();
+    // Re-exec in an isolated profile so relative paths cannot resolve against
+    // the checkout and parallel tests retain their own working directory.
+    if std::env::var_os("BALLAST_TEST_PACKAGED_PROFILE").is_none() {
+        let config = tmp.path().join("config");
+        std::fs::create_dir(&config).unwrap();
+        for (name, content) in [
+            ("agent", include_str!("../../config/agent.example.yaml")),
+            ("fees", include_str!("../../config/fees.example.yaml")),
+            ("fx", include_str!("../../config/fx.example.yaml")),
+            ("risk", include_str!("../../config/risk.example.yaml")),
+            (
+                "allowlist",
+                include_str!("../../config/allowlist.example.yaml"),
+            ),
+        ] {
+            std::fs::write(config.join(format!("{name}.example.yaml")), content).unwrap();
+        }
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "desktop_can_detach_and_attach_to_the_same_isolated_paper_daemon",
+            ])
+            .env("BALLAST_TEST_PACKAGED_PROFILE", "1")
+            .env("BALLAST_MODE", "paper")
+            .current_dir(tmp.path())
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+        return;
+    }
     let dir = tmp.path().join("session");
     let db = tmp.path().join("paper.sqlite");
     let feed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -42,10 +78,6 @@ async fn desktop_can_detach_and_attach_to_the_same_isolated_paper_daemon() {
     });
     let cfg = DaemonConfig {
         db_path: db.clone(),
-        risk_config_path: "../config/risk.example.yaml".into(),
-        fees_config_path: "../config/fees.example.yaml".into(),
-        fx_config_path: "../config/fx.example.yaml".into(),
-        agent_config_path: tmp.path().join("absent.yaml"),
         venue: "mock".into(),
         ws_url_override: Some(format!("ws://{addr}")),
         health_bind: "127.0.0.1:0".parse().unwrap(),
@@ -73,6 +105,7 @@ async fn desktop_can_detach_and_attach_to_the_same_isolated_paper_daemon() {
         loop {
             let s = client.snapshot().unwrap();
             if s["telemetry"]["venue"] == "mock" {
+                assert_eq!(s["portfolio_equity"][0]["source"], "mark");
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;

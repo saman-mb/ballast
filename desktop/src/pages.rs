@@ -8,6 +8,9 @@ impl Desk {
             ("Orders", "orders", "created_at_utc"),
             ("Decisions", "decisions", "timestamp_utc"),
             ("Audit", "audit", "occurred_at_utc"),
+            ("Rejections", "rejections", "rejected_at_utc"),
+            ("Signals", "signals", "received_at_utc"),
+            ("Changes", "strategy_changes", "changed_at"),
         ];
         ui.horizontal_wrapped(|ui| {
             for (i, (n, _, _)) in tabs.iter().enumerate() {
@@ -56,6 +59,24 @@ impl Desk {
                     "{}    {}",
                     s(&r["local_model"]["action"]),
                     s(&r["action_taken"])
+                ),
+                4 => format!(
+                    "{}     {}     {}",
+                    s(&r["symbol"]),
+                    s(&r["account_id"]),
+                    s(&r["reason"])
+                ),
+                5 => format!(
+                    "{}     {}     {}",
+                    s(&r["symbol"]),
+                    s(&r["side"]),
+                    s(&r["intent"])
+                ),
+                6 => format!(
+                    "{}     {} to {}",
+                    s(&r["account_id"]),
+                    s(&r["previous"]),
+                    s(&r["active"])
                 ),
                 _ => format!("{}   {}", s(&r["kind"]), s(&r["reason"])),
             };
@@ -382,12 +403,11 @@ impl Desk {
                 ))
             } else {
                 self.waiting = true;
-                self.send(Job::Ask(
-                    q,
-                    s(&self.snap["session_id"]).into(),
-                    self.prefs.model_port,
-                    self.prefs.model.clone(),
-                ));
+                let (port, model) = self
+                    .local
+                    .endpoint()
+                    .unwrap_or_else(|| (self.prefs.model_port, self.prefs.model.clone()));
+                self.send(Job::Ask(q, s(&self.snap["session_id"]).into(), port, model));
             }
             while self.prefs.history.len() > 39 {
                 self.prefs.history.remove(0);

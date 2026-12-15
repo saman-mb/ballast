@@ -99,6 +99,15 @@ impl Portfolio {
                 points.push((t, a + b));
             }
         }
+        if let Some(series) = v["portfolio_equity"].as_array() {
+            points = series
+                .iter()
+                .filter_map(|r| {
+                    let t = ts(&r["recorded_at_utc"]);
+                    (t > 0).then_some((t, num(&r["equity_gbp"])?))
+                })
+                .collect();
+        }
         let value = points.last().map(|p| p.1);
         Self {
             points,
@@ -187,12 +196,14 @@ pub fn markers(v: &V, pair: &str) -> Vec<Marker> {
         })
         .collect();
     for (key, at, label, detail) in [
+        ("rejections", "rejected_at_utc", "code", "reason"),
+        ("strategy_changes", "changed_at", "active", "previous"),
         ("orders", "created_at_utc", "status", "order_type"),
         ("decisions", "timestamp_utc", "action_taken", "summary"),
         ("audit", "occurred_at_utc", "kind", "reason"),
     ] {
         for r in rows(&v[key]).iter().take(100) {
-            if key == "orders" && (!control(r) || r["symbol"] != pair) {
+            if matches!(key, "orders" | "rejections") && (!control(r) || r["symbol"] != pair) {
                 continue;
             }
             items.push(Marker {

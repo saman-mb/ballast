@@ -61,11 +61,17 @@ fn view_stays_bounded_when_history_shrinks() {
 fn chart_draws_all_modes_and_handles_no_data() {
     let ctx = egui::Context::default();
     let mut charts = Charts {
-        enabled: [true; STUDIES.len()],
+        plots: [
+            Plot {
+                enabled: [true; STUDIES.len()],
+                ..Default::default()
+            },
+            Plot::comparison(),
+        ],
         ..Charts::default()
     };
     for style in STYLES {
-        charts.style = style;
+        charts.plots[0].style = style;
         for size in [0, 1, 60] {
             let bars = history(size);
             let output = ctx.run(Default::default(), |ctx| {
@@ -181,9 +187,15 @@ fn chart_mesh_is_finite_on_narrow_and_wide_views_in_both_themes() {
     let mut charts = Charts {
         symbol: "BTC".into(),
         interval: "5m".into(),
-        style: Style::Area,
         replay: Some(Replay::new(&bars)),
-        enabled: [true; STUDIES.len()],
+        plots: [
+            Plot {
+                style: Style::Area,
+                enabled: [true; STUDIES.len()],
+                ..Default::default()
+            },
+            Plot::comparison(),
+        ],
         drawings: [Tool::Level, Tool::Trend, Tool::Measure, Tool::Fib]
             .into_iter()
             .map(|tool| Drawing {
@@ -224,21 +236,23 @@ fn chart_mesh_is_finite_on_narrow_and_wide_views_in_both_themes() {
 
 #[test]
 fn layout_round_trips_without_replay_alerts_or_prices() {
-    let ctx=egui::Context::default();
+    let ctx = egui::Context::default();
     ctx.set_embed_viewports(true);
-    let mut charts=Charts::default();
-    charts.view.count=24;
-    charts.detached=true;
-    charts.plots[0].style=Style::Ohlc;
-    charts.plots[1].enabled[Study::Rsi as usize]=true;
-    charts.plots[1].previous=true;
-    charts.arm("BTC",140.,100.);
+    let mut charts = Charts::default();
+    charts.view.count = 24;
+    charts.window_size = [1200., 710.];
+    charts.detached = true;
+    charts.plots[0].style = Style::Ohlc;
+    charts.plots[1].enabled[Study::Rsi as usize] = true;
+    charts.plots[1].previous = true;
+    charts.arm("BTC", 140., 100.);
     charts.save_layout(&ctx);
-    let mut restored=Charts::default();
+    let mut restored = Charts::default();
     restored.restore_layout(&ctx);
-    assert_eq!(restored.view.count,24);
+    assert_eq!(restored.view.count, 24);
+    assert_eq!(restored.window_size, [1200., 710.]);
     assert!(restored.detached && restored.plots[1].previous);
-    assert_eq!(restored.plots[0].style,Style::Ohlc);
+    assert_eq!(restored.plots[0].style, Style::Ohlc);
     assert!(restored.plots[1].enabled[Study::Rsi as usize]);
     assert!(restored.alerts.is_empty() && restored.quotes.is_empty());
     assert!(!restored.replaying());
@@ -246,25 +260,30 @@ fn layout_round_trips_without_replay_alerts_or_prices() {
 
 #[test]
 fn comparison_uses_only_the_preceding_range_and_no_future_data() {
-    let mut bars=history(120);
-    let expected=prior_curve(&bars[..60],30..60).unwrap();
-    assert_eq!(expected.len(),30);
-    assert!((expected[0]-bars[0].close*bars[30].open/bars[0].open).abs()<1e-8);
-    assert!(prior_curve(&bars,29..60).is_none());
-    bars[60].close=1e9;
-    assert_eq!(expected,prior_curve(&bars,30..60).unwrap());
+    let mut bars = history(120);
+    let expected = prior_curve(&bars[..60], 30..60).unwrap();
+    assert_eq!(expected.len(), 30);
+    assert!((expected[0] - bars[0].close * bars[30].open / bars[0].open).abs() < 1e-8);
+    assert!(prior_curve(&bars, 29..60).is_none());
+    bars[60].close = 1e9;
+    assert_eq!(expected, prior_curve(&bars, 30..60).unwrap());
 }
 
 #[test]
 fn embedded_comparison_uses_the_same_replay_prefix() {
-    let ctx=egui::Context::default();
+    let ctx = egui::Context::default();
     ctx.set_embed_viewports(true);
-    let bars=history(120);
-    let mut charts=Charts {symbol:"BTC".into(),interval:"1h".into(),detached:true,
-        replay:Some(Replay::new(&bars)),..Default::default()};
-    let _=ctx.run(Default::default(),|ctx|{
-        egui::CentralPanel::default().show(ctx,|ui|charts.show(ui,"BTC","1h",&bars,&[]));
+    let bars = history(120);
+    let mut charts = Charts {
+        symbol: "BTC".into(),
+        interval: "1h".into(),
+        detached: true,
+        replay: Some(Replay::new(&bars)),
+        ..Default::default()
+    };
+    let _ = ctx.run(Default::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| charts.show(ui, "BTC", "1h", &bars, &[]));
     });
-    assert_eq!(charts.studies[0].values(Study::Volume).len(),60);
-    assert_eq!(charts.studies[1].values(Study::Rsi).len(),60);
+    assert_eq!(charts.studies[0].values(Study::Volume).len(), 60);
+    assert_eq!(charts.studies[1].values(Study::Rsi).len(), 60);
 }

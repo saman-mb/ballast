@@ -452,6 +452,8 @@ fn flush_day_stats(
     } else {
         None
     };
+    // A single instant identifies the marks that belong to this atomic flush.
+    let marked_at = Utc::now().to_rfc3339();
     for slot in accounts {
         let (acct, brk, rm, strat) = (
             slot.id,
@@ -462,7 +464,7 @@ fn flush_day_stats(
         let uptime_seconds = slot.coverage.active.num_seconds() as u64;
         let stale_feed_seconds = slot.coverage.stale.num_seconds() as u64;
         let eq = brk.quote_cash() + open_exposure_gbp(brk, last_prices, fx);
-        l.record_equity_snapshot(acct, eq)
+        l.record_equity_snapshot_at(acct, eq, &marked_at)
             .map_err(|e| e.to_string())?;
         l.save_risk_state(acct, rm).map_err(|e| e.to_string())?;
         for (sym, state) in strat.symbol_states() {

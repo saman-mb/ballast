@@ -174,9 +174,15 @@ impl Charts {
         response: egui::Response,
         bars: &[Bar],
         markers: &[Marker],
-        active: &[Study],
+        pane: usize,
         replay: bool,
     ) {
+        let settings = self.plots[pane];
+        let active: Vec<_> = STUDIES
+            .into_iter()
+            .filter(|s| settings.enabled[*s as usize])
+            .collect();
+        let studies = &self.studies[pane];
         let ink = Ink::new(ui.visuals().dark_mode);
         let rect = response.rect;
         let p = ui.painter_at(rect);
@@ -184,7 +190,7 @@ impl Charts {
         let axis_width = if rect.width() > 510. { 94. } else { 74. };
         let left = rect.left() + 10.;
         let right = rect.right() - axis_width;
-        let overview = self.overview && rect.height() > 325. && bars.len() > 1;
+        let overview = settings.overview && rect.height() > 325. && bars.len() > 1;
         let bottom = rect.bottom() - if overview { 67. } else { 26. };
         let mut plot = Rect::from_min_max(pos2(left, rect.top() + 41.), pos2(right, bottom));
         let secondary = active.iter().filter(|s| !s.overlay()).count();
@@ -226,17 +232,28 @@ impl Charts {
             start: range.start,
             step: plot.width() / shown.len() as f32,
         };
-        let index = inside.map_or(range.end - 1, |pos| axis.index(pos.x, shown.len()));
+        let local = inside.map(|pos| axis.index(pos.x, shown.len()));
+        self.crosshair[pane] = local.map(|i| bars[i].time);
+        let linked = self.crosshair[1 - pane]
+            .and_then(|time| bars.binary_search_by_key(&time, |bar| bar.time).ok())
+            .filter(|i| range.contains(i));
+        let index = local.or(linked).unwrap_or(range.end - 1);
+        let prior = if settings.previous {
+            prior_curve(bars, range.clone())
+        } else {
+            None
+        };
         let overlays = active.iter().copied().filter(|s| s.overlay());
-        let extras = overlays.clone().flat_map(|s| {
-            self.studies.values(s)[range.clone()]
-                .iter()
-                .flatten()
-                .copied()
-        });
+        let extras = overlays
+            .clone()
+            .flat_map(|s| studies.values(s)[range.clone()].iter().flatten().copied());
         let scale = Scale::new(
             plot,
-            shown.iter().flat_map(|b| [b.low, b.high]).chain(extras),
+            shown
+                .iter()
+                .flat_map(|b| [b.low, b.high])
+                .chain(extras)
+                .chain(prior.iter().flatten().copied()),
         );
         let right_x = (rect.right() + right) / 2.;
         let c = &bars[index];
@@ -277,8 +294,25 @@ impl Charts {
             );
         }
         x = left;
+        if settings.previous {
+            let label = if let Some(values) = prior.as_ref() {
+                let change = 100. * (values[index - range.start] / shown[0].open - 1.);
+                format!("Prior {} bars  {change:+.2}%  ·  rebased", range.len())
+            } else {
+                "Pan or zoom for a full prior period".to_owned()
+            };
+            x = text(
+                &header,
+                pos2(x, top.y + 18.),
+                Align2::LEFT_CENTER,
+                label,
+                ink.blue,
+            )
+            .right()
+                + 17.;
+        }
         for s in overlays.clone() {
-            let value = self.studies.values(s)[index][0];
+            let value = studies.values(s)[index][0];
             let label = if !value.is_finite() {
                 format!("{}  …", s.title())
             } else if matches!(s, Study::Bollinger | Study::Donchian) {
@@ -299,9 +333,25 @@ impl Charts {
 
         paint_grid(&p, &axis, scale, shown, all, &ink);
         let price = p.with_clip_rect(plot);
-        paint_prices(&price, &axis, scale, shown, self.style, &ink);
+        paint_prices(&price, &axis, scale, shown, settings.style, &ink);
+        if let Some(values) = prior {
+            let points: Vec<_> = values
+                .iter()
+                .enumerate()
+                .map(|(i, value)| pos2(axis.x(range.start + i), scale.y(*value)))
+                .collect();
+            if points.len() > 1 {
+                price.extend(Shape::dashed_line(
+                    &points,
+                    Stroke::new(1.6_f32, ink.blue),
+                    6.,
+                    3.,
+                ));
+            }
+            price.circle_filled(points[index - range.start], 3., ink.blue);
+        }
         for s in overlays {
-            let values = &self.studies.values(s)[range.clone()];
+            let values = &studies.values(s)[range.clone()];
             series(&price, &axis, scale, values, 0, ink.study(s));
             if matches!(s, Study::Bollinger | Study::Donchian) {
                 series(&price, &axis, scale, values, 1, ink.study(s));
@@ -354,7 +404,7 @@ impl Charts {
                 &axis,
                 panel,
                 s,
-                &self.studies.values(s)[range.clone()],
+                &studies.values(s)[range.clone()],
                 shown,
                 index - range.start,
                 &ink,
@@ -364,18 +414,22 @@ impl Charts {
         if overview {
             paint_overview(&p, nav, bars, range.clone(), &ink);
         }
-        if let Some(pos) = inside {
+        if inside.is_some() || linked.is_some() {
             let x = axis.x(index);
             dashed(&p, pos2(x, all.top()), pos2(x, bottom), ink.muted);
-            dashed(&p, pos2(left, pos.y), pos2(right, pos.y), ink.muted);
-            if plot.contains(pos) {
-                tag(
-                    &p,
-                    pos2(right_x, pos.y),
-                    scale.format(scale.price(pos.y)),
-                    ink.text,
-                    ink.base,
-                );
+            if let Some(pos) = inside {
+                dashed(&p, pos2(left, pos.y), pos2(right, pos.y), ink.muted);
+                if plot.contains(pos) {
+                    tag(
+                        &p,
+                        pos2(right_x, pos.y),
+                        scale.format(scale.price(pos.y)),
+                        ink.text,
+                        ink.base,
+                    );
+                }
+            } else {
+                price.circle_filled(pos2(x, scale.y(c.close)), 3., ink.text);
             }
             let tx = if plot.width() <= 118. {
                 plot.center().x
@@ -414,7 +468,7 @@ impl Charts {
         for drawing in self.drawings.iter().copied().chain(preview) {
             paint_drawing(&price, &axis, scale, bars, drawing, &ink);
         }
-        if self.events {
+        if settings.events {
             let mut hovered = Vec::new();
             for marker in markers {
                 let Some(i) = marker_index(bars, marker.time, replay).filter(|i| range.contains(i))

@@ -224,6 +224,11 @@ impl Desk {
                     .changed()
             }
         });
+        if !self.forced_demo {
+            ui.collapsing("Set up a local model", |ui| {
+                let _ = self.local.show(ui);
+            });
+        }
         if !self.prefs.model.is_empty() {
             k.text(ui, format!("Selected model    {}", self.prefs.model))
         }
@@ -292,21 +297,28 @@ impl Desk {
         if changed {
             self.request_chart()
         }
-        let m = market(&self.snap, &self.prefs.pair);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(fixed(&m["last"], 2)).font(title(24.)));
-            self.k.text(
-                ui,
-                format!(
-                    "{}   /   spread {} bp     ADX {}     RSI {}     ATR {} bp",
-                    s(&m["regime"]),
-                    fixed(&m["spread_bps"], 2),
-                    fixed(&m["adx"], 1),
-                    fixed(&m["rsi"], 1),
-                    fixed(&m["atr_bps"], 1)
-                ),
+        if self.charts.replaying() {
+            ui.colored_label(
+                self.k.gold,
+                "Historical replay    /    Latest quotes hidden",
             );
-        });
+        } else {
+            let m = market(&self.snap, &self.prefs.pair);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(fixed(&m["last"], 2)).font(title(24.)));
+                self.k.text(
+                    ui,
+                    format!(
+                        "{}   /   spread {} bp     ADX {}     RSI {}     ATR {} bp",
+                        s(&m["regime"]),
+                        fixed(&m["spread_bps"], 2),
+                        fixed(&m["adx"], 1),
+                        fixed(&m["rsi"], 1),
+                        fixed(&m["atr_bps"], 1)
+                    ),
+                );
+            });
+        }
         if !self.chart_err.is_empty() {
             ui.colored_label(self.k.gold, &self.chart_err);
         }

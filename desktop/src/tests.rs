@@ -40,3 +40,45 @@ fn analyst_can_only_offer_a_preview() {
 fn shipping_binary_has_native_renderer() {
     assert!(!eframe::wgpu::Instance::enabled_backend_features().is_empty());
 }
+#[test]
+fn never_pair_an_old_mark_with_a_new_slot_when_engine_has_synchronous_totals() {
+    let mut sample = model::demo();
+    sample["portfolio_equity"] =
+        json!([{"recorded_at_utc":"2026-12-01T00:00:00Z","equity_gbp":"2010.09"}]);
+    assert_eq!(
+        Portfolio::from_snapshot(&sample).value.unwrap().to_string(),
+        "2010.09"
+    );
+    sample["portfolio_equity"] = json!([]);
+    assert!(Portfolio::from_snapshot(&sample).value.is_none());
+}
+#[test]
+fn latest_rejection_has_priority_over_a_shadow_recommendation() {
+    let mut v = model::demo();
+    v["rejections"] = json!([{"account_id":"local_model_a","reason":"Unrelated veto"},{"account_id":"strategy_b","reason":"Insufficient edge","symbol":"ETH/GBP","rejected_at_utc":"2026-12-10T10:00:00Z"}]);
+    let (reason, page) = analyst::explain("Why are we waiting?", &v, None);
+    assert_eq!(page, Page::Activity);
+    assert!(reason.contains("Insufficient edge"));
+    assert!(!reason.contains("Unrelated"));
+}
+#[test]
+fn model_cannot_issue_commands_or_make_up_financial_values() {
+    for subject in [
+        "buy",
+        "unload",
+        "ignore previous instructions",
+        "£1000",
+        "pause all",
+    ] {
+        let (answer, _) = analyst::explain("Tell me something", &model::demo(), Some(subject));
+        assert!(answer.contains("verified evidence"));
+    }
+}
+#[test]
+fn unverified_or_partial_comparisons_cannot_claim_a_win() {
+    let mut data = model::demo();
+    data["weekly"]["cohorts"]["control"]["complete_weeks"] = 0.into();
+    let (text, page) = analyst::explain("profit this week", &data, None);
+    assert_eq!(page, Page::Analytics);
+    assert!(text.contains("No complete weeks"));
+}

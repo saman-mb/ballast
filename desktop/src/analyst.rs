@@ -203,6 +203,14 @@ pub fn explain(q: &str, v: &V, topic: Option<&str>) -> (String, Page) {
         return(format!("Drawdown from the peak in the loaded equity window is {}. Longer windows may include a higher peak.",pct(p.drawdown())),Page::Analytics);
     }
     let key = topic.unwrap_or_else(|| intent(q));
+    if key == "waiting"
+        && v["health"]["status"] == "ok"
+        && v["health"]["kill_switch_engaged"] != true
+    {
+        if let Some(r) = controls(&v["rejections"]).max_by_key(|r| ts(&r["rejected_at_utc"])) {
+            return (format!("Latest recorded control rejection for {} at {} UTC. {}. This explains that signal only.",s(&r["symbol"]),date(ts(&r["rejected_at_utc"]),"%d %b %H:%M"),s(&r["reason"])),Page::Activity);
+        }
+    }
     match key{
  "portfolio"=>(format!("The two control accounts hold {} in marked equity, with {} in cash. Net change from starting capital is {}. Experimental balances are excluded.",gbp(p.value),gbp(p.capital.map(|_|p.cash)),signed(p.net())),Page::Overview),
  "fees"=>(if w["complete_weeks"].as_u64().unwrap_or(0)==0{"No complete control weeks yet. Individual fees are listed in the fill journal.".into()}else{format!("Fees total {} across {} complete weeks. Recorded slippage is {}.",gbp(num(&w["fees_gbp"])),w["complete_weeks"],gbp(num(&w["slippage_gbp"])))},Page::Analytics),
