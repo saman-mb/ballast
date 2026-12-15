@@ -70,6 +70,104 @@ fn latest_n_days_are_loaded_in_chronological_order() {
 }
 
 #[test]
+fn weekly_cli_excludes_missing_days_and_partial_weeks_from_streaks() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("test.sqlite");
+    let ledger = PaperLedger::open(&path).unwrap();
+    for i in 0..35 {
+        if i == 8 {
+            continue;
+        }
+        let mut row = day(i);
+        if i == 28 {
+            row.uptime_seconds = 100;
+        }
+        if i / 7 == 3 {
+            row.estimated_api_cost_gbp = 6.into();
+        }
+        let start = 100 + i * 5;
+        ledger
+            .upsert_daily_stats(
+                "regime_a",
+                &row,
+                start.into(),
+                (start + 5).into(),
+                (start + 6).into(),
+            )
+            .unwrap();
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_ballast-engine"))
+        .arg("weekly-report")
+        .arg("--db")
+        .arg(&path)
+        .args(["--account", "regime_a"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let summary = &report["accounts"]["regime_a"];
+    assert_eq!(summary["complete_weeks"], 3);
+    assert_eq!(summary["incomplete_weeks"], 2);
+    assert_eq!(summary["green_weeks"], 2);
+    assert_eq!(summary["red_weeks"], 1);
+    assert_eq!(summary["longest_green_streak"], 1);
+    assert_eq!(summary["weeks"][0]["net_pnl_after_api_cost_gbp"], "28");
+    assert_eq!(summary["weeks"][0]["fees_gbp"], "14");
+    assert_eq!(summary["weeks"][0]["slippage_gbp"], "7");
+    assert_eq!(summary["weeks"][1]["missing_days"][0], "2025-01-14");
+    assert_eq!(summary["weeks"][4]["partial_days"][0], "2025-02-03");
+}
+
+#[test]
+fn legacy_accounting_is_read_from_equity_and_excluded_from_full_weeks() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("v7.sqlite");
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "PRAGMA user_version=7;
+         CREATE TABLE kill_switch_events(event_id TEXT PRIMARY KEY, occurred_at_utc TEXT,
+             engaged INTEGER, reason TEXT, actor TEXT);
+         CREATE TABLE daily_stats(utc_date TEXT, account_id TEXT,
+             starting_equity_gbp TEXT, ending_equity_gbp TEXT, peak_equity_gbp TEXT,
+             realized_pnl_gbp TEXT, unrealized_pnl_gbp TEXT, gross_edge_gbp TEXT,
+             fees_gbp TEXT, slippage_gbp TEXT, net_pnl_gbp TEXT, trade_count INTEGER,
+             win_count INTEGER, max_intraday_drawdown_bps INTEGER, cost_gate_rejections INTEGER,
+             stale_feed_seconds INTEGER, uptime_seconds INTEGER, halt_count INTEGER,
+             profit_lock_count INTEGER, regime_seconds_json TEXT, estimated_api_cost_gbp TEXT,
+             PRIMARY KEY(utc_date, account_id));
+         INSERT INTO daily_stats VALUES('2025-01-06','strategy_a','100','105','106',
+             '5','0','5','2','0','3',2,0,0,0,0,86400,0,0,'{}','1');",
+        )
+        .unwrap();
+    let ledger = PaperLedger::open(&path).unwrap();
+    assert_eq!(
+        ledger.load_daily_stats("strategy_a", 1).unwrap()[0].net_pnl_gbp(),
+        5.into()
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_ballast-engine"))
+        .arg("weekly-report")
+        .arg("--db")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["accounts"]["strategy_a"]["weeks"][0]["legacy_days"][0],
+        "2025-01-06"
+    );
+}
+
+#[test]
 fn durable_fills_allocate_entry_costs_and_count_flattened_trades_after_restart() {
     use ballast_engine::strategy::{Intent, IntentKind};
     use ballast_engine::{FillEconomics, MemoryAuditLog, OrderType, PaperFill, Side};
@@ -215,4 +313,114 @@ fn rollup_labels_open_days_and_reconciles_to_marks() {
     assert_eq!(report["net_pnl_after_fees_gbp"], "4");
     assert_eq!(report["net_pnl_after_api_cost_gbp"], "3");
     assert_eq!(report["complete_days"], 0);
+}
+
+#[test]
+fn cohort_comparisons_match_both_accounts_on_complete_calendar_weeks() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("cohorts.sqlite");
+    let ledger = PaperLedger::open(&path).unwrap();
+    for account in ["strategy_a", "strategy_b", "news_a", "news_b"] {
+        let mut equity = 100;
+        for i in 0..14 {
+            if account == "news_b" && i == 0 {
+                continue;
+            }
+            let mut row = day(i);
+            let delta = if account.starts_with("news") { 3 } else { 1 };
+            if account == "strategy_b" {
+                row.trade_count = 0;
+                row.win_count = 0;
+                row.estimated_api_cost_gbp = Decimal::ZERO;
+                row.realized_pnl_gbp = Decimal::ZERO;
+                row.slippage_gbp = Decimal::ZERO;
+                row.fees_gbp = Decimal::ZERO;
+                ledger
+                    .upsert_daily_stats(account, &row, equity.into(), equity.into(), equity.into())
+                    .unwrap();
+            } else {
+                ledger
+                    .upsert_daily_stats(
+                        account,
+                        &row,
+                        equity.into(),
+                        (equity + delta).into(),
+                        (equity + delta).into(),
+                    )
+                    .unwrap();
+                equity += delta;
+            }
+        }
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_ballast-engine"))
+        .arg("weekly-report")
+        .arg("--db")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["accounts"]["strategy_b"]["active_weeks"], 0);
+    assert_eq!(report["cohorts"]["control"]["flat_weeks"], 2);
+    assert_eq!(report["cohorts"]["news"]["green_weeks"], 1);
+    assert_eq!(report["comparisons"]["news"]["matched_weeks"], 1);
+    assert_eq!(report["comparisons"]["news"]["delta_after_costs_gbp"], "28");
+    assert_eq!(report["comparisons"]["news_a"]["matched_weeks"], 2);
+    assert_eq!(report["comparisons"]["news_b"]["matched_weeks"], 1);
+}
+
+#[test]
+fn weekly_report_shows_drawdown_and_intervening_absent_weeks() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("drawdown.sqlite");
+    let ledger = PaperLedger::open(&path).unwrap();
+    let mut start = 100;
+    for i in (0..7).chain(14..21) {
+        let delta = if i == 0 {
+            100
+        } else if i == 1 {
+            -50
+        } else {
+            5
+        };
+        let mut row = day(i);
+        row.estimated_api_cost_gbp = Decimal::ZERO;
+        let end = start + delta;
+        ledger
+            .upsert_daily_stats(
+                "strategy_a",
+                &row,
+                start.into(),
+                end.into(),
+                start.max(end).into(),
+            )
+            .unwrap();
+        start = end;
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_ballast-engine"))
+        .arg("weekly-report")
+        .arg("--db")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let summary = &report["accounts"]["strategy_a"];
+    assert_eq!(summary["weeks"][0]["max_drawdown_bps"], 2500);
+    assert_eq!(
+        summary["weeks"][1]["missing_days"]
+            .as_array()
+            .unwrap()
+            .len(),
+        7
+    );
+    assert_eq!(summary["longest_green_streak"], 1);
 }

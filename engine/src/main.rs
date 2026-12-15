@@ -11,7 +11,7 @@ use ballast_engine::live::{
     engine_preflight, startup_kill_switch, CredentialLabels, EngineSecretSource, LiveVenue,
     PreflightInput, UnqueryableScopeProbe,
 };
-use ballast_engine::report::{daily_report, render_markdown};
+use ballast_engine::report::{daily_report, render_markdown, weekly_report};
 use ballast_engine::runtime::{
     cli_clear, cli_halt, cli_list_strategies, cli_set_autonomy, cli_set_strategy, cli_status,
     run_daemon_until_shutdown, DaemonConfig,
@@ -116,6 +116,14 @@ enum Command {
         db: PathBuf,
         #[arg(long, default_value = "strategy_a")]
         account: String,
+    },
+    /// Print Monday–Sunday UTC performance and matched paper cohort comparisons as JSON.
+    WeeklyReport {
+        #[arg(long, default_value = "data/ballast.sqlite")]
+        db: PathBuf,
+        /// Limit the output to one paper account and its matched control.
+        #[arg(long)]
+        account: Option<String>,
     },
     /// Print 30-day rollup summary from SQLite.
     Rollup {
@@ -308,6 +316,17 @@ async fn main() {
             if !report.disabled && (!report.reachable || !report.schema_valid) {
                 std::process::exit(1);
             }
+        }
+        Command::WeeklyReport { db, account } => {
+            let report = PaperLedger::open_read_only(&db)
+                .and_then(|ledger| {
+                    weekly_report(&ledger, account.as_deref(), chrono::Utc::now().date_naive())
+                })
+                .unwrap_or_else(|e| report_error(e));
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).unwrap_or_else(|e| report_error(e))
+            );
         }
         Command::Report { db, account } => print_daily_report(db, account, 30, false),
         Command::Rollup { db, account, days } => print_daily_report(db, account, days, true),
