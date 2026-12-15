@@ -12,6 +12,7 @@ pub mod backtest;
 pub mod broker;
 pub mod config;
 pub mod domain;
+pub mod fx;
 pub mod indicators;
 pub mod kill_switch;
 pub mod ledger;
@@ -33,11 +34,12 @@ pub use broker::{
 };
 pub use config::{load_from_env_file, ConfigError, EngineConfig, TradingMode};
 pub use domain::{BookLevel, CandleInterval, FeedStatus, InstrumentMeta, MarketEvent, Symbol};
+pub use fx::GbpFxRates;
 pub use kill_switch::{KillSwitch, KillSwitchError};
 pub use ledger::{LedgerError, PaperLedger, RecoveredState};
-pub use paper_broker::{PaperFill, PaperFillBroker, VenueFeeSchedule};
+pub use paper_broker::{CancelledOrder, PaperFill, PaperFillBroker, VenueFeeSchedule};
 pub use risk::{assess, Allowlist, ExposureSnapshot, RiskLimits, RiskReject};
-pub use signal::{validate_signal, Side, Signal, SignalReject, Venue};
+pub use signal::{validate_exit_signal, validate_signal, Side, Signal, SignalReject, Venue};
 
 /// Safe process snapshot for the scaffold binary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

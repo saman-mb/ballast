@@ -107,7 +107,7 @@ fn daily_loss_halt_utc_rollover_profit_lock_cost_gate_and_breakers() {
     rm.update_day_pnl_bps(-200, &mut audit, "2026-12-12T11:00:00Z");
     assert!(rm.daily_loss_halted);
     assert!(rm.check_new_entry(snap, 100).is_err());
-    rm.on_utc_date(d2);
+    rm.on_utc_date(d2, rust_decimal::Decimal::new(1000, 0));
     assert!(!rm.daily_loss_halted);
     assert!(rm.check_new_entry(snap, 101).is_ok());
 
@@ -159,14 +159,12 @@ fn daily_loss_halt_utc_rollover_profit_lock_cost_gate_and_breakers() {
     let mut ks = KillSwitch::clear("active").unwrap();
     rm3.update_equity(
         rust_decimal::Decimal::new(1000, 0),
-        rust_decimal::Decimal::new(1000, 0),
         &mut ks,
         &mut audit,
         "2026-12-13T12:00:00Z",
     );
     rm3.update_equity(
         rust_decimal::Decimal::new(979, 0),
-        rust_decimal::Decimal::new(1000, 0),
         &mut ks,
         &mut audit,
         "2026-12-13T12:05:00Z",
@@ -209,6 +207,12 @@ fn order_rate_caps_and_risk_state_restart_survival() {
         let mut audit = MemoryAuditLog::new();
         let mut ks = ballast_engine::KillSwitch::clear("test").unwrap();
         let mut rm_save = RiskManager::new(RiskLimits::scaffold_defaults(), controls, d1);
+        rm_save.update_equity(
+            Decimal::new(1050, 0),
+            &mut ks,
+            &mut audit,
+            "2026-12-13T11:59:00Z",
+        );
         rm_save.update_day_pnl_bps(-250, &mut audit, "2026-12-13T12:00:00Z");
         rm_save.update_day_pnl_bps(80, &mut audit, "2026-12-13T12:01:00Z");
         for _ in 0..5 {
@@ -229,5 +233,199 @@ fn order_rate_caps_and_risk_state_restart_survival() {
         assert!(rm_load.daily_loss_halted);
         assert!(rm_load.profit_locked);
         assert!(rm_load.manual_or_error_halted);
+        // The day-open equity baseline survives the restart.
+        assert_eq!(rm_load.day_open_equity_gbp, Decimal::new(1050, 0));
     }
+}
+
+#[test]
+fn utc_rollover_baselines_day_pnl_on_day_open_equity() {
+    use rust_decimal::Decimal;
+
+    let d1 = NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
+    let d2 = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
+    let mut rm = RiskManager::new(
+        RiskLimits::scaffold_defaults(),
+        DailyControlsConfig::default(),
+        d1,
+    );
+    let mut audit = MemoryAuditLog::new();
+    let mut ks = KillSwitch::clear("active").unwrap();
+
+    // The new day opens at the £1,100 rollover mark, not the original £1,000.
+    rm.on_utc_date(d2, Decimal::new(1100, 0));
+    assert_eq!(rm.day_open_equity_gbp, Decimal::new(1100, 0));
+    // The day's peak starts at that open, not at zero.
+    assert_eq!(rm.day_peak_equity_gbp, Decimal::new(1100, 0));
+
+    // £1,050 at a £1,100 open is a -454 bps day, not a gain versus the old stake.
+    rm.update_equity(
+        Decimal::new(1050, 0),
+        &mut ks,
+        &mut audit,
+        "2026-12-13T09:00:00Z",
+    );
+    assert!(rm.daily_loss_halted);
+    assert!(ks.is_engaged());
+    // Versus the original £1,000 stake this would read +5,000 bps and trip the
+    // +75 bps profit lock; measured from the open it is a plain loss.
+    assert!(!rm.profit_locked);
+    assert_eq!(rm.max_intraday_drawdown_bps, 454);
+}
+
+#[test]
+fn fresh_account_day_opens_at_first_equity_mark() {
+    use rust_decimal::Decimal;
+
+    let d1 = NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
+    let mut rm = RiskManager::new(
+        RiskLimits::scaffold_defaults(),
+        DailyControlsConfig::default(),
+        d1,
+    );
+    let mut audit = MemoryAuditLog::new();
+    let mut ks = KillSwitch::clear("active").unwrap();
+
+    // A fresh account: the first equity mark becomes the day open.
+    rm.update_equity(
+        Decimal::new(1100, 0),
+        &mut ks,
+        &mut audit,
+        "2026-12-12T09:00:00Z",
+    );
+    assert_eq!(rm.day_open_equity_gbp, Decimal::new(1100, 0));
+    assert_eq!(rm.day_peak_equity_gbp, Decimal::new(1100, 0));
+
+    // A drop to £1,080 is -181 bps from the open: no halt, no profit lock.
+    rm.update_equity(
+        Decimal::new(1080, 0),
+        &mut ks,
+        &mut audit,
+        "2026-12-12T09:05:00Z",
+    );
+    assert!(!rm.daily_loss_halted);
+    assert!(!rm.profit_locked);
+    assert!(!ks.is_engaged());
+
+    // +75 bps from a £1,000 open trips the fixed profit lock.
+    let mut rm2 = RiskManager::new(
+        RiskLimits::scaffold_defaults(),
+        DailyControlsConfig::default(),
+        d1,
+    );
+    rm2.update_equity(
+        Decimal::new(1000, 0),
+        &mut ks,
+        &mut audit,
+        "2026-12-12T10:00:00Z",
+    );
+    rm2.update_equity(
+        Decimal::new(100_750, 2), // 1,007.50 = +75 bps from a 1,000 open
+        &mut ks,
+        &mut audit,
+        "2026-12-12T10:05:00Z",
+    );
+    assert!(rm2.profit_locked);
+}
+
+#[test]
+fn shared_order_budget_enforces_combined_rate_cap_across_accounts() {
+    use ballast_engine::risk::SharedOrderBudget;
+    use rust_decimal::Decimal;
+    use std::sync::Arc;
+
+    let d1 = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
+    let d2 = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+    let controls = DailyControlsConfig {
+        max_orders_per_minute: 3,
+        max_orders_per_day: 4,
+        ..DailyControlsConfig::default()
+    };
+    let budget = Arc::new(SharedOrderBudget::new());
+    let mut rm_a = RiskManager::new(RiskLimits::scaffold_defaults(), controls, d1);
+    let mut rm_b = RiskManager::new(RiskLimits::scaffold_defaults(), controls, d1);
+    rm_a.attach_shared_order_budget(Arc::clone(&budget));
+    rm_b.attach_shared_order_budget(Arc::clone(&budget));
+    let snap = ExposureSnapshot {
+        open_gross_exposure_gbp_pence: 0,
+        order_notional_gbp_pence: 10_000,
+        day_drawdown_bps: 0,
+    };
+
+    // Three entries across the two accounts fill the shared per-minute cap.
+    assert!(rm_a.check_new_entry(snap, 100).is_ok());
+    assert!(rm_b.check_new_entry(snap, 100).is_ok());
+    assert!(rm_a.check_new_entry(snap, 100).is_ok());
+    assert!(rm_b.check_new_entry(snap, 100).is_err());
+
+    // Next minute allows the fourth combined order, then the shared day cap holds.
+    assert!(rm_a.check_new_entry(snap, 101).is_ok());
+    assert!(rm_b.check_new_entry(snap, 101).is_err());
+    assert_eq!(rm_a.effective_orders_today(), 4);
+    assert_eq!(rm_b.effective_orders_today(), 4);
+
+    // UTC rollover resets the shared daily counter once.
+    rm_a.on_utc_date(d2, Decimal::new(1000, 0));
+    rm_b.on_utc_date(d2, Decimal::new(1000, 0));
+    assert_eq!(rm_a.effective_orders_today(), 0);
+    assert!(rm_b.check_new_entry(snap, 200).is_ok());
+}
+
+/// The reviewed fee file must carry published retail spot tiers, not a
+/// cheaper-book placeholder: Kraken Pro starter pays 40 bps maker / 80 bps
+/// taker, Coinbase Advanced UK entry tier pays 25 / 50, and Binance standard
+/// spot stays 10 / 10 with no BNB discount.
+#[test]
+fn fee_schedule_examples_match_published_retail_tiers() {
+    use ballast_engine::paper_broker::VenueFeeSchedule;
+    use rust_decimal::Decimal;
+
+    let fees = load_fees_yaml(Path::new("../config/fees.example.yaml")).unwrap();
+    let kraken = fees.get("kraken").expect("kraken tier is reviewed config");
+    assert_eq!(kraken.maker_bps, Decimal::new(40, 0));
+    assert_eq!(kraken.taker_bps, Decimal::new(80, 0));
+
+    let coinbase = fees
+        .get("coinbase_advanced")
+        .expect("coinbase advanced tier is reviewed config");
+    assert_eq!(coinbase.maker_bps, Decimal::new(25, 0));
+    assert_eq!(coinbase.taker_bps, Decimal::new(50, 0));
+
+    let binance = fees
+        .get("binance")
+        .expect("binance tier is reviewed config");
+    assert_eq!(binance.maker_bps, Decimal::new(10, 0));
+    assert_eq!(binance.taker_bps, Decimal::new(10, 0));
+
+    // Paper mirrors the primary venue (Kraken) so soak accounting and the
+    // backtest harness price the same book.
+    assert_eq!(fees.get("paper"), Some(kraken));
+    let _ = VenueFeeSchedule::default();
+}
+
+/// The cost gate must price a marketable round trip: taker on both legs plus
+/// the venue slippage allowance and an adverse-selection buffer. Maker-only
+/// accounting describes a book no retail account gets.
+#[test]
+fn round_trip_cost_includes_taker_slippage_and_adverse_selection() {
+    use ballast_engine::paper_broker::{VenueFeeSchedule, ADVERSE_SELECTION_BPS_PER_LEG};
+    use rust_decimal::Decimal;
+
+    let schedule = VenueFeeSchedule {
+        maker_bps: Decimal::new(25, 0),
+        taker_bps: Decimal::new(40, 0),
+        default_slippage_bps: Decimal::new(5, 0),
+    };
+    // 2 * (40 taker + 5 slippage + 5 adverse selection) = 100 bps.
+    assert_eq!(ADVERSE_SELECTION_BPS_PER_LEG, 5);
+    assert_eq!(schedule.round_trip_cost_bps(), 100);
+    // Strictly worse than the old maker * 2 = 50 bps placeholder.
+    assert!(schedule.round_trip_cost_bps() > 50);
+    // A zero-slippage fixture still pays taker + adverse selection on both legs.
+    let zero_slip = VenueFeeSchedule {
+        maker_bps: Decimal::ZERO,
+        taker_bps: Decimal::ZERO,
+        default_slippage_bps: Decimal::ZERO,
+    };
+    assert_eq!(zero_slip.round_trip_cost_bps(), 10);
 }

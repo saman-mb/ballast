@@ -7,8 +7,9 @@ use ballast_engine::indicators::{adx, atr, bollinger, donchian, rsi, z_score, Oh
 use ballast_engine::paper_broker::{PaperFillBroker, VenueFeeSchedule};
 use ballast_engine::regime::{Regime, RegimeRouter};
 use ballast_engine::risk::{DailyControlsConfig, RiskManager};
+use ballast_engine::signal::Side;
 use ballast_engine::strategy::{
-    route_intent_to_paper_broker, CandleAggregator, Intent, IntentKind,
+    route_intent_to_paper_broker, CandleAggregator, Intent, IntentKind, Strategy,
 };
 use ballast_engine::{
     Allowlist, CandleInterval, KillSwitch, MarketEvent, MemoryAuditLog, OrderType, RiskLimits,
@@ -238,4 +239,388 @@ async fn agent_meta_filter_client_and_spool_reader() {
     let sigs = read_spool_signals(dir.path()).unwrap();
     assert_eq!(sigs.len(), 1);
     assert_eq!(sigs[0].symbol, "BTC/USD");
+}
+
+#[test]
+fn atr_bps_and_spread_bps_derive_from_live_bars_and_quotes() {
+    use ballast_engine::indicators::{atr_bps, spread_bps};
+
+    // One full bar of range 2 on a 100 close is 200 bps of ATR.
+    let bars = vec![
+        OhlcBar {
+            high: Decimal::new(101, 0),
+            low: Decimal::new(99, 0),
+            close: Decimal::new(100, 0),
+        },
+        OhlcBar {
+            high: Decimal::new(101, 0),
+            low: Decimal::new(99, 0),
+            close: Decimal::new(100, 0),
+        },
+    ];
+    assert_eq!(atr_bps(&bars, 1), Some(Decimal::new(200, 0)));
+
+    // Degenerate/invalid inputs return None instead of inventing a value.
+    let zero_close = vec![
+        OhlcBar {
+            high: Decimal::new(101, 0),
+            low: Decimal::new(99, 0),
+            close: Decimal::ZERO,
+        },
+        OhlcBar {
+            high: Decimal::new(101, 0),
+            low: Decimal::new(99, 0),
+            close: Decimal::ZERO,
+        },
+    ];
+    assert_eq!(atr_bps(&zero_close, 1), None);
+    assert_eq!(atr_bps(&bars, 99), None);
+
+    // Bid/ask spread in bps off the mid.
+    assert_eq!(
+        spread_bps(Decimal::new(99, 0), Decimal::new(101, 0)),
+        Some(Decimal::new(200, 0))
+    );
+    assert_eq!(
+        spread_bps(Decimal::new(50_000, 0), Decimal::new(50_000, 0)),
+        Some(Decimal::ZERO)
+    );
+    assert_eq!(spread_bps(Decimal::ZERO, Decimal::ZERO), None);
+}
+
+#[test]
+fn gbp_fx_rates_default_identity_and_convert_non_gbp() {
+    use ballast_engine::fx::GbpFxRates;
+
+    let gbp = Symbol::parse("BTC/GBP").unwrap();
+    let sol = Symbol::parse("SOL/USD").unwrap();
+
+    // Identity by default: GBP-quoted pairs and unknown symbols convert 1:1.
+    let identity = GbpFxRates::new();
+    assert_eq!(identity.gbp_per_quote_unit(&gbp), Decimal::ONE);
+    assert_eq!(identity.gbp_per_quote_unit(&sol), Decimal::ONE);
+    assert_eq!(
+        identity.to_gbp(&sol, Decimal::new(150, 0)),
+        Decimal::new(150, 0)
+    );
+
+    let mut fx = GbpFxRates::new();
+    fx.set(sol.clone(), Decimal::new(4, 1)); // 0.4 GBP per USD
+    assert_eq!(fx.gbp_per_quote_unit(&gbp), Decimal::ONE);
+    assert_eq!(fx.gbp_per_quote_unit(&sol), Decimal::new(4, 1));
+
+    // A $150 SOL position counts as £60, not £150.
+    assert_eq!(fx.to_gbp(&sol, Decimal::new(150, 0)), Decimal::new(60, 0));
+    assert_eq!(
+        fx.gbp_pence(&sol, Decimal::ONE, Decimal::new(150, 0)),
+        Some(6_000)
+    );
+
+    // Exposure pence for GBP pairs pass through unchanged.
+    assert_eq!(
+        fx.gbp_pence(&gbp, Decimal::new(2, 0), Decimal::new(250, 0)),
+        Some(50_000)
+    );
+
+    // Overflow must be None (callers treat it as a refusal), never a wrap.
+    assert_eq!(
+        fx.gbp_pence(&sol, Decimal::new(i64::MAX, 0), Decimal::new(i64::MAX, 0)),
+        None
+    );
+
+    // A zero or negative configured rate falls back to identity, never to zero.
+    let mut bad = GbpFxRates::new();
+    bad.set(sol.clone(), Decimal::ZERO);
+    assert_eq!(bad.gbp_per_quote_unit(&sol), Decimal::ONE);
+}
+
+#[test]
+fn kill_switch_engaged_blocks_entries_but_allows_exits_and_reductions() {
+    use ballast_engine::strategy::range_mean_reversion::RangeMeanReversionStrategy;
+
+    let sym = Symbol::parse("BTC/GBP").unwrap();
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 12, 18, 0, 0).unwrap();
+    let allowlist = Allowlist::example_liquid_crypto();
+    let broker = PaperFillBroker::new("kraken", Decimal::new(1000, 0), VenueFeeSchedule::default());
+    let mut rm = RiskManager::new(
+        RiskLimits::scaffold_defaults(),
+        DailyControlsConfig::default(),
+        NaiveDate::from_ymd_opt(2026, 12, 12).unwrap(),
+    );
+    let mut audit = MemoryAuditLog::new();
+    let mut strat = RangeMeanReversionStrategy::default();
+
+    let enter = Intent {
+        intent_id: "ks-enter-1".to_owned(),
+        symbol: sym.clone(),
+        kind: IntentKind::EnterLong,
+        order_type: OrderType::Market,
+        limit_price: None,
+        post_only: false,
+        quantity: Decimal::new(1, 2),
+        expected_move_bps: 250,
+        candle_close_utc: t0,
+    };
+
+    // Open a long while the switch is clear.
+    let ks_clear = KillSwitch::clear("test").unwrap();
+    route_intent_to_paper_broker(
+        &enter, &allowlist, &ks_clear, &mut rm, &broker, &mut audit, 50, 0, 10_000, 0,
+    )
+    .unwrap();
+    let trade_open = MarketEvent::Trade {
+        symbol: sym.clone(),
+        timestamp: t0 + chrono::Duration::seconds(10),
+        price: Decimal::new(50_000, 0),
+        quantity: Decimal::ONE,
+        is_buyer_maker: false,
+    };
+    let fill = broker.on_market_event(&trade_open).remove(0);
+    strat.on_fill(&sym, Side::Buy, fill.price, broker.position_qty("BTC/GBP"));
+    let pos = broker.position_qty("BTC/GBP");
+    assert!(pos > Decimal::ZERO);
+
+    // The switch trips mid-position.
+    let ks_engaged = KillSwitch::engage("daily loss halt").unwrap();
+    assert!(route_intent_to_paper_broker(
+        &enter,
+        &allowlist,
+        &ks_engaged,
+        &mut rm,
+        &broker,
+        &mut audit,
+        50,
+        0,
+        10_000,
+        0,
+    )
+    .is_err());
+
+    // A full exit still routes through the engaged switch.
+    let exit = Intent {
+        intent_id: "ks-exit-1".to_owned(),
+        symbol: sym.clone(),
+        kind: IntentKind::ExitLong,
+        order_type: OrderType::Market,
+        limit_price: None,
+        post_only: false,
+        quantity: pos,
+        expected_move_bps: 0,
+        candle_close_utc: t0 + chrono::Duration::seconds(20),
+    };
+    route_intent_to_paper_broker(
+        &exit,
+        &allowlist,
+        &ks_engaged,
+        &mut rm,
+        &broker,
+        &mut audit,
+        50,
+        0,
+        0,
+        0,
+    )
+    .unwrap();
+
+    // And an open long can be reduced after the switch trips.
+    let reduce = Intent {
+        intent_id: "ks-reduce-1".to_owned(),
+        symbol: sym.clone(),
+        kind: IntentKind::ReduceLong,
+        order_type: OrderType::Market,
+        limit_price: None,
+        post_only: false,
+        quantity: pos / Decimal::TWO,
+        expected_move_bps: 0,
+        candle_close_utc: t0 + chrono::Duration::seconds(25),
+    };
+    route_intent_to_paper_broker(
+        &reduce,
+        &allowlist,
+        &ks_engaged,
+        &mut rm,
+        &broker,
+        &mut audit,
+        50,
+        0,
+        0,
+        0,
+    )
+    .unwrap();
+}
+
+#[test]
+fn force_flatten_is_idempotent_when_an_exit_is_already_pending() {
+    use ballast_engine::fx::GbpFxRates;
+    use ballast_engine::runtime::force_flatten_account;
+    use ballast_engine::strategy::range_mean_reversion::RangeMeanReversionStrategy;
+    use ballast_engine::strategy::IntentKind;
+    use ballast_engine::{KillSwitch, PaperLedger, Symbol};
+
+    let dir = tempdir().unwrap();
+    let ledger = PaperLedger::open(&dir.path().join("flatten.sqlite")).unwrap();
+    ledger
+        .ensure_account("strategy_a", Decimal::new(1000, 0))
+        .unwrap();
+
+    let sym = Symbol::parse("BTC/GBP").unwrap();
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 12, 18, 0, 0).unwrap();
+    let allowlist = Allowlist::example_liquid_crypto();
+    let broker = PaperFillBroker::new_for_account(
+        "strategy_a",
+        "kraken",
+        Decimal::new(1000, 0),
+        VenueFeeSchedule::default(),
+    );
+    let mut rm = RiskManager::new(
+        RiskLimits::scaffold_defaults(),
+        DailyControlsConfig::default(),
+        NaiveDate::from_ymd_opt(2026, 12, 12).unwrap(),
+    );
+    let mut strat = RangeMeanReversionStrategy::default();
+    let mut audit = MemoryAuditLog::new();
+
+    // Open a long: market buy, filled by a trade.
+    let enter = Intent {
+        intent_id: "ff-enter-1".to_owned(),
+        symbol: sym.clone(),
+        kind: IntentKind::EnterLong,
+        order_type: OrderType::Market,
+        limit_price: None,
+        post_only: false,
+        quantity: Decimal::new(1, 2),
+        expected_move_bps: 250,
+        candle_close_utc: t0,
+    };
+    let ks_clear = KillSwitch::clear("test").unwrap();
+    route_intent_to_paper_broker(
+        &enter, &allowlist, &ks_clear, &mut rm, &broker, &mut audit, 50, 0, 10_000, 0,
+    )
+    .unwrap();
+    let trade_open = MarketEvent::Trade {
+        symbol: sym.clone(),
+        timestamp: t0 + chrono::Duration::seconds(10),
+        price: Decimal::new(50_000, 0),
+        quantity: Decimal::ONE,
+        is_buyer_maker: false,
+    };
+    let fill = broker.on_market_event(&trade_open).remove(0);
+    strat.on_fill(&sym, Side::Buy, fill.price, broker.position_qty("BTC/GBP"));
+    assert!(broker.position_qty("BTC/GBP") > Decimal::ZERO);
+
+    // The strategy's own intra-bar stop fires first and marks an exit pending.
+    let ks_engaged = KillSwitch::engage("intraday drawdown halt").unwrap();
+    let stop_tick = strat
+        .on_tick(
+            &sym,
+            Decimal::new(48_500, 0),
+            broker.position_qty("BTC/GBP"),
+            t0 + chrono::Duration::seconds(30),
+        )
+        .expect("intra-bar hard stop must emit an exit");
+    assert_eq!(stop_tick.kind, IntentKind::ExitLong);
+    assert!(strat.has_pending_exit(&sym));
+
+    // Force-flatten on the engage transition does not double-submit.
+    let fx = GbpFxRates::new();
+    assert_eq!(
+        force_flatten_account(
+            "strategy_a",
+            std::slice::from_ref(&sym),
+            &allowlist,
+            &ks_engaged,
+            &mut rm,
+            &broker,
+            &mut strat,
+            &ledger,
+            &mut audit,
+            t0 + chrono::Duration::seconds(35),
+            &fx,
+            50,
+        ),
+        0
+    );
+
+    // With no exit working, the flatten submits exactly one marketable exit...
+    strat.on_cancel(&sym, IntentKind::ExitLong);
+    assert_eq!(
+        force_flatten_account(
+            "strategy_a",
+            std::slice::from_ref(&sym),
+            &allowlist,
+            &ks_engaged,
+            &mut rm,
+            &broker,
+            &mut strat,
+            &ledger,
+            &mut audit,
+            t0 + chrono::Duration::seconds(40),
+            &fx,
+            50,
+        ),
+        1
+    );
+    assert!(strat.has_pending_exit(&sym));
+
+    // ...and a second flatten call stays at zero (no stacked exits).
+    assert_eq!(
+        force_flatten_account(
+            "strategy_a",
+            std::slice::from_ref(&sym),
+            &allowlist,
+            &ks_engaged,
+            &mut rm,
+            &broker,
+            &mut strat,
+            &ledger,
+            &mut audit,
+            t0 + chrono::Duration::seconds(45),
+            &fx,
+            50,
+        ),
+        0
+    );
+
+    // The flatten exit fills on the next tick and the book is flat.
+    let crash_tick = MarketEvent::Tick {
+        symbol: sym.clone(),
+        timestamp: t0 + chrono::Duration::seconds(50),
+        bid: Decimal::new(48_400, 0),
+        ask: Decimal::new(48_410, 0),
+        last: Decimal::new(48_405, 0),
+    };
+    let fills = broker.on_market_event(&crash_tick);
+    assert!(!fills.is_empty());
+    assert_eq!(broker.position_qty("BTC/GBP"), Decimal::ZERO);
+}
+
+#[test]
+fn both_strategies_publish_strategy_configured_audit_event() {
+    use ballast_engine::audit::AuditEvent;
+    use ballast_engine::strategy::range_mean_reversion::RangeMeanReversionStrategy;
+    use ballast_engine::strategy::strategy_configured_event;
+    use ballast_engine::strategy::trend_breakout::TrendBreakoutStrategy;
+
+    let trend = TrendBreakoutStrategy::default();
+    let range = RangeMeanReversionStrategy::default();
+    let cases: [(&dyn Strategy, &str); 2] = [
+        (&trend, "strategy_a_trend_breakout"),
+        (&range, "strategy_b_range_mean_reversion"),
+    ];
+    for (strat, expected_id) in cases {
+        let event = strategy_configured_event(strat, "2026-12-12T18:00:00Z".to_owned());
+        match event {
+            AuditEvent::StrategyConfigured {
+                occurred_at_utc,
+                strategy_id,
+                parameters,
+            } => {
+                assert_eq!(occurred_at_utc, "2026-12-12T18:00:00Z");
+                assert_eq!(strategy_id, expected_id);
+                assert!(!parameters.is_empty());
+                assert_eq!(parameters, strat.parameters_summary());
+            }
+            other => panic!("expected StrategyConfigured, got {other:?}"),
+        }
+    }
 }

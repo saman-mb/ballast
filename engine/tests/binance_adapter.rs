@@ -178,3 +178,179 @@ async fn binance_usdt_only_depth_seed_exchange_info_and_reconnect() {
     let shutdown = r#"{"event":"serverShutdown"}"#;
     assert!(adapter.parse_ws_message(shutdown).is_err());
 }
+
+#[tokio::test]
+async fn binance_session_duration_cap_reconnects_transport() {
+    use ballast_engine::adapter::binance::{BinanceAdapter, BINANCE_MAX_SESSION_HOURS};
+    use ballast_engine::adapter::MarketDataAdapter;
+    use ballast_engine::transport::{run_public_ws_loop, BackoffPolicy, WsTransportConfig};
+    use ballast_engine::{FeedStatus, MarketEvent, Symbol};
+    use futures_util::StreamExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+    use tokio::sync::{mpsc, watch};
+    use tokio_tungstenite::accept_async;
+
+    assert_eq!(BINANCE_MAX_SESSION_HOURS, 24);
+    assert_eq!(BINANCE_PING_INTERVAL_SECS, 20);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let connections_srv = Arc::clone(&connections);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let connections_srv = Arc::clone(&connections_srv);
+            tokio::spawn(async move {
+                connections_srv.fetch_add(1, Ordering::SeqCst);
+                if let Ok(mut ws) = accept_async(stream).await {
+                    while let Some(Ok(_)) = ws.next().await {}
+                }
+            });
+        }
+    });
+
+    let adapter: Arc<dyn MarketDataAdapter> = Arc::new(BinanceAdapter::new());
+    let subs = adapter
+        .subscribe_messages(&[Symbol::parse("BTC/USDT").unwrap()], &[CandleInterval::M5])
+        .unwrap();
+    let (tx, mut rx) = mpsc::channel(32);
+    let (sd_tx, sd_rx) = watch::channel(false);
+    let cfg = WsTransportConfig {
+        url: format!("ws://{addr}"),
+        subscribe_frames: subs,
+        ping_frame: None,
+        backoff: BackoffPolicy {
+            base: Duration::from_millis(10),
+            max: Duration::from_millis(30),
+            max_jitter_ms: 0,
+        },
+        ping_interval: Duration::from_millis(15),
+        stale_timeout: Duration::from_secs(5),
+        require_book_resync: false,
+        book_resync: None,
+        // Same rollover path the daemon uses for Binance's 24h cap, scaled down.
+        max_session_duration: Some(Duration::from_millis(60)),
+    };
+    let handle = tokio::spawn(run_public_ws_loop(cfg, adapter, tx, sd_rx));
+
+    let mut saw_disconnect = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline
+        && !(connections.load(Ordering::SeqCst) >= 2 && saw_disconnect)
+    {
+        if let Ok(Some(MarketEvent::Status { status, .. })) =
+            tokio::time::timeout(Duration::from_millis(100), rx.recv()).await
+        {
+            if status == FeedStatus::Disconnected {
+                saw_disconnect = true;
+            }
+        }
+    }
+    let _ = sd_tx.send(true);
+    let _ = handle.await;
+    assert!(
+        connections.load(Ordering::SeqCst) >= 2,
+        "session-duration cap must close and reconnect the socket"
+    );
+    assert!(saw_disconnect);
+}
+
+#[tokio::test]
+async fn binance_ping_pong_keepalive_stays_connected_on_interval() {
+    use ballast_engine::adapter::binance::{BinanceAdapter, BINANCE_MAX_SESSION_HOURS};
+    use ballast_engine::adapter::MarketDataAdapter;
+    use ballast_engine::transport::{run_public_ws_loop, BackoffPolicy, WsTransportConfig};
+    use ballast_engine::{FeedStatus, MarketEvent, Symbol};
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+    use tokio::sync::{mpsc, watch};
+    use tokio_tungstenite::accept_async;
+    use tokio_tungstenite::tungstenite::Message;
+
+    assert_eq!(BINANCE_PING_INTERVAL_SECS, 20);
+    assert_eq!(BINANCE_MAX_SESSION_HOURS, 24);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let pings = Arc::new(AtomicUsize::new(0));
+    let connections_srv = Arc::clone(&connections);
+    let pings_srv = Arc::clone(&pings);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let connections_srv = Arc::clone(&connections_srv);
+            let pings_srv = Arc::clone(&pings_srv);
+            tokio::spawn(async move {
+                connections_srv.fetch_add(1, Ordering::SeqCst);
+                if let Ok(mut ws) = accept_async(stream).await {
+                    while let Some(Ok(msg)) = ws.next().await {
+                        match msg {
+                            Message::Ping(payload) => {
+                                pings_srv.fetch_add(1, Ordering::SeqCst);
+                                let _ = ws.send(Message::Pong(payload)).await;
+                            }
+                            Message::Close(_) => break,
+                            _ => {}
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let adapter: Arc<dyn MarketDataAdapter> = Arc::new(BinanceAdapter::new());
+    let subs = adapter
+        .subscribe_messages(&[Symbol::parse("BTC/USDT").unwrap()], &[CandleInterval::M5])
+        .unwrap();
+    let (tx, mut rx) = mpsc::channel(32);
+    let (sd_tx, sd_rx) = watch::channel(false);
+    let cfg = WsTransportConfig {
+        url: format!("ws://{addr}"),
+        subscribe_frames: subs,
+        ping_frame: None,
+        backoff: BackoffPolicy {
+            base: Duration::from_millis(10),
+            max: Duration::from_millis(30),
+            max_jitter_ms: 0,
+        },
+        // 20s production cadence scaled down; stale_timeout is longer than
+        // several ping intervals so only a recorded pong can keep it alive.
+        ping_interval: Duration::from_millis(20),
+        stale_timeout: Duration::from_millis(150),
+        require_book_resync: false,
+        book_resync: None,
+        max_session_duration: None,
+    };
+    let handle = tokio::spawn(run_public_ws_loop(cfg, adapter, tx, sd_rx));
+
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    let _ = sd_tx.send(true);
+    let _ = handle.await;
+
+    let mut saw_stale = false;
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(
+            ev,
+            MarketEvent::Status {
+                status: FeedStatus::Stale,
+                ..
+            }
+        ) {
+            saw_stale = true;
+        }
+    }
+    assert!(
+        pings.load(Ordering::SeqCst) >= 2,
+        "expected multiple keepalive pings"
+    );
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        1,
+        "pongs must keep the socket alive past stale_timeout"
+    );
+    assert!(!saw_stale);
+}

@@ -60,7 +60,9 @@ impl std::error::Error for SignalReject {}
 
 /// Validate a signal against the kill switch, paper venue, and allowlist.
 ///
-/// Checks run in that order. This function does not submit an order.
+/// New entries are blocked while the kill switch is engaged. Risk-reducing
+/// exits use [`validate_exit_signal`] instead: an engaged switch never traps
+/// an open position behind it. This function does not submit an order.
 pub fn validate_signal(
     signal: &Signal,
     allowlist: &Allowlist,
@@ -69,6 +71,13 @@ pub fn validate_signal(
     if kill_switch.is_engaged() {
         return Err(SignalReject::KillSwitchEngaged);
     }
+    validate_exit_signal(signal, allowlist)
+}
+
+/// Validate a risk-reducing exit (sell) signal. The kill switch is exempt —
+/// an engaged switch must not block risk-reducing exits — but the paper-venue
+/// and allowlist checks still apply.
+pub fn validate_exit_signal(signal: &Signal, allowlist: &Allowlist) -> Result<(), SignalReject> {
     if !is_canonical_symbol(&signal.symbol) {
         return Err(SignalReject::InvalidSymbol);
     }

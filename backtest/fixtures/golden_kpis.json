@@ -7,5 +7,29 @@
   "total_fees_gbp": "0",
   "green_days": 0,
   "red_days": 0,
-  "flat_days": 1
+  "flat_days": 1,
+  "trades": {
+    "round_trips": 0,
+    "winning_trades": 0,
+    "losing_trades": 0,
+    "gross_profit_gbp": "0",
+    "gross_loss_gbp": "0",
+    "expectancy_gbp": "0",
+    "profit_factor": null
+  },
+  "returns": {
+    "return_days": 1,
+    "avg_daily_return_bps": "0",
+    "max_drawdown_bps": 0,
+    "sharpe": null,
+    "sortino": null
+  },
+  "regimes": {
+    "trend_round_trips": 0,
+    "range_round_trips": 0,
+    "chaos_round_trips": 0,
+    "trend_net_pnl_gbp": "0",
+    "range_net_pnl_gbp": "0",
+    "chaos_net_pnl_gbp": "0"
+  }
 }

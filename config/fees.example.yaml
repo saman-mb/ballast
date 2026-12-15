@@ -1,23 +1,33 @@
-# Per-venue public retail spot maker/taker fee schedules (basis points).
+# Per-venue public retail spot maker/taker fee schedules (basis points) and the
+# per-leg slippage allowance the paper fill model charges on marketable fills.
+# Reviewed example values: entry-level tiers a retail account actually gets,
+# not a conversational/rebate tier.
 # Cited public schedules:
-# - Kraken Pro starter tier (<$10k 30d volume): 0.25% maker (25 bps) / 0.40% taker (40 bps)
-# - Coinbase Advanced Intro 1 (<$10k 30d volume): 0.60% maker (60 bps) / 1.20% taker (120 bps)
+# - Kraken Pro spot starter tier (<$10k 30d volume): 0.40% maker (40 bps) / 0.80% taker (80 bps)
+# - Coinbase Advanced UK entry tier (<$10k 30d volume): 0.25% maker (25 bps) / 0.50% taker (50 bps)
 # - Binance standard spot (regular user, no BNB discount): 0.10% maker (10 bps) / 0.10% taker (10 bps)
+#
+# `default_slippage_bps` is the venue's base slippage allowance in bps. The
+# paper broker scales it by realized volatility and by the share of top-of-book
+# depth an order consumes, so the base value is a floor, not the full cost.
+#
+# `paper` mirrors `kraken` so paper-soak accounting and the backtest harness
+# price the same book as the primary venue.
 
 venues:
   kraken:
-    maker_bps: "25"
-    taker_bps: "40"
+    maker_bps: "40"
+    taker_bps: "80"
     default_slippage_bps: "5"
   coinbase_advanced:
-    maker_bps: "60"
-    taker_bps: "120"
+    maker_bps: "25"
+    taker_bps: "50"
     default_slippage_bps: "8"
   binance:
     maker_bps: "10"
     taker_bps: "10"
     default_slippage_bps: "5"
   paper:
-    maker_bps: "25"
-    taker_bps: "40"
+    maker_bps: "40"
+    taker_bps: "80"
     default_slippage_bps: "5"

@@ -38,6 +38,9 @@ enum Command {
         venue: String,
         #[arg(long)]
         report_dir: Option<PathBuf>,
+        /// Optional webhook URL for operational alerts (kill switch, stuck orders, stale feed).
+        #[arg(long)]
+        alert_webhook_url: Option<String>,
     },
     /// Show mode, kill-switch state, and open paper orders.
     Status {
@@ -95,6 +98,7 @@ async fn main() {
             agent_config,
             venue,
             report_dir,
+            alert_webhook_url,
         } => {
             let (tx, rx) = watch::channel(false);
             tokio::spawn(async move {
@@ -120,6 +124,7 @@ async fn main() {
                 agent_config_path: agent_config,
                 venue,
                 report_dir,
+                alert_webhook_url,
                 ..DaemonConfig::default()
             };
             if let Err(err) = run_daemon_until_shutdown(cfg, rx).await {

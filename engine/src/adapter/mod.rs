@@ -10,6 +10,7 @@ pub mod mock;
 
 use crate::domain::{CandleInterval, InstrumentMeta, MarketEvent, Symbol};
 use crate::signal::Venue;
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -94,6 +95,19 @@ pub trait MarketDataAdapter: Send + Sync {
     fn parse_ws_message(&self, raw: &str) -> Result<Vec<MarketEvent>, AdapterError>;
 
     fn parse_instrument_meta(&self, raw_json: &str) -> Result<Vec<InstrumentMeta>, AdapterError>;
+
+    /// Venue-shaped default instrument filter metadata for `symbol` when live
+    /// exchange metadata is unavailable. Venues override this with the filter
+    /// shapes they publish (`LOT_SIZE`/`MIN_NOTIONAL`, `ordermin`/`costmin`).
+    fn default_instrument_meta(&self, symbol: &Symbol) -> Result<InstrumentMeta, AdapterError> {
+        Ok(InstrumentMeta {
+            symbol: symbol.clone(),
+            order_min: Decimal::new(1, 4),
+            cost_min: Decimal::ONE,
+            tick_decimals: 2,
+            lot_decimals: 6,
+        })
+    }
 }
 
 pub type AdapterFactory = Arc<dyn Fn() -> Box<dyn MarketDataAdapter> + Send + Sync>;

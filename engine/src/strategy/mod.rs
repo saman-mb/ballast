@@ -62,6 +62,25 @@ pub struct Intent {
     pub candle_close_utc: UtcTimestamp,
 }
 
+/// Per-symbol trade state for one strategy/account instance.
+///
+/// Public shape: state is keyed by (Symbol, account) and later phases persist
+/// and act on this state directly. Fields are the strategy's own bookkeeping,
+/// not broker positions (the broker remains the source of truth for qty).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SymbolTradeState {
+    /// Fill price of the open entry for this symbol, if any.
+    pub entry_price: Option<Decimal>,
+    /// Highest traded price since entry (trailing-stop bookkeeping).
+    pub peak_since_entry: Option<Decimal>,
+    /// An entry intent is outstanding and unfilled for this symbol.
+    pub pending_entry: bool,
+    /// An exit intent is outstanding and unfilled for this symbol.
+    pub pending_exit: bool,
+    /// Closed candles held in the current position for this symbol.
+    pub bars_held: usize,
+}
+
 pub trait Strategy: Send + Sync {
     fn id(&self) -> &'static str;
 
@@ -87,6 +106,49 @@ pub trait Strategy: Send + Sync {
     fn on_reject(&mut self, _symbol: &Symbol, _kind: IntentKind) {}
 
     fn on_cancel(&mut self, _symbol: &Symbol, _kind: IntentKind) {}
+
+    /// Intra-bar protective stop check on the last traded price. Returns a
+    /// marketable exit intent when a hard or trailing stop is breached inside
+    /// an open bar, so a crash between candle closes still exits. Default: no
+    /// intra-bar stops.
+    fn on_tick(
+        &mut self,
+        _symbol: &Symbol,
+        _last_price: Decimal,
+        _position_qty: Decimal,
+        _timestamp: UtcTimestamp,
+    ) -> Option<Intent> {
+        None
+    }
+
+    /// True when an exit intent for this symbol is already outstanding.
+    /// Used by the supervisor's force-flatten to avoid double-submitting.
+    fn has_pending_exit(&self, _symbol: &Symbol) -> bool {
+        false
+    }
+
+    /// Mark an exit as working after a supervisor force-flatten submit.
+    fn on_force_exit(&mut self, _symbol: &Symbol) {}
+
+    /// Snapshot of per-symbol trade state for SQLite persistence.
+    fn symbol_states(&self) -> Vec<(Symbol, SymbolTradeState)> {
+        Vec::new()
+    }
+
+    /// Restore persisted per-symbol trade state after a restart.
+    fn rehydrate_symbol_states(&mut self, _states: Vec<(Symbol, SymbolTradeState)>) {}
+}
+
+/// Build the `AuditEvent::StrategyConfigured` record emitted when a strategy
+/// starts. Shared by the daemon and backtest replay so both audit the same id
+/// and parameter summary.
+#[must_use]
+pub fn strategy_configured_event(strategy: &dyn Strategy, occurred_at_utc: String) -> AuditEvent {
+    AuditEvent::StrategyConfigured {
+        occurred_at_utc,
+        strategy_id: strategy.id().to_owned(),
+        parameters: strategy.parameters_summary(),
+    }
 }
 
 /// Filters [`MarketEvent::Candle`] to `closed == true` only (prevents look-ahead).
@@ -155,7 +217,14 @@ pub fn route_intent_to_paper_broker(
         received_at_utc: now_str.clone(),
     });
 
-    validate_signal(&sig, allowlist, kill_switch).map_err(|e| {
+    // New entries are blocked by an engaged kill switch; risk-reducing exits
+    // pass it (paper venue and allowlist still apply).
+    let validation = if intent.kind == IntentKind::EnterLong {
+        validate_signal(&sig, allowlist, kill_switch)
+    } else {
+        crate::signal::validate_exit_signal(&sig, allowlist)
+    };
+    validation.map_err(|e| {
         audit.append(AuditEvent::RiskRejection {
             signal_id: sig.signal_id.clone(),
             rejected_at_utc: now_str.clone(),

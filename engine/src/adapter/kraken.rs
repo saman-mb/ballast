@@ -421,6 +421,24 @@ impl MarketDataAdapter for KrakenAdapter {
         Ok(out)
     }
 
+    fn default_instrument_meta(&self, symbol: &Symbol) -> Result<InstrumentMeta, AdapterError> {
+        // Mirror Kraken AssetPairs ordermin/costmin/pair_decimals/lot_decimals
+        // shapes when live pair metadata is not loaded in paper mode.
+        let (order_min, cost_min, tick_decimals, lot_decimals) = match symbol.as_str() {
+            "BTC/USD" | "BTC/GBP" => (Decimal::new(1, 4), Decimal::new(50, 2), 1, 8),
+            "ETH/USD" | "ETH/GBP" => (Decimal::new(1, 3), Decimal::new(50, 2), 2, 8),
+            "SOL/USD" => (Decimal::new(1, 2), Decimal::new(50, 2), 3, 8),
+            _ => (Decimal::new(1, 4), Decimal::new(50, 2), 2, 8),
+        };
+        Ok(InstrumentMeta {
+            symbol: symbol.clone(),
+            order_min,
+            cost_min,
+            tick_decimals,
+            lot_decimals,
+        })
+    }
+
     fn parse_instrument_meta(&self, raw_json: &str) -> Result<Vec<InstrumentMeta>, AdapterError> {
         let resp: KrakenAssetPairsResp = serde_json::from_str(raw_json)
             .map_err(|e| AdapterError::Transient(format!("invalid AssetPairs json: {e}")))?;

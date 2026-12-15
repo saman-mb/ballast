@@ -16,6 +16,15 @@ fn btc_buy(venue: Venue) -> Signal {
     }
 }
 
+fn btc_sell(venue: Venue, symbol: &str) -> Signal {
+    Signal {
+        signal_id: "5d2b7e3f-9c41-5e1b-8f3a-7c4d9e6f1a88".to_owned(),
+        symbol: symbol.to_owned(),
+        side: Side::Sell,
+        venue,
+    }
+}
+
 fn inside_caps() -> ExposureSnapshot {
     ExposureSnapshot {
         order_notional_gbp_pence: 10_000,
@@ -99,6 +108,38 @@ fn engaged_kill_switch_rejects_an_allowlisted_paper_signal() {
     assert_eq!(
         ballast_engine::validate_signal(&signal, &allowlist, &kill_switch),
         Err(SignalReject::KillSwitchEngaged)
+    );
+}
+
+#[test]
+fn engaged_kill_switch_exempts_risk_reducing_exits_but_keeps_venue_and_allowlist() {
+    let allowlist = Allowlist::example_liquid_crypto();
+    let kill_switch = KillSwitch::engaged_by_default();
+
+    // New entries stay blocked while the switch is engaged.
+    assert_eq!(
+        ballast_engine::validate_signal(&btc_buy(Venue::Paper), &allowlist, &kill_switch),
+        Err(SignalReject::KillSwitchEngaged)
+    );
+
+    // Risk-reducing sells pass the engaged switch...
+    assert_eq!(
+        ballast_engine::validate_exit_signal(&btc_sell(Venue::Paper, "BTC/USD"), &allowlist),
+        Ok(())
+    );
+
+    // ...but the paper-venue and allowlist checks still apply to exits.
+    assert_eq!(
+        ballast_engine::validate_exit_signal(&btc_sell(Venue::Kraken, "BTC/USD"), &allowlist),
+        Err(SignalReject::VenueNotPaper)
+    );
+    assert_eq!(
+        ballast_engine::validate_exit_signal(&btc_sell(Venue::Paper, "DOGE/USD"), &allowlist),
+        Err(SignalReject::SymbolNotAllowlisted)
+    );
+    assert_eq!(
+        ballast_engine::validate_exit_signal(&btc_sell(Venue::Paper, "   "), &allowlist),
+        Err(SignalReject::InvalidSymbol)
     );
 }
 
@@ -348,8 +389,13 @@ fn memory_audit_log_stores_events_including_gbp_fill_fields() {
         engaged: true,
         reason: "daily drawdown".to_owned(),
     });
+    log.append(AuditEvent::StrategyConfigured {
+        occurred_at_utc: "2026-12-12T18:00:05Z".to_owned(),
+        strategy_id: "strategy_a_trend_breakout".to_owned(),
+        parameters: "fast=20 slow=40".to_owned(),
+    });
 
-    assert_eq!(log.events().len(), 5);
+    assert_eq!(log.events().len(), 6);
     match &log.events()[3] {
         AuditEvent::Fill { fill_id, economics } => {
             assert_eq!(fill_id, "fill-1");
@@ -362,6 +408,18 @@ fn memory_audit_log_stores_events_including_gbp_fill_fields() {
             assert_eq!(economics.gbp_fx_rate, "0.79");
         }
         other => panic!("expected fill, got {other:?}"),
+    }
+    match &log.events()[5] {
+        AuditEvent::StrategyConfigured {
+            occurred_at_utc,
+            strategy_id,
+            parameters,
+        } => {
+            assert_eq!(occurred_at_utc, "2026-12-12T18:00:05Z");
+            assert_eq!(strategy_id, "strategy_a_trend_breakout");
+            assert_eq!(parameters, "fast=20 slow=40");
+        }
+        other => panic!("expected strategy configured, got {other:?}"),
     }
 }
 

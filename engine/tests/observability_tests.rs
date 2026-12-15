@@ -3,6 +3,7 @@ use ballast_engine::report::{compute_report, render_markdown, DailyDayInput};
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use std::collections::BTreeMap;
+use std::time::Duration;
 use tokio::sync::watch;
 
 #[tokio::test]
@@ -28,6 +29,132 @@ async fn localhost_health_endpoint_works_and_non_loopback_is_refused() {
         .unwrap();
     assert!(body.contains(r#""status":"ok""#));
     let _ = tx.send(true);
+}
+
+#[tokio::test]
+async fn health_endpoint_reports_halt_stale_disconnected_and_stuck_always_paper() {
+    use ballast_engine::domain::FeedStatus;
+    use ballast_engine::observability::{serve_health_endpoint_with_state, HealthState};
+
+    let cfg = ObservabilityConfig {
+        health_bind: "127.0.0.1:0".parse().unwrap(),
+        alert_webhook_url: None,
+    };
+    let health = HealthState::new();
+    let (tx, rx) = watch::channel(false);
+    let addr = serve_health_endpoint_with_state(cfg, rx, health.clone())
+        .await
+        .unwrap();
+    let url = format!("http://{addr}/health");
+
+    let body = reqwest::get(&url).await.unwrap().text().await.unwrap();
+    assert!(body.contains(r#""status":"ok""#));
+    assert!(body.contains(r#""mode":"paper""#));
+
+    health.set_kill_switch(true, "intraday drawdown halt at 240 bps");
+    let body = reqwest::get(&url).await.unwrap().text().await.unwrap();
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["status"], "halt");
+    assert_eq!(v["mode"], "paper");
+    assert!(v["reason"].as_str().unwrap().contains("drawdown"));
+
+    health.set_kill_switch(false, "");
+    health.set_feed_status(FeedStatus::Stale);
+    let body = reqwest::get(&url).await.unwrap().text().await.unwrap();
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_ne!(v["status"], "ok");
+    assert_eq!(v["mode"], "paper");
+
+    health.set_feed_status(FeedStatus::Disconnected);
+    let body = reqwest::get(&url).await.unwrap().text().await.unwrap();
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_ne!(v["status"], "ok");
+    assert_eq!(v["mode"], "paper");
+
+    health.set_feed_status(FeedStatus::Connected);
+    health.set_stuck_orders(2);
+    let body = reqwest::get(&url).await.unwrap().text().await.unwrap();
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_ne!(v["status"], "ok");
+    assert_eq!(v["mode"], "paper");
+
+    health.set_stuck_orders(0);
+    let body = reqwest::get(&url).await.unwrap().text().await.unwrap();
+    assert!(body.contains(r#""status":"ok""#));
+    assert!(body.contains(r#""mode":"paper""#));
+    let _ = tx.send(true);
+}
+
+#[tokio::test]
+async fn configured_alert_webhook_posts_json_and_none_is_noop() {
+    use ballast_engine::observability::send_alert;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let none_cfg = ObservabilityConfig {
+        health_bind: "127.0.0.1:0".parse().unwrap(),
+        alert_webhook_url: None,
+    };
+    assert!(!send_alert(&none_cfg, "kill_switch", "test").await.unwrap());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured = Arc::new(tokio::sync::Mutex::new(Vec::<u8>::new()));
+    let captured_srv = Arc::clone(&captured);
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut data = Vec::new();
+            loop {
+                let mut chunk = [0u8; 1024];
+                let n = tokio::time::timeout(
+                    std::time::Duration::from_millis(500),
+                    sock.read(&mut chunk),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                data.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&data).to_string();
+                if let Some(header_end) = text.find("\r\n\r\n") {
+                    let content_len = text[..header_end]
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    if data.len() >= header_end + 4 + content_len {
+                        break;
+                    }
+                }
+            }
+            *captured_srv.lock().await = data;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        }
+    });
+
+    let cfg = ObservabilityConfig {
+        health_bind: "127.0.0.1:0".parse().unwrap(),
+        alert_webhook_url: Some(format!("http://{addr}/hook")),
+    };
+    assert!(send_alert(&cfg, "stuck_order", "2 open orders stuck")
+        .await
+        .unwrap());
+    let req = String::from_utf8_lossy(&captured.lock().await).to_string();
+    assert!(req.contains("POST /hook"));
+    let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(v["type"], "stuck_order");
+    assert!(v["text"].as_str().unwrap().contains("stuck"));
+    assert_eq!(v["mode"], "paper");
 }
 
 #[test]
@@ -77,6 +204,9 @@ fn daily_consistency_report_math_and_markdown_json_rendering() {
     assert_eq!(rep.flat_days, 1);
     assert_eq!(rep.green_days_active_pct, Decimal::new(50, 0));
     assert!(rep.green_days_active_pct <= Decimal::new(100, 0));
+    // History = one green, one red, one flat day: 1/3 = 33.33% of all days.
+    assert_eq!(rep.green_days_all_pct, Decimal::new(3333, 2));
+    assert_eq!(rep.longest_red_streak, 1);
     assert_eq!(rep.longest_red_streak, 1);
     assert_eq!(rep.worst_day_gbp, Decimal::new(-6, 0));
 
@@ -92,6 +222,7 @@ fn daily_consistency_report_math_and_markdown_json_rendering() {
     };
     let rep_cap = compute_report(&d1, &[d1.clone(), zero_trade_green]);
     assert_eq!(rep_cap.green_days_active_pct, Decimal::new(100, 0));
+    assert_eq!(rep_cap.green_days_all_pct, Decimal::new(100, 0));
 
     let md = render_markdown(&rep);
     assert!(md.contains("2026-12-10 UTC / 2026-12-10 London"));
@@ -149,4 +280,234 @@ fn report_kpis_cover_win_rate_profit_factor_expectancy_rolling_and_uptime() {
     assert!(rep.net_expectancy_gbp > Decimal::ZERO);
     assert_eq!(rep.rolling_7d_net_gbp, Decimal::new(3, 0));
     assert!(rep.uptime_pct > Decimal::new(99, 0));
+}
+
+#[derive(Clone, Default)]
+struct SharedLogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+struct SharedLogWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for SharedLogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedLogBuffer {
+    type Writer = SharedLogWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        SharedLogWriter(std::sync::Arc::clone(&self.0))
+    }
+}
+
+fn install_json_log_capture() -> SharedLogBuffer {
+    let buffer = SharedLogBuffer::default();
+    let result = tracing_subscriber::fmt()
+        .json()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(buffer.clone())
+        .try_init();
+    assert!(
+        result.is_ok(),
+        "log capture subscriber must install before init_json_tracing"
+    );
+    buffer
+}
+
+#[tokio::test]
+async fn single_decision_shares_one_trace_id_across_meta_filter_and_accept_logs() {
+    use ballast_engine::runtime::{cli_clear, run_daemon_until_shutdown, DaemonConfig};
+    use chrono::{Duration as ChronoDur, Utc};
+    use futures_util::{SinkExt, StreamExt};
+    use std::path::PathBuf;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::accept_async;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let logs = install_json_log_capture();
+    let dir = tempdir_for_logs();
+    let db = dir.path().join("trace.sqlite");
+    cli_clear(&db, "trace test").unwrap();
+
+    let agent_yaml = dir.path().join("agent.yaml");
+    std::fs::write(
+        &agent_yaml,
+        "mode: meta_filter\nbase_url: \"http://127.0.0.1:1/v1\"\nmodel: \"trace-test\"\napi_key_env: \"\"\nspool_dir: \"agent/spool\"\nfeature_schema_version: 1\ntimeout_ms: 200\n",
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = listener.local_addr().unwrap();
+    let feed = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let ws = accept_async(stream).await.unwrap();
+        let (mut sink, mut read) = ws.split();
+        let reader = tokio::spawn(async move { while let Some(Ok(_)) = read.next().await {} });
+
+        let base = Utc::now()
+            .date_naive()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc();
+        for i in 0..21i64 {
+            let close = 50_000 + i * 150;
+            let t_open = base + ChronoDur::hours(i);
+            let t_close = t_open + ChronoDur::hours(1);
+            let _ = sink
+                .send(Message::Text(
+                    serde_json::json!({
+                        "event_type": "candle",
+                        "symbol": "BTC/GBP",
+                        "interval": "h1",
+                        "open_time": t_open.to_rfc3339(),
+                        "close_time": t_close.to_rfc3339(),
+                        "open": (close - 50).to_string(),
+                        "high": (close + 40).to_string(),
+                        "low": (close - 40).to_string(),
+                        "close": close.to_string(),
+                        "volume": "5",
+                        "closed": true
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await;
+            let _ = sink
+                .send(Message::Text(
+                    serde_json::json!({
+                        "event_type": "tick",
+                        "symbol": "BTC/GBP",
+                        "timestamp": (t_close + ChronoDur::seconds(10)).to_rfc3339(),
+                        "bid": (close - 5).to_string(),
+                        "ask": (close + 5).to_string(),
+                        "last": close.to_string()
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await;
+            if i == 19 {
+                let _ = sink
+                    .send(Message::Text(
+                        serde_json::json!({
+                            "event_type": "book_snapshot",
+                            "symbol": "BTC/GBP",
+                            "timestamp": (t_close + ChronoDur::seconds(20)).to_rfc3339(),
+                            "bids": [{"price": (close - 50).to_string(), "quantity": "5"}],
+                            "asks": [{"price": (close + 205).to_string(), "quantity": "5"}],
+                            "sequence": 1
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        // Trade at the entry limit fills the accepted order on a later event.
+        let t_fill = base + ChronoDur::hours(21) + ChronoDur::seconds(30);
+        let _ = sink
+            .send(Message::Text(
+                serde_json::json!({
+                    "event_type": "trade",
+                    "symbol": "BTC/GBP",
+                    "timestamp": t_fill.to_rfc3339(),
+                    "price": "53000",
+                    "quantity": "10",
+                    "is_buyer_maker": false
+                })
+                .to_string()
+                .into(),
+            ))
+            .await;
+        let _ = reader.await;
+    });
+
+    let (tx, rx) = watch::channel(false);
+    let cfg = DaemonConfig {
+        db_path: db.clone(),
+        risk_config_path: PathBuf::from("../config/risk.example.yaml"),
+        fees_config_path: PathBuf::from("../config/fees.example.yaml"),
+        agent_config_path: agent_yaml,
+        health_bind: "127.0.0.1:0".parse().unwrap(),
+        venue: "mock".to_owned(),
+        ws_url_override: Some(format!("ws://{ws_addr}")),
+        symbols: vec![ballast_engine::Symbol::parse("BTC/GBP").unwrap()],
+        intervals: vec![ballast_engine::CandleInterval::H1],
+        ..DaemonConfig::default()
+    };
+    let daemon = tokio::spawn(async move { run_daemon_until_shutdown(cfg, rx).await });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline {
+        let current = String::from_utf8_lossy(&logs.0.lock().unwrap()).to_string();
+        if (current.contains("order accepted") || current.contains("intent rejected"))
+            && current.contains("paper fill")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let _ = tx.send(true);
+    daemon.await.unwrap().unwrap();
+    let _ = feed.await;
+    let captured = String::from_utf8_lossy(&logs.0.lock().unwrap()).to_string();
+
+    let parsed: Vec<serde_json::Value> = captured
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let message = |v: &serde_json::Value| -> String {
+        v["fields"]["message"]
+            .as_str()
+            .or_else(|| v["message"].as_str())
+            .unwrap_or("")
+            .to_owned()
+    };
+    let trace_field = |v: &serde_json::Value| -> Option<String> {
+        v["fields"]["trace_id"]
+            .as_str()
+            .or_else(|| v["trace_id"].as_str())
+            .map(str::to_owned)
+    };
+
+    let accept_line = parsed
+        .iter()
+        .find(|v| message(v) == "order accepted")
+        .expect("meta-filter failure must fail open and reach the accept log");
+    let decision_trace = trace_field(accept_line).expect("accept/reject log must carry trace_id");
+    assert_eq!(decision_trace.len(), 36, "trace_id must be a UUID");
+    let linked_meta = parsed.iter().any(|v| {
+        message(v).contains("meta_filter failed")
+            && trace_field(v).as_deref() == Some(decision_trace.as_str())
+    });
+    assert!(
+        linked_meta,
+        "meta-filter failure and accept/reject for one decision must share trace_id {decision_trace}; logs:\n{captured}"
+    );
+    // A fill happens on a later market event, so it must carry its own trace_id.
+    let fill_line = parsed
+        .iter()
+        .find(|v| message(v) == "paper fill")
+        .expect("fill on the later trade event must log paper fill");
+    let fill_trace = trace_field(fill_line).expect("fill log must carry trace_id");
+    assert_eq!(fill_trace.len(), 36, "fill trace_id must be a UUID");
+    assert_ne!(
+        fill_trace, decision_trace,
+        "each market event must mint its own trace_id"
+    );
+}
+
+fn tempdir_for_logs() -> tempfile::TempDir {
+    tempfile::tempdir().unwrap()
 }
