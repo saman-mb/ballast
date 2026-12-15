@@ -104,3 +104,25 @@ async fn benchmark_only_infers_loaded_models_and_rejects_repaired_actions() {
         server.abort();
     }
 }
+
+#[tokio::test]
+async fn deadline_limits_hung_discovery_and_off_mode_never_opens_a_socket() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config: AgentConfig=serde_json::from_value(serde_json::json!({
+        "local_context":false, "local_providers":[{"kind":"omlx","base_url":format!("http://{}/v1",listener.local_addr().unwrap())}],
+        "timeout_ms":50
+    })).unwrap();
+    let mut brain = ballast_engine::agent_brain::AgentBrain::new(true, "test");
+    brain.start_local_model(&config);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(40), listener.accept())
+            .await
+            .is_err()
+    );
+    config.local_context = true;
+    let result = tokio::time::timeout(std::time::Duration::from_millis(300), benchmark(&config))
+        .await
+        .unwrap();
+    assert!(!result[0].schema_valid);
+    assert_eq!(result[0].error, Some("timeout"));
+}

@@ -270,3 +270,137 @@ pub async fn benchmark(config: &AgentConfig) -> Vec<BenchmarkResult> {
     }
     reports
 }
+
+use chrono::{DateTime, Utc};
+use tokio::sync::{mpsc, watch};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelStatus {
+    pub mode: String,
+    pub model: Option<String>,
+    pub provider: Option<Kind>,
+    pub action: Action,
+    pub latency_ms: Option<u64>,
+    pub error: Option<String>,
+    pub observed_at_utc: Option<DateTime<Utc>>,
+    pub expires_at_utc: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Job {
+    features: ContextFeatures,
+    observed: DateTime<Utc>,
+    expires: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct Worker {
+    tx: mpsc::Sender<Job>,
+    rx: watch::Receiver<Option<(Job, ModelStatus)>>,
+    submitted: Option<DateTime<Utc>>,
+}
+
+impl Worker {
+    fn start(config: &AgentConfig) -> Option<Self> {
+        if !config.local_context {
+            return None;
+        }
+        let http = client(config.timeout_ms).ok()?;
+        let providers = config.local_providers.clone();
+        let (tx, mut jobs) = mpsc::channel::<Job>(1);
+        let (results, rx) = watch::channel(None);
+        tokio::spawn(async move {
+            let mut pinned = None;
+            while let Some(job) = jobs.recv().await {
+                if Utc::now() >= job.expires {
+                    continue;
+                }
+                let mut status = ModelStatus {
+                    mode: "local".into(),
+                    observed_at_utc: Some(job.observed),
+                    expires_at_utc: Some(job.expires),
+                    ..Default::default()
+                };
+                let start = Instant::now();
+                let result = async {
+                    for provider in providers.iter().take(4) {
+                        if pinned.as_ref().is_some_and(|(p, _)| p != provider) {
+                            continue;
+                        }
+                        let Ok(id) = provider.discover(&http).await else {
+                            continue;
+                        };
+                        if pinned.as_ref().is_some_and(|(_, model)| model != &id) {
+                            return Err("resident model changed");
+                        }
+                        status.provider = Some(provider.kind);
+                        status.model = Some(id.clone());
+                        pinned = Some((provider.clone(), id.clone()));
+                        return provider.infer(&http, &id, &job.features).await;
+                    }
+                    Err("no resident model")
+                };
+                match tokio::time::timeout(Duration::from_secs(6), result)
+                    .await
+                    .unwrap_or(Err("timeout"))
+                {
+                    Ok(action) => status.action = action,
+                    Err(problem) => {
+                        status.mode = "fallback".into();
+                        status.error = Some(problem.into());
+                    }
+                }
+                status.latency_ms = Some(start.elapsed().as_millis() as u64);
+                if results.send(Some((job, status))).is_err() {
+                    break;
+                }
+            }
+        });
+        Some(Self {
+            tx,
+            rx,
+            submitted: None,
+        })
+    }
+
+    pub(super) fn poll(
+        &mut self,
+        features: ContextFeatures,
+        now: DateTime<Utc>,
+        expires: DateTime<Utc>,
+        eligible: bool,
+    ) -> ModelStatus {
+        let job = Job {
+            features,
+            observed: now,
+            expires,
+        };
+        if eligible
+            && self
+                .submitted
+                .is_none_or(|at| now - at >= chrono::Duration::minutes(1))
+            && self.tx.try_send(job).is_ok()
+        {
+            self.submitted = Some(now);
+        }
+        if let Some((original, status)) = &*self.rx.borrow() {
+            if eligible
+                && original.features == features
+                && (original.observed..original.expires).contains(&now)
+            {
+                return status.clone();
+            }
+        }
+        ModelStatus {
+            mode: if eligible { "pending" } else { "idle" }.into(),
+            ..Default::default()
+        }
+    }
+}
+
+impl super::AgentBrain {
+    pub fn start_local_model(&mut self, config: &AgentConfig) {
+        self.worker = Worker::start(config);
+        self.model_status.mode = if self.worker.is_some() { "idle" } else { "off" }.into();
+    }
+}
