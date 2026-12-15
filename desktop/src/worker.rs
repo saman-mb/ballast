@@ -39,6 +39,7 @@ pub struct Prefs {
     pub remember: bool,
     pub history: Vec<(String, String, Page)>,
     pub notes: std::collections::BTreeMap<String, String>,
+    pub reviewed: std::collections::BTreeMap<String, i64>,
     pub pair: String,
     pub interval: String,
     pub range: usize,
@@ -65,6 +66,7 @@ impl Default for Prefs {
             remember: false,
             history: vec![],
             notes: Default::default(),
+            reviewed: Default::default(),
             pair: "BTC/GBP".into(),
             interval: "5m".into(),
             range: 5,
@@ -81,6 +83,9 @@ pub fn store(path: &Path) -> Result<Connection, String> {
     Ok(c)
 }
 impl Prefs {
+    pub fn record_key(&self, id: &str) -> String {
+        format!("{:?}/{id}", self.source)
+    }
     pub fn read(root: &Path) -> Result<Self, String> {
         use rusqlite::OptionalExtension;
         let c = store(root)?;
@@ -112,6 +117,7 @@ impl Prefs {
 }
 pub enum Job {
     Connect(Source),
+    Flush(Sender<()>),
     Save(Box<Prefs>),
     Chart(String, String),
     Apply {
@@ -131,6 +137,7 @@ pub enum Job {
 }
 #[derive(Debug)]
 pub enum Event {
+    Connected(Source),
     Snapshot(V),
     Disconnected(String),
     Bars(String, String, Result<V, String>),
@@ -148,6 +155,13 @@ fn engine(root: &Path) -> Result<Process, String> {
     let exe = std::env::current_exe()
         .map_err(|e| e.to_string())?
         .with_file_name(format!("ballast-engine{}", std::env::consts::EXE_SUFFIX));
+    #[cfg(test)]
+    let exe = exe
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join(exe.file_name().unwrap());
     if !exe.is_file() {
         return Err(
             "Engine missing. Install the complete desktop bundle or run make desktop-build.".into(),
@@ -320,7 +334,11 @@ pub fn run(root: PathBuf, ctx: egui::Context) -> Link {
             let failed = |err| emit(Event::Message(err));
             match job {
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Ok(Job::Flush(done)) => {
+                    let _ = done.send(());
+                }
                 Ok(Job::Connect(new)) => {
+                    emit(Event::Connected(new.clone()));
                     source = new;
                     latest = V::Null;
                     client = None;
@@ -390,7 +408,11 @@ pub fn run(root: PathBuf, ctx: egui::Context) -> Link {
                     std::thread::spawn(move || match other {
                         Job::Ask(q, session, port, id) => {
                             if evidence["session_id"] != session {
-                                send(Event::Message("Session changed".into()));
+                                send(Event::Reply(
+                                    session,
+                                    "Session changed. Ask again.".into(),
+                                    Page::Risk,
+                                ));
                                 return;
                             }
                             let topic = if id.is_empty() {
@@ -483,4 +505,76 @@ pub fn run(root: PathBuf, ctx: egui::Context) -> Link {
         }
     });
     Link { tx, rx }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn history_is_local_and_opt_in() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut prefs = Prefs::default();
+        prefs
+            .history
+            .push(("You".into(), "question".into(), Page::Overview));
+        prefs.save(folder.path()).unwrap();
+        assert!(Prefs::read(folder.path()).unwrap().history.is_empty());
+        prefs.remember = true;
+        prefs.save(folder.path()).unwrap();
+        assert_eq!(Prefs::read(folder.path()).unwrap().history, prefs.history);
+    }
+    #[test]
+    #[ignore = "Requires the packaged engine and public Kraken data"]
+    fn managed_profile_daemon_lifecycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = launch(dir.path(), "kraken", "BTC/GBP,ETH/GBP").unwrap();
+        let result = (|| -> Result<(), String> {
+            let mut attempts = 0;
+            let mut client = loop {
+                if let Ok(c) = Client::attach(&dir.path().join("session")) {
+                    break c;
+                }
+                if child.try_wait().unwrap().is_some() || attempts >= 120 {
+                    return Err(
+                        fs::read_to_string(dir.path().join("engine.log")).unwrap_or_default()
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(250));
+                attempts += 1;
+            };
+            let snap = client.snapshot()?;
+            if snap["mode"] != "paper" || snap["health"]["kill_switch_engaged"] != true {
+                return Err("Unsafe startup".into());
+            }
+            drop(client);
+            std::thread::sleep(Duration::from_secs(4));
+            let mut client = Client::attach(&dir.path().join("session"))?;
+            let data = client.snapshot()?;
+            let portfolio = Portfolio::from_snapshot(&data);
+            println!(
+                "{} marks, {} accounts, {} markets",
+                portfolio.points.len(),
+                rows(&data["accounts"]).len(),
+                rows(&data["telemetry"]["markets"]).len()
+            );
+            if portfolio.value.is_none() {
+                return Err("Missing initial equity snapshot".into());
+            }
+            client.command(Command::Shutdown)?;
+            for _ in 0..80 {
+                if let Some(exit) = child.try_wait().unwrap() {
+                    if !exit.success() {
+                        return Err(format!("Daemon exit {exit}"));
+                    }
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            Err("No shutdown".into())
+        })();
+        if child.try_wait().unwrap().is_none() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        result.unwrap();
+    }
 }

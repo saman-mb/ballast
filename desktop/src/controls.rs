@@ -343,10 +343,20 @@ impl Desk {
                     .and_then(|a| library.iter().find(|spec| spec.id == a["strategy_id"]))
                     .map(|a| a.name.clone())
                     .unwrap_or_else(|| "Unavailable".into());
+                let other_owner = active
+                    .and_then(|a| {
+                        a["exit_owner"]
+                            .as_str()
+                            .filter(|id| a["strategy_id"] != *id)
+                    })
+                    .map(|owner| owner.replace('_', " "));
                 k.paper().show(col, |ui| {
                     ui.set_width(ui.available_width());
                     k.text(ui, format!("Slot {}", ["A", "B"][i]));
                     k.heading(ui, current);
+                    if let Some(owner) = other_owner {
+                        k.text(ui, format!("Existing exits managed by {owner}"));
+                    }
                     if ui
                         .add_enabled(self.writable(), Button::new("Pause new entries…"))
                         .clicked()

@@ -118,7 +118,10 @@ impl Desk {
                         edited |= ui
                             .add(
                                 TextEdit::multiline(
-                                    self.prefs.notes.entry(fill.to_string()).or_default(),
+                                    self.prefs
+                                        .notes
+                                        .entry(self.prefs.record_key(fill))
+                                        .or_default(),
                                 )
                                 .char_limit(2000)
                                 .desired_width(f32::INFINITY),
@@ -329,6 +332,35 @@ impl Desk {
             ui.colored_label(k.down, e);
         }
         k.line(ui);
+        k.heading(ui, "Account safeguards");
+        for r in controls(&self.snap["risk"]) {
+            let mut flags = vec![];
+            for (field, name) in [
+                ("daily_loss_halted", "daily loss halt"),
+                ("profit_locked", "profit lock"),
+                ("manual_or_error_halted", "manual or error halt"),
+                ("stale_feed_halted", "stale feed halt"),
+            ] {
+                if r[field] == 1 || r[field] == true {
+                    flags.push(name);
+                }
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(s(&r["account_id"]).replace('_', " "));
+                if flags.is_empty() {
+                    k.text(ui, "No recorded flags")
+                } else {
+                    ui.colored_label(k.gold, flags.join(" · "));
+                }
+                k.text(ui, self.clock(ts(&r["updated_at_utc"])));
+            });
+            k.text(ui,format!("{} orders today   ·   {} consecutive errors   ·   Day peak {}   ·   Max drawdown {} bps",
+             fixed(&r["orders_today"],0),fixed(&r["error_streak"],0),gbp(num(&r["day_peak_equity_gbp"])),fixed(&r["max_intraday_drawdown_bps"],1)));
+        }
+        if controls(&self.snap["risk"]).next().is_none() {
+            k.text(ui, "No account risk records available.")
+        }
+        k.line(ui);
         k.heading(ui, "Residual inventory");
         for r in rows(&self.snap["positions"]) {
             ui.label(format!(
@@ -337,6 +369,16 @@ impl Desk {
                 s(&r["symbol"]),
                 s(&r["quantity"])
             ));
+            k.text(
+                ui,
+                format!(
+                    "Exit owner {}   ·   Peak {}   ·   Trailing stop {}   ·   {} bars held",
+                    s(&r["exit_owner"]).replace('_', " "),
+                    fixed(&r["peak_since_entry"], 2),
+                    fixed(&r["trailing_stop"], 2),
+                    fixed(&r["bars_held"], 0)
+                ),
+            );
         }
         if rows(&self.snap["positions"]).is_empty() {
             k.text(ui, "No positions reported.")

@@ -287,3 +287,50 @@ fn embedded_comparison_uses_the_same_replay_prefix() {
     assert_eq!(charts.studies[0].values(Study::Volume).len(), 60);
     assert_eq!(charts.studies[1].values(Study::Rsi).len(), 60);
 }
+
+#[test]
+fn immediate_viewport_resizes_and_closes_without_closing_markets() {
+    // Isolate egui’s thread-local renderer from the test runner.
+    std::thread::spawn(|| {
+        use egui::{Context, RawInput, ViewportEvent, ViewportId, ViewportInfo};
+        let ctx = Context::default();
+        ctx.set_embed_viewports(false);
+        let close = std::rc::Rc::new(std::cell::Cell::new(false));
+        let request = close.clone();
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(830., 470.));
+        Context::set_immediate_viewport_renderer(move |ctx, mut child| {
+            let mut input = RawInput {
+                viewport_id: ViewportId::from_hash_of("ballast.chart.comparison"),
+                screen_rect: Some(rect),
+                ..Default::default()
+            };
+            let mut view = ViewportInfo {
+                inner_rect: Some(rect),
+                parent: Some(ViewportId::ROOT),
+                ..Default::default()
+            };
+            if request.get() {
+                view.events.push(ViewportEvent::Close);
+            }
+            input.viewports.insert(input.viewport_id, view);
+            let _ = ctx.run(input, |ctx| (child.viewport_ui_cb)(ctx));
+        });
+        let mut charts = Charts {
+            detached: true,
+            ..Default::default()
+        };
+        let bars = history(120);
+        for closing in [false, true] {
+            close.set(closing);
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default()
+                    .show(ctx, |ui| charts.show(ui, "BTC", "1h", &bars, &[]));
+            });
+            assert_eq!(charts.detached, !closing);
+            assert_eq!(charts.window_size, [830., 470.]);
+            assert_eq!(charts.studies[0].values(Study::Volume).len(), 120);
+        }
+    })
+    .join()
+    .unwrap();
+}

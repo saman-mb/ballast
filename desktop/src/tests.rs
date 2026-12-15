@@ -82,3 +82,67 @@ fn unverified_or_partial_comparisons_cannot_claim_a_win() {
     assert_eq!(page, Page::Analytics);
     assert!(text.contains("No complete weeks"));
 }
+
+#[test]
+fn reconnect_preserves_stopped_actions_and_cancels_session_changes() {
+    for action in [
+        Change::Clear,
+        Change::Start,
+        Change::Halt,
+        Change::Shutdown,
+        Change::Shadows(true),
+    ] {
+        let keep = matches!(action, Change::Clear | Change::Start);
+        let mut pending = Some(Pending {
+            action,
+            session: "old".into(),
+            revision: 1,
+            reason: "my reason".into(),
+        });
+        disconnected(&mut pending);
+        assert_eq!(
+            pending.as_ref().map(|p| p.reason.as_str()),
+            keep.then_some("my reason")
+        );
+    }
+}
+
+#[test]
+fn analyst_contract_is_valid_and_accepts_only_known_intents() {
+    let input = analyst::prompt("How much cash is available?").unwrap();
+    assert!(input.contains("How much cash is available?"));
+    assert_eq!(
+        analyst::parse(r#"{"action":"portfolio"}"#).unwrap(),
+        "portfolio"
+    );
+    for bad in [
+        r#"{"action":"sell"}"#,
+        r#"{"action":"trade","quantity":4}"#,
+        "not JSON",
+    ] {
+        assert!(analyst::parse(bad).is_err());
+    }
+}
+#[test]
+fn notes_and_receipts_are_scoped_to_their_source() {
+    let mut prefs = Prefs {
+        source: Source::Managed,
+        ..Default::default()
+    };
+    let local = prefs.record_key("fill");
+    prefs.notes.insert(local.clone(), "keep".into());
+    prefs.source = Source::Demo;
+    assert!(!prefs.notes.contains_key(&prefs.record_key("fill")));
+    prefs.source = Source::Managed;
+    assert_eq!(prefs.notes[&prefs.record_key("fill")], "keep");
+}
+
+#[test]
+fn demo_prices_match_market_headers_across_timeframes() {
+    for (market, expected) in [("BTC/GBP", 35000.0), ("ETH/GBP", 1200.0)] {
+        for period in ["1m", "5m", "15m", "1h", "4h", "1d"] {
+            let last = sample_bars(market, period).pop().unwrap();
+            assert!((last.close - expected).abs() < 1e-7);
+        }
+    }
+}

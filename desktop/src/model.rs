@@ -240,13 +240,15 @@ pub fn sample_bars(pair: &str, interval: &str) -> Vec<Bar> {
     } else {
         1200.
     };
-    let price = |i: f64| {
+    let unscaled = |i: f64| {
         base * (1.
             + (i / 40.).sin() * 0.022
             + (i / 9.).cos() * 0.007
             + (i * 3.1).sin() * 0.002
             + i / 14000.)
     };
+    let scale = base / unscaled(480.0);
+    let price = |i| unscaled(i) * scale;
     (0..480)
         .map(|i| {
             let open = price(i as f64);

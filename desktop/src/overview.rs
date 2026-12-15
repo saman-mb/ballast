@@ -322,6 +322,22 @@ impl Desk {
             )
             .collect::<Vec<_>>();
         events.sort_by_key(|e| std::cmp::Reverse(e.0));
+        if !events.is_empty() && self.prefs.source != Source::Demo {
+            let key = self.prefs.record_key("activity");
+            let since = self.prefs.reviewed.get(&key);
+            let count = since.map(|last| events.iter().take_while(|event| event.0 > *last).count());
+            if count != Some(0) {
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(n) = count {
+                        k.text(ui, format!("{n} new in recent history"));
+                    }
+                    if ui.link("Mark reviewed").clicked() {
+                        self.prefs.reviewed.insert(key, events[0].0);
+                        self.save();
+                    }
+                });
+            }
+        }
         if events.is_empty() {
             k.text(ui, "No recent control fills or audit events.")
         }

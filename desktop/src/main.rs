@@ -161,7 +161,11 @@ struct Pending {
     revision: u64,
     reason: String,
 }
+fn disconnected(pending: &mut Option<Pending>) {
+    pending.take_if(|p| !matches!(p.action, Change::Start | Change::Clear));
+}
 struct Desk {
+    awaiting_source: bool,
     root: PathBuf,
     page: Page,
     prefs: Prefs,
@@ -263,6 +267,7 @@ impl Desk {
         });
         k.apply(ctx, k.bg.r() < 128);
         let mut app = Self {
+            awaiting_source: true,
             root,
             page,
             prefs,
@@ -325,6 +330,10 @@ impl Desk {
             && matches!(self.prefs.source, Source::Managed | Source::Attach(_))
     }
     fn confirm(&mut self, action: Change) {
+        if matches!(action, Change::Strategy(..) | Change::Shadows(_)) && !fresh(&self.snap) {
+            self.say("Wait for a current snapshot before changing strategy settings.");
+            return;
+        }
         if !matches!(action, Change::Clear | Change::Start) && !self.writable() {
             self.say("This session is for monitoring only.");
             return;
@@ -339,8 +348,8 @@ impl Desk {
     fn switch(&mut self, source: Source) {
         self.prefs.source = source;
         self.prefs.history.clear();
-        self.prefs.notes.clear();
-        self.prefs.studies.clear();
+        self.awaiting_source = true;
+        self.busy = false;
         self.ask.clear();
         self.waiting = false;
         self.pending = None;
@@ -407,7 +416,17 @@ impl Desk {
     fn process(&mut self, ctx: &Context) {
         while let Ok(msg) = self.link.rx.try_recv() {
             match msg {
+                Event::Connected(source) => self.awaiting_source = source != self.prefs.source,
+                Event::Snapshot(_) | Event::Disconnected(_) | Event::Bars(..)
+                    if self.awaiting_source =>
+                {
+                    continue
+                }
                 Event::Snapshot(v) => {
+                    if self.snap.is_null() {
+                        // An engine appeared while the offline form was open.
+                        self.pending = None;
+                    }
                     if !self.snap.is_null() && v["session_id"] != self.snap["session_id"] {
                         self.pending = None;
                         self.charts = Default::default();
@@ -451,7 +470,7 @@ impl Desk {
                         self.alert("Lost connection to the paper engine.")
                     }
                     self.err = e;
-                    self.pending = None;
+                    disconnected(&mut self.pending);
                     self.busy = false;
                 }
                 Event::Bars(p, i, r) => {
@@ -507,7 +526,10 @@ impl Desk {
         } else if !self.err.is_empty() {
             "Disconnected".into()
         } else {
-            resident::with_chart(signed(self.p.net()), &self.p.points)
+            resident::with_chart(
+                format!("Week  {}", signed(Portfolio::week(&self.snap))),
+                &self.p.points,
+            )
         };
         if let Some(t) = self.tray.as_mut() {
             t.update(
@@ -812,7 +834,7 @@ impl Desk {
  });
  let reason=matches!(p.action,Change::Clear|Change::Halt);
  if reason{ui.add(TextEdit::singleline(&mut p.reason).desired_width(f32::INFINITY).hint_text("Reason for the audit log").char_limit(250));}
- ui.horizontal(|ui|{cancel=ui.button("Cancel").clicked();ui.add_enabled_ui(!self.busy&&(!reason||!p.reason.trim().is_empty()),|ui|{apply=k.action(ui,"Confirm change")});});
+ ui.horizontal(|ui|{cancel=ui.button("Cancel").clicked();ui.add_enabled_ui((!self.busy||p.action==Change::Halt)&&(!reason||!p.reason.trim().is_empty()) && (!matches!(p.action, Change::Strategy(..) | Change::Shadows(_)) || fresh(&self.snap)),|ui|{apply=k.action(ui,"Confirm change")});});
  });
             if cancel || panel.should_close() {
                 return;
@@ -883,6 +905,13 @@ impl eframe::App for Desk {
                 }
             }
         }
+    }
+    fn on_exit(&mut self) {
+        // A queued save must finish before eframe tears down the process.
+        self.commit();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.send(Job::Flush(tx));
+        let _ = rx.recv_timeout(Duration::from_secs(3));
     }
     fn save(&mut self, _: &mut dyn eframe::Storage) {
         if self.pending_save.is_some() {
