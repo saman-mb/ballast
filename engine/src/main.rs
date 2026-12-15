@@ -82,6 +82,16 @@ enum Command {
         #[arg(long, default_value_t = 30)]
         days: usize,
     },
+    /// Export closed trade feature snapshots as JSONL (read-only ledger access).
+    ExportDataset {
+        #[arg(long, default_value = "data/ballast.sqlite")]
+        db: PathBuf,
+        #[arg(long, default_value = "data/dataset.jsonl")]
+        out: PathBuf,
+        /// Optional strategy account id filter.
+        #[arg(long)]
+        account: Option<String>,
+    },
 }
 
 #[tokio::main]
@@ -201,6 +211,15 @@ async fn main() {
                 println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
             } else {
                 println!("no daily_stats recorded yet for {account}");
+            }
+        }
+        Command::ExportDataset { db, out, account } => {
+            match ballast_engine::dataset::export_dataset_jsonl(&db, &out, account.as_deref()) {
+                Ok(count) => println!("exported {count} closed trade(s) to {}", out.display()),
+                Err(err) => {
+                    eprintln!("export error: {err}");
+                    std::process::exit(1);
+                }
             }
         }
     }

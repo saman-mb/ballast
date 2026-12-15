@@ -11,6 +11,7 @@ pub mod audit;
 pub mod backtest;
 pub mod broker;
 pub mod config;
+pub mod dataset;
 pub mod domain;
 pub mod fx;
 pub mod indicators;

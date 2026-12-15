@@ -20,6 +20,7 @@ SCHEMA_FILES = (
     "order.schema.json",
     "risk-config.schema.json",
     "audit-event.schema.json",
+    "dataset-export-v1.schema.json",
 )
 
 RISK_YAML_LINES = (
@@ -96,6 +97,7 @@ def main() -> None:
     order = compile_schema(SCHEMAS / "order.schema.json")
     risk = compile_schema(SCHEMAS / "risk-config.schema.json")
     audit = compile_schema(SCHEMAS / "audit-event.schema.json")
+    dataset = compile_schema(SCHEMAS / "dataset-export-v1.schema.json")
 
     signal.validate(load_json(ROOT / "agent" / "examples" / "signal.example.json"))
     signal.validate(
@@ -107,6 +109,21 @@ def main() -> None:
     order.validate(load_json(FIXTURES / "order.json"))
     order.validate({**load_json(FIXTURES / "order.json"), "venue": "binance"})
     risk.validate(load_json(FIXTURES / "risk-config.json"))
+    dataset_example = load_json(FIXTURES / "dataset-export-v1.json")
+    dataset.validate(dataset_example)
+    expect_invalid(
+        dataset,
+        {**dataset_example, "net_pnl_gbp": 7.475},
+        "dataset export with a binary float pnl",
+    )
+    expect_invalid(
+        dataset,
+        {
+            **dataset_example,
+            "indicators": {**dataset_example["indicators"], "adx": 30.5},
+        },
+        "dataset export with a binary float indicator",
+    )
 
     audit_dir = FIXTURES / "audit"
     audit_files = sorted(audit_dir.glob("*.json"))

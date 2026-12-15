@@ -7,11 +7,12 @@ use crate::config::{
     enforce_scaffold_mode, load_agent_config_yaml, load_allowlist_yaml, load_fees_yaml,
     load_gbp_fx_yaml, load_risk_limits_yaml, AgentConfig, AgentMode, ConfigError, TradingMode,
 };
+use crate::dataset::PersistedFeatureSnapshotV1;
 use crate::domain::{CandleInterval, FeedStatus, MarketEvent, Symbol};
 use crate::fx::GbpFxRates;
-use crate::indicators::{atr_bps, spread_bps, OhlcBar};
+use crate::indicators::{atr_bps, decimal_text, feature_indicators_map, spread_bps, OhlcBar};
 use crate::kill_switch::KillSwitch;
-use crate::ledger::{LedgerLease, PaperLedger};
+use crate::ledger::{EntryFeatureRecord, LedgerLease, PaperLedger};
 use crate::observability::{
     init_json_tracing, send_alert, serve_health_endpoint_with_state, HealthState,
     ObservabilityConfig,
@@ -360,6 +361,7 @@ fn submit_intent_to_paper(
     open_exposure_gbp: Decimal,
     reference_price: Decimal,
     trace_id: &str,
+    entry_feature: Option<&EntryFeatureRecord>,
 ) -> bool {
     let open_pence = (open_exposure_gbp * Decimal::new(100, 0))
         .to_i64()
@@ -385,29 +387,52 @@ fn submit_intent_to_paper(
         Ok(oid) => {
             rm.record_success();
             tracing::info!(trace_id = trace_id, account = acct, order_id = %oid, "order accepted");
-            let _ = ledger.record_order_accepted_full(
-                &intent.intent_id,
-                &oid,
-                &intent.intent_id,
-                acct,
-                intent.symbol.as_str(),
-                if matches!(intent.kind, crate::strategy::IntentKind::EnterLong) {
-                    "buy"
-                } else {
-                    "sell"
-                },
-                intent.order_type,
-                if intent.order_type == crate::broker::OrderType::Market {
-                    crate::broker::TimeInForce::Ioc
-                } else {
-                    crate::broker::TimeInForce::Gtc
-                },
-                intent.quantity,
-                intent.limit_price,
-                intent.post_only,
-                intent.candle_close_utc,
-                audit,
-            );
+            let side = if matches!(intent.kind, crate::strategy::IntentKind::EnterLong) {
+                "buy"
+            } else {
+                "sell"
+            };
+            let time_in_force = if intent.order_type == crate::broker::OrderType::Market {
+                crate::broker::TimeInForce::Ioc
+            } else {
+                crate::broker::TimeInForce::Gtc
+            };
+            let recorded = match entry_feature {
+                Some(feature) => ledger.record_entry_order_accepted(
+                    &intent.intent_id,
+                    &oid,
+                    &intent.intent_id,
+                    acct,
+                    intent.symbol.as_str(),
+                    side,
+                    intent.order_type,
+                    time_in_force,
+                    intent.quantity,
+                    intent.limit_price,
+                    intent.post_only,
+                    intent.candle_close_utc,
+                    feature,
+                    audit,
+                ),
+                None => ledger.record_order_accepted_full(
+                    &intent.intent_id,
+                    &oid,
+                    &intent.intent_id,
+                    acct,
+                    intent.symbol.as_str(),
+                    side,
+                    intent.order_type,
+                    time_in_force,
+                    intent.quantity,
+                    intent.limit_price,
+                    intent.post_only,
+                    intent.candle_close_utc,
+                    audit,
+                ),
+            };
+            if let Err(err) = recorded {
+                tracing::warn!(trace_id = trace_id, account = acct, error = %err, "order ledger write failed");
+            }
             let _ = ledger.save_risk_state(acct, rm);
             persist_strategy_states(ledger, acct, strat);
             true
@@ -475,6 +500,7 @@ pub fn force_flatten_account(
             Decimal::ZERO,
             Decimal::ONE,
             &format!("flatten-{acct}"),
+            None,
         );
         if ok {
             strat.on_force_exit(sym);
@@ -987,6 +1013,7 @@ pub async fn run_daemon_until_shutdown(
                                 process_open_exp,
                                 tick_px,
                                 &trace_id,
+                                None,
                             );
                         }
                     }
@@ -1008,6 +1035,7 @@ pub async fn run_daemon_until_shutdown(
                         .unwrap_or(Decimal::ZERO); // unknown spread is warmup, not illiquid
                     let router = routers.entry(candle.symbol.clone()).or_default();
                     let regime = router.update(adx_v, atr_v, spread_v, feed_stale);
+                    let feature_indicators = feature_indicators_map(iv_bars);
 
                     for (acct, brk, rm, strat) in [
                         ("strategy_a", &broker_a, &mut rm_a, &mut strat_a as &mut dyn Strategy),
@@ -1032,14 +1060,13 @@ pub async fn run_daemon_until_shutdown(
                                 regime,
                                 strategy_id: strat.id().to_owned(),
                                 candle_close_utc: candle.close_time.to_rfc3339(),
-                                spread_bps: spread_v.to_string(),
+                                spread_bps: decimal_text(spread_v),
                                 expected_move_bps: intent.expected_move_bps,
                                 round_trip_cost_bps: rt_cost_bps,
                                 day_pnl_bps,
                                 open_positions: usize::from(pos > Decimal::ZERO),
-                                indicators: BTreeMap::new(),
+                                indicators: feature_indicators.clone(),
                             };
-                            let snap_json = serde_json::to_string(&snap).unwrap_or_default();
 
                             let mut vetoed = false;
                             let mut mf_json: Option<String> = None;
@@ -1065,17 +1092,30 @@ pub async fn run_daemon_until_shutdown(
                                 }
                             }
 
-                            {
-                                let l = ledger.lock().await;
-                                let _ = l.record_setup_feature(
-                                    &uuid::Uuid::new_v4().to_string(),
-                                    &intent.intent_id,
-                                    acct,
-                                    1,
-                                    &snap_json,
-                                    mf_json.as_deref(),
+                            let entry_feature = if matches!(
+                                intent.kind,
+                                crate::strategy::IntentKind::EnterLong
+                            ) {
+                                let persisted = PersistedFeatureSnapshotV1::new(
+                                    snap.clone(),
+                                    fee_schedule.fee_tier_text(),
                                 );
-                            }
+                                match persisted.to_json_string() {
+                                    Ok(json) => Some(EntryFeatureRecord {
+                                        feature_id: uuid::Uuid::new_v4().to_string(),
+                                        feature_schema_version: 1,
+                                        feature_snapshot_json: json,
+                                        meta_filter_json: mf_json.clone(),
+                                        recorded_at_utc: intent.candle_close_utc,
+                                    }),
+                                    Err(err) => {
+                                        tracing::warn!(trace_id = %trace_id, error = %err, "feature snapshot serialization failed");
+                                        None
+                                    }
+                                }
+                            } else {
+                                None
+                            };
 
                             if !vetoed && intent.quantity > Decimal::ZERO {
                                 let process_open_exp = process_open_exposure_gbp(
@@ -1099,6 +1139,7 @@ pub async fn run_daemon_until_shutdown(
                                     process_open_exp,
                                     candle.close,
                                     &trace_id,
+                                    entry_feature.as_ref(),
                                 );
                             } else {
                                 strat.on_reject(&intent.symbol, intent.kind);

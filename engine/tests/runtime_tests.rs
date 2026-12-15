@@ -399,6 +399,74 @@ async fn daemon_trips_intraday_halt_on_intra_bar_tick_flattens_and_records_the_t
         .unwrap();
     assert_eq!(halted, 1);
     assert_eq!(day_open.parse::<Decimal>().unwrap(), Decimal::new(1000, 0));
+
+    // The accepted entry persisted a populated v1 feature snapshot in the
+    // same ledger, and the closing flatten joined realized post-fee PnL.
+    let feature_rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM setup_features", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(feature_rows, 1, "only the accepted entry writes a snapshot");
+    let (acct, sym, version, snap_json, net_pnl, closed_at): (
+        String,
+        String,
+        i64,
+        String,
+        Option<String>,
+        Option<String>,
+    ) = conn
+        .query_row(
+            "SELECT account_id, symbol, feature_schema_version, feature_snapshot_json, net_pnl_gbp, closed_at_utc
+             FROM setup_features",
+            [],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(acct, "strategy_a");
+    assert_eq!(sym, "BTC/GBP");
+    assert_eq!(version, 1);
+    assert!(closed_at.is_some());
+    let net_pnl = net_pnl.expect("close join must attach realized PnL");
+    assert!(net_pnl.parse::<Decimal>().unwrap() < Decimal::ZERO);
+    let snap: serde_json::Value = serde_json::from_str(&snap_json).unwrap();
+    assert_eq!(snap["feature_schema_version"], 1);
+    assert_eq!(snap["regime"], "trend");
+    assert!(snap["expected_move_bps"].as_i64().unwrap() > 0);
+    assert_eq!(snap["round_trip_cost_bps"], 100);
+    assert!(snap["spread_bps"].is_string());
+    assert!(snap["candle_close_utc"].is_string());
+    assert_eq!(snap["fee_tier"], "maker_bps=25;taker_bps=40;slippage_bps=5");
+    let indicators = snap["indicators"]
+        .as_object()
+        .expect("indicators populated");
+    for key in [
+        "donchian_upper",
+        "donchian_lower",
+        "donchian_mid",
+        "adx",
+        "bollinger_upper",
+        "bollinger_mid",
+        "bollinger_lower",
+        "bollinger_std_dev",
+        "atr",
+        "rsi",
+        "z_score",
+    ] {
+        assert!(
+            indicators
+                .get(key)
+                .is_some_and(serde_json::Value::is_string),
+            "missing indicator {key} in {snap_json}"
+        );
+    }
 }
 
 #[tokio::test]
