@@ -88,7 +88,7 @@ CONTROL
     curl -fLsS --retry 3 -o "$stage/runtime" \
         https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
     echo "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  $stage/runtime" | sha256sum -c -
-    mksquashfs "$app" "$stage/data" -noappend -all-root -comp xz -no-progress
+    mksquashfs "$app" "$stage/data" -noappend -all-root -comp zstd -no-progress
     cat "$stage/runtime" "$stage/data" > "$out/$image"
     chmod 755 "$out/$image"
     (cd "$stage" && "$out/$image" --appimage-extract >/dev/null)

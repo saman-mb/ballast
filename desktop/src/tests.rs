@@ -146,3 +146,34 @@ fn demo_prices_match_market_headers_across_timeframes() {
         }
     }
 }
+
+#[test]
+fn analyst_uses_recorded_evidence_for_clear_questions_even_when_model_disagrees() {
+    let v = model::demo();
+    for (question, expected) in [
+        ("Which coins do I hold?", "portfolio"),
+        ("Why haven't you traded?", "waiting"),
+        ("What did my last fill cost?", "trade"),
+        ("Which strategy is running?", "strategy"),
+        ("How much did we pay in fees?", "fees"),
+        ("Any macro events this week?", "macro"),
+        ("Any new headlines?", "news"),
+        ("What does the model think?", "model"),
+        ("How did I do last week?", "performance"),
+    ] {
+        assert_eq!(analyst::intent(question), expected);
+        assert_eq!(
+            analyst::explain(question, &v, Some("unknown")),
+            analyst::explain(question, &v, None)
+        );
+    }
+}
+
+#[test]
+fn a_model_guess_without_a_matching_question_does_not_disclose_balances() {
+    let (answer, page) =
+        analyst::explain("Delete my local files", &model::demo(), Some("portfolio"));
+    assert_eq!(page, Page::Overview);
+    assert!(!answer.contains('£'));
+    assert!(answer.contains("possible match"));
+}

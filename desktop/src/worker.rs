@@ -415,14 +415,15 @@ pub fn run(root: PathBuf, ctx: egui::Context) -> Link {
                                 ));
                                 return;
                             }
-                            let topic = if id.is_empty() {
+                            let use_model = !id.is_empty() && analyst::intent(&q) == "unknown";
+                            let topic = if !use_model {
                                 None
                             } else {
                                 analyst::route(port, &id, &q).ok()
                             };
                             let (mut text, page) =
                                 analyst::explain(&q, &evidence, topic.as_deref());
-                            if !id.is_empty() && topic.is_none() {
+                            if use_model && topic.is_none() {
                                 text.push_str(
                                     "\nLocal model unavailable or invalid. Used built-in analysis.",
                                 )
