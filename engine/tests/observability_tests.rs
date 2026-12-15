@@ -347,7 +347,7 @@ fn report_kpis_cover_win_rate_profit_factor_expectancy_rolling_and_uptime() {
     assert_eq!(rep.net_pnl_gbp, Decimal::new(15, 0));
     assert_eq!(rep.stale_feed_minutes, Decimal::new(2, 0));
     assert!(rep.trade_win_rate_pct > Decimal::ZERO);
-    assert!(rep.profit_factor > Decimal::ONE);
+    assert!(rep.profit_factor.is_some_and(|v| v > Decimal::ONE));
     assert!(rep.net_expectancy_gbp > Decimal::ZERO);
     assert_eq!(rep.rolling_7d_net_gbp, Decimal::new(3, 0));
     assert!(rep.uptime_pct > Decimal::new(99, 0));

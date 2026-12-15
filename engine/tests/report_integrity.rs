@@ -114,6 +114,7 @@ fn weekly_cli_excludes_missing_days_and_partial_weeks_from_streaks() {
     assert_eq!(summary["incomplete_weeks"], 2);
     assert_eq!(summary["green_weeks"], 2);
     assert_eq!(summary["red_weeks"], 1);
+    assert_eq!(summary["current_red_streak"], 1);
     assert_eq!(summary["longest_green_streak"], 1);
     assert_eq!(summary["weeks"][0]["net_pnl_after_api_cost_gbp"], "28");
     assert_eq!(summary["weeks"][0]["fees_gbp"], "14");
@@ -423,4 +424,28 @@ fn weekly_report_shows_drawdown_and_intervening_absent_weeks() {
         7
     );
     assert_eq!(summary["longest_green_streak"], 1);
+}
+
+#[test]
+fn entry_only_day_is_active_and_no_losing_trades_means_undefined_profit_factor() {
+    use ballast_engine::report::{daily_report, DailyRecord, DayAccounting};
+    let mut accounting = DayAccounting::default();
+    accounting.totals.fills = 1;
+    let days = [DailyRecord {
+        day: DailyDayInput {
+            trade_count: 0,
+            win_count: 0,
+            realized_pnl_gbp: Decimal::ZERO,
+            unrealized_pnl_gbp: 5.into(),
+            ..day(0)
+        },
+        starting_equity_gbp: 100.into(),
+        ending_equity_gbp: 105.into(),
+        peak_equity_gbp: 106.into(),
+        accounting: Some(accounting),
+    }];
+    let report = serde_json::to_value(daily_report(&days, day(1).utc_date).unwrap()).unwrap();
+    assert_eq!(report["active_days"], 1);
+    assert_eq!(report["green_days_active_pct"], "100");
+    assert!(report["profit_factor"].is_null());
 }

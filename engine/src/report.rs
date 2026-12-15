@@ -104,6 +104,7 @@ pub struct DailyConsistencyReport {
     pub partial: bool,
     pub legacy: bool,
     pub complete_days: usize,
+    pub active_days: usize,
     pub partial_days: usize,
     pub legacy_days: usize,
     pub starting_equity_gbp: Option<Decimal>,
@@ -127,7 +128,7 @@ pub struct DailyConsistencyReport {
     pub flat_days: usize,
     pub green_days: usize,
     pub red_days: usize,
-    pub profit_factor: Decimal,
+    pub profit_factor: Option<Decimal>,
     pub net_expectancy_gbp: Decimal,
     pub max_intraday_drawdown_bps: i64,
     pub worst_day_gbp: Decimal,
@@ -214,13 +215,7 @@ pub fn compute_report(day: &DailyDayInput, history: &[DailyDayInput]) -> DailyCo
         Decimal::ZERO
     };
 
-    let profit_factor = if gross_losses > Decimal::ZERO {
-        (gross_wins / gross_losses).round_dp(2)
-    } else if gross_wins > Decimal::ZERO {
-        Decimal::new(999, 0)
-    } else {
-        Decimal::ZERO
-    };
+    let profit_factor = gross_wins.checked_div(gross_losses).map(|v| v.round_dp(2));
 
     let net_expectancy_gbp = if day.trade_count > 0 {
         (net_pnl / Decimal::from(day.trade_count as u64)).round_dp(4)
@@ -246,6 +241,7 @@ pub fn compute_report(day: &DailyDayInput, history: &[DailyDayInput]) -> DailyCo
         partial: day.uptime_seconds != 86_400,
         legacy: false,
         complete_days: history.len(),
+        active_days: active,
         partial_days: 0,
         legacy_days: 0,
         starting_equity_gbp: None,
@@ -293,6 +289,23 @@ pub fn daily_report(history: &[DailyRecord], today: NaiveDate) -> Option<DailyCo
         .map(|r| r.day.clone())
         .collect();
     let mut report = compute_report(&latest.day, &complete);
+    let mut active = 0;
+    let mut green_active = 0;
+    let mut winning = Decimal::ZERO;
+    let mut losing = Decimal::ZERO;
+    for row in history.iter().filter(|r| !r.partial(today) && !r.legacy()) {
+        if row.active() {
+            active += 1;
+            green_active += usize::from(row.day.net_pnl_after_api_cost_gbp() > Decimal::ZERO);
+        }
+        if let Some(a) = &row.accounting {
+            winning += a.totals.winning_pnl_gbp;
+            losing -= a.totals.losing_pnl_gbp;
+        }
+    }
+    report.active_days = active;
+    report.green_days_active_pct = weekly::percentage(green_active, active).unwrap_or_default();
+    report.profit_factor = winning.checked_div(losing).map(|v| v.round_dp(2));
     report.partial = latest.partial(today);
     report.legacy = latest.legacy();
     report.legacy_days = history.iter().filter(|r| r.legacy()).count();
@@ -339,6 +352,7 @@ pub fn render_markdown(r: &DailyConsistencyReport) -> String {
          - **Net PnL (after API cost)** £{}\n\
          - **Fee drag** {}%\n\
          - **Green days, all and active** {}% and {}% with {} flat days\n\
+         - **Profit factor** {}\n\
          - **Worst day** £{}\n\
          - **Longest red streak** {}\n\
          - **Seven-day rolling net** £{}\n\
@@ -348,6 +362,7 @@ pub fn render_markdown(r: &DailyConsistencyReport) -> String {
         r.net_pnl_after_fees_gbp, r.fees_gbp, r.slippage_gbp,
         r.estimated_api_cost_gbp, r.net_pnl_after_api_cost_gbp, r.fee_drag_pct,
         r.green_days_all_pct, r.green_days_active_pct, r.flat_days,
+        r.profit_factor.map_or_else(|| "unavailable".into(), |v| v.to_string()),
         r.worst_day_gbp, r.longest_red_streak, r.rolling_7d_net_gbp,
         r.uptime_pct, r.stale_feed_minutes, r.cost_gate_rejections,
         r.halt_events, r.profit_lock_events,

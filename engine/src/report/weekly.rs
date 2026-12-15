@@ -206,7 +206,7 @@ fn summarize(calendars: &[&Calendar], today: NaiveDate) -> Result<Summary, Ledge
     Ok(summary)
 }
 
-fn percentage(count: usize, total: usize) -> Option<Decimal> {
+pub(super) fn percentage(count: usize, total: usize) -> Option<Decimal> {
     (total > 0).then(|| {
         (Decimal::from(count as u64) * Decimal::ONE_HUNDRED / Decimal::from(total as u64))
             .round_dp(2)
@@ -311,20 +311,27 @@ fn week_between(
 
 impl Summary {
     fn include(&mut self, week: Week) {
-        if week.complete {
-            let net = week.totals.net_pnl_after_api_cost_gbp;
-            self.complete_weeks += 1;
-            self.totals.add(&week.totals);
-            self.active_weeks += usize::from(week.active);
-            self.worst_week_gbp = Some(self.worst_week_gbp.map_or(net, |w| w.min(net)));
-            self.max_drawdown_bps = self.max_drawdown_bps.max(week.max_drawdown_bps);
-            self.green_weeks += usize::from(net > Decimal::ZERO);
-            self.green_active_weeks += usize::from(week.active && net > Decimal::ZERO);
-            self.red_weeks += usize::from(net < Decimal::ZERO);
-            self.flat_weeks += usize::from(net.is_zero());
-        } else {
+        if !week.complete {
             self.incomplete_weeks += 1;
+            self.weeks.push(week);
+            return;
         }
+        // An unfinished week cannot end a streak. A calendar gap between
+        // two completed weeks does break their consecutive run.
+        if self.weeks.last().is_some_and(|w| !w.complete) {
+            self.current_green_streak = 0;
+            self.current_red_streak = 0;
+        }
+        let net = week.totals.net_pnl_after_api_cost_gbp;
+        self.complete_weeks += 1;
+        self.totals.add(&week.totals);
+        self.active_weeks += usize::from(week.active);
+        self.worst_week_gbp = Some(self.worst_week_gbp.map_or(net, |w| w.min(net)));
+        self.max_drawdown_bps = self.max_drawdown_bps.max(week.max_drawdown_bps);
+        self.green_weeks += usize::from(net > Decimal::ZERO);
+        self.green_active_weeks += usize::from(week.active && net > Decimal::ZERO);
+        self.red_weeks += usize::from(net < Decimal::ZERO);
+        self.flat_weeks += usize::from(net.is_zero());
         self.current_green_streak = if week.outcome == Some("green") {
             self.current_green_streak + 1
         } else {
