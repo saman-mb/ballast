@@ -11,7 +11,7 @@ use ballast_engine::live::{
     engine_preflight, startup_kill_switch, CredentialLabels, EngineSecretSource, LiveVenue,
     PreflightInput, UnqueryableScopeProbe,
 };
-use ballast_engine::report::{compute_report, render_markdown};
+use ballast_engine::report::{daily_report, render_markdown};
 use ballast_engine::runtime::{
     cli_clear, cli_halt, cli_list_strategies, cli_set_autonomy, cli_set_strategy, cli_status,
     run_daemon_until_shutdown, DaemonConfig,
@@ -309,32 +309,8 @@ async fn main() {
                 std::process::exit(1);
             }
         }
-        Command::Report { db, account } => {
-            let ledger = PaperLedger::open(&db).unwrap_or_else(|e| {
-                eprintln!("db error: {e}");
-                std::process::exit(1);
-            });
-            let hist = ledger.load_daily_stats(&account, 30).unwrap_or_default();
-            if let Some(latest) = hist.last() {
-                let rep = compute_report(latest, &hist);
-                println!("{}", render_markdown(&rep));
-            } else {
-                println!("no daily_stats recorded yet for {account}");
-            }
-        }
-        Command::Rollup { db, account, days } => {
-            let ledger = PaperLedger::open(&db).unwrap_or_else(|e| {
-                eprintln!("db error: {e}");
-                std::process::exit(1);
-            });
-            let hist = ledger.load_daily_stats(&account, days).unwrap_or_default();
-            if let Some(latest) = hist.last() {
-                let rep = compute_report(latest, &hist);
-                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
-            } else {
-                println!("no daily_stats recorded yet for {account}");
-            }
-        }
+        Command::Report { db, account } => print_daily_report(db, account, 30, false),
+        Command::Rollup { db, account, days } => print_daily_report(db, account, days, true),
         Command::Preflight {
             live,
             venue,
@@ -453,5 +429,28 @@ async fn main() {
                 std::process::exit(1);
             }
         }
+    }
+}
+
+fn report_error(err: impl std::fmt::Display) -> ! {
+    eprintln!("report error: {err}");
+    std::process::exit(1)
+}
+
+fn print_daily_report(db: PathBuf, account: String, days: usize, json: bool) {
+    let history = PaperLedger::open_read_only(&db)
+        .and_then(|ledger| ledger.load_daily_records(&account, days))
+        .unwrap_or_else(|e| report_error(e));
+    if let Some(report) = daily_report(&history, chrono::Utc::now().date_naive()) {
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).unwrap_or_else(|e| report_error(e))
+            );
+        } else {
+            println!("{}", render_markdown(&report));
+        }
+    } else {
+        println!("no daily_stats recorded yet for {account}");
     }
 }

@@ -230,7 +230,7 @@ async fn configured_alert_webhook_posts_json_and_none_is_noop() {
 fn daily_consistency_report_math_and_markdown_json_rendering() {
     let d1 = DailyDayInput {
         utc_date: NaiveDate::from_ymd_opt(2026, 12, 10).unwrap(),
-        realized_pnl_gbp: Decimal::new(20, 0),
+        realized_pnl_gbp: Decimal::new(15, 0),
         unrealized_pnl_gbp: Decimal::ZERO,
         gross_edge_gbp: Decimal::new(20, 0),
         fees_gbp: Decimal::new(4, 0),
@@ -248,7 +248,7 @@ fn daily_consistency_report_math_and_markdown_json_rendering() {
     };
     let d2 = DailyDayInput {
         utc_date: NaiveDate::from_ymd_opt(2026, 12, 11).unwrap(),
-        realized_pnl_gbp: Decimal::new(-5, 0),
+        realized_pnl_gbp: Decimal::new(-6, 0),
         gross_edge_gbp: Decimal::ZERO,
         fees_gbp: Decimal::new(1, 0),
         slippage_gbp: Decimal::ZERO,
@@ -313,7 +313,7 @@ fn report_kpis_cover_win_rate_profit_factor_expectancy_rolling_and_uptime() {
 
     let today = DailyDayInput {
         utc_date: NaiveDate::from_ymd_opt(2026, 12, 13).unwrap(),
-        realized_pnl_gbp: Decimal::new(20, 0),
+        realized_pnl_gbp: Decimal::new(15, 0),
         unrealized_pnl_gbp: Decimal::ZERO,
         gross_edge_gbp: Decimal::new(25, 0),
         fees_gbp: Decimal::new(5, 0),
@@ -333,7 +333,7 @@ fn report_kpis_cover_win_rate_profit_factor_expectancy_rolling_and_uptime() {
     let hist = vec![
         DailyDayInput {
             utc_date: NaiveDate::from_ymd_opt(2026, 12, 12).unwrap(),
-            realized_pnl_gbp: Decimal::new(-10, 0),
+            realized_pnl_gbp: Decimal::new(-12, 0),
             gross_edge_gbp: Decimal::ZERO,
             fees_gbp: Decimal::new(2, 0),
             trade_count: 2,
@@ -587,7 +587,7 @@ fn tempdir_for_logs() -> tempfile::TempDir {
 fn daily_report_subtracts_estimated_api_cost_and_serializes_decimal_text() {
     let day = DailyDayInput {
         utc_date: NaiveDate::from_ymd_opt(2026, 12, 15).unwrap(),
-        realized_pnl_gbp: Decimal::new(20, 0),
+        realized_pnl_gbp: Decimal::new(15, 0),
         unrealized_pnl_gbp: Decimal::ZERO,
         gross_edge_gbp: Decimal::new(20, 0),
         fees_gbp: Decimal::new(5, 0),

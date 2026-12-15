@@ -27,9 +27,9 @@ use crate::observability::{
     init_json_tracing, send_alert, serve_health_endpoint_with_state, ActiveStrategyTelemetry,
     HealthState, MarketTelemetry, ObservabilityConfig, TelemetryCandle, TelemetrySnapshot,
 };
-use crate::paper_broker::{PaperFill, PaperFillBroker};
+use crate::paper_broker::PaperFillBroker;
 use crate::regime::{Regime, RegimeRouter};
-use crate::report::{compute_report, render_markdown, DailyDayInput};
+use crate::report::{daily_report, render_markdown, DailyDayInput};
 use crate::risk::{Allowlist, DailyControlsConfig, ProfitLockMode, RiskManager, SharedOrderBudget};
 use crate::strategy::library::{
     build_strategy, default_strategy_for_account, normalize_strategy_id, resolve_strategy_spec,
@@ -485,67 +485,78 @@ async fn flush_day_stats(
     starting_equity: Decimal,
     stale_feed_seconds: u64,
     uptime_seconds: u64,
-) {
+) -> Result<(), String> {
     let l = ledger.lock().await;
+    let tx = l.transaction().map_err(|e| e.to_string())?;
     for &(acct, brk, rm, strat) in accounts {
-        let open_exp = open_exposure_gbp(brk, last_prices, fx);
-        let eq = brk.quote_cash() + open_exp;
-        let _ = l.record_equity_snapshot(acct, eq);
-        let _ = l.save_risk_state(acct, rm);
-        persist_strategy_states(&l, acct, strat);
+        let eq = brk.quote_cash() + open_exposure_gbp(brk, last_prices, fx);
+        l.record_equity_snapshot(acct, eq)
+            .map_err(|e| e.to_string())?;
+        l.save_risk_state(acct, rm).map_err(|e| e.to_string())?;
+        for (sym, state) in strat.symbol_states() {
+            l.save_strategy_state(acct, sym.as_str(), &state)
+                .map_err(|e| e.to_string())?;
+        }
         let day_open = if rm.day_open_equity_gbp > Decimal::ZERO {
             rm.day_open_equity_gbp
         } else {
             starting_equity
         };
-        let day_fills: Vec<PaperFill> = brk
-            .fills()
-            .into_iter()
-            .filter(|f| f.filled_at_utc.date_naive() == day)
-            .collect();
-        let fees_gbp: Decimal = day_fills
-            .iter()
-            .map(|f| {
-                let rate = Symbol::parse(&f.symbol)
-                    .map(|s| fx.gbp_per_quote_unit(&s))
-                    .unwrap_or(Decimal::ONE);
-                f.fee_amount * rate
-            })
-            .sum();
-        let estimated_api_cost_gbp = l.load_api_cost_gbp(acct, day).unwrap_or(Decimal::ZERO);
+        let accounting = l.day_accounting(acct, day).map_err(|e| e.to_string())?;
+        let fills = &accounting.totals;
+        let net = eq - day_open;
         let day_in = DailyDayInput {
             utc_date: day,
-            realized_pnl_gbp: eq - day_open,
-            unrealized_pnl_gbp: Decimal::ZERO,
-            gross_edge_gbp: (eq - day_open).max(Decimal::ZERO),
-            fees_gbp,
-            slippage_gbp: Decimal::ZERO,
-            trade_count: day_fills.len(),
-            win_count: 0,
+            realized_pnl_gbp: fills.realized_pnl_gbp,
+            unrealized_pnl_gbp: net - fills.realized_pnl_gbp,
+            gross_edge_gbp: net + fills.fees_gbp + fills.slippage_gbp,
+            fees_gbp: fills.fees_gbp,
+            slippage_gbp: fills.slippage_gbp,
+            trade_count: fills.closes,
+            win_count: fills.wins,
             max_intraday_drawdown_bps: rm.max_intraday_drawdown_bps,
-            cost_gate_rejections: 0,
-            stale_feed_seconds,
-            uptime_seconds,
+            cost_gate_rejections: accounting
+                .rejections
+                .get("cost_gate")
+                .copied()
+                .unwrap_or_default(),
+            stale_feed_seconds: stale_feed_seconds.min(uptime_seconds).min(86_400),
+            uptime_seconds: uptime_seconds.min(86_400),
             halt_events: usize::from(rm.daily_loss_halted || rm.manual_or_error_halted),
             profit_lock_events: usize::from(rm.profit_locked),
             regime_seconds: BTreeMap::new(),
-            estimated_api_cost_gbp,
+            estimated_api_cost_gbp: l.load_api_cost_gbp(acct, day).map_err(|e| e.to_string())?,
         };
-        let _ = l.upsert_daily_stats(acct, &day_in, day_open, eq, rm.day_peak_equity_gbp);
-        if let Some(dir) = report_dir {
-            let _ = std::fs::create_dir_all(dir);
-            let hist = l.load_daily_stats(acct, 30).unwrap_or_default();
-            let rep = compute_report(&day_in, &hist);
-            let _ = std::fs::write(
+        l.save_daily_record(
+            acct,
+            &day_in,
+            day_open,
+            eq,
+            rm.day_peak_equity_gbp.max(day_open).max(eq),
+            &accounting,
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    if let Some(dir) = report_dir {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        for &(acct, ..) in accounts {
+            let hist = l.load_daily_records(acct, 30).map_err(|e| e.to_string())?;
+            let rep = daily_report(&hist, Utc::now().date_naive())
+                .ok_or_else(|| format!("missing daily stats for {acct}"))?;
+            std::fs::write(
                 dir.join(format!("{acct}-{}.json", rep.utc_date)),
-                serde_json::to_string_pretty(&rep).unwrap_or_default(),
-            );
-            let _ = std::fs::write(
+                serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+            std::fs::write(
                 dir.join(format!("{acct}-{}.md", rep.utc_date)),
                 render_markdown(&rep),
-            );
+            )
+            .map_err(|e| e.to_string())?;
         }
     }
+    Ok(())
 }
 
 /// Day P&L in bps measured from the day's opening equity.
@@ -1605,7 +1616,7 @@ pub async fn run_daemon_until_shutdown(
             stale_feed_seconds,
             0,
         )
-        .await;
+        .await?;
     }
     let initial_snap = build_telemetry_snapshot(
         &cfg.venue,
@@ -1967,7 +1978,7 @@ pub async fn run_daemon_until_shutdown(
                             stale_feed_seconds,
                             started_at.elapsed().as_secs().min(86_400),
                         )
-                        .await;
+                        .await?;
                         current_day = day;
                         stale_feed_seconds = 0;
                         audit.retain_recent(10_000);
@@ -2467,7 +2478,7 @@ pub async fn run_daemon_until_shutdown(
                             stale_feed_seconds,
                             started_at.elapsed().as_secs().min(86_400),
                         )
-                        .await;
+                        .await?;
                         health.set_telemetry(build_telemetry_snapshot(
                             &cfg.venue,
                             &cfg.symbols,
@@ -2520,7 +2531,7 @@ pub async fn run_daemon_until_shutdown(
                         stale_feed_seconds,
                         started_at.elapsed().as_secs().min(86_400),
                     )
-                    .await;
+                    .await?;
                 }
 
                 if last_telemetry_at.elapsed() >= Duration::from_secs(1) {
@@ -2692,7 +2703,7 @@ pub async fn run_daemon_until_shutdown(
         stale_feed_seconds,
         started_at.elapsed().as_secs().min(86_400),
     )
-    .await;
+    .await?;
 
     let _ = ws_handle.await;
     Ok(())

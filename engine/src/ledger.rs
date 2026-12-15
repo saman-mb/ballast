@@ -9,7 +9,9 @@ use crate::broker::{OrderStatus, OrderType, TimeInForce};
 use crate::drift::DriftSampleRecord;
 use crate::kill_switch::KillSwitch;
 use crate::paper_broker::{PaperFill, RehydratedOrder};
-use crate::report::DailyDayInput;
+use crate::report::{DailyDayInput, DailyRecord, DayAccounting};
+
+mod accounting;
 use crate::risk::RiskManager;
 use crate::signal::Side;
 use crate::strategy::SymbolTradeState;
@@ -192,7 +194,8 @@ impl PaperLedger {
         if version > CURRENT_SCHEMA_VERSION {
             return Err(LedgerError::UnsupportedSchemaVersion(version));
         }
-        if version < CURRENT_SCHEMA_VERSION {
+        // v7 reports remain readable without migrating or writing to the file.
+        if version < 7 {
             return Err(LedgerError::SchemaTooOld(version));
         }
         Ok(Self { conn })
@@ -747,17 +750,41 @@ impl PaperLedger {
         ending_equity_gbp: Decimal,
         peak_equity_gbp: Decimal,
     ) -> Result<(), LedgerError> {
-        let regime_json =
-            serde_json::to_string(&day.regime_seconds).unwrap_or_else(|_| "{}".to_owned());
+        self.save_daily_record(
+            account_id,
+            day,
+            starting_equity_gbp,
+            ending_equity_gbp,
+            peak_equity_gbp,
+            &DayAccounting::default(),
+        )
+    }
+
+    pub(crate) fn save_daily_record(
+        &self,
+        account_id: &str,
+        day: &DailyDayInput,
+        starting_equity_gbp: Decimal,
+        ending_equity_gbp: Decimal,
+        peak_equity_gbp: Decimal,
+        accounting: &DayAccounting,
+    ) -> Result<(), LedgerError> {
+        let regime_json = serde_json::to_string(&day.regime_seconds)
+            .map_err(|e| LedgerError::InvalidSnapshot(e.to_string()))?;
+        let accounting_json = serde_json::to_string(accounting)
+            .map_err(|e| LedgerError::InvalidSnapshot(e.to_string()))?;
+        let net = ending_equity_gbp - starting_equity_gbp;
         self.conn.execute(
             "INSERT INTO daily_stats (
                 utc_date, account_id, starting_equity_gbp, ending_equity_gbp, peak_equity_gbp,
                 realized_pnl_gbp, unrealized_pnl_gbp, gross_edge_gbp, fees_gbp, slippage_gbp,
                 net_pnl_gbp, trade_count, win_count, max_intraday_drawdown_bps, cost_gate_rejections,
                 stale_feed_seconds, uptime_seconds, halt_count, profit_lock_count, regime_seconds_json,
-                estimated_api_cost_gbp
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
+                estimated_api_cost_gbp, accounting_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
              ON CONFLICT(utc_date, account_id) DO UPDATE SET
+                starting_equity_gbp = excluded.starting_equity_gbp,
+                accounting_json = CASE WHEN daily_stats.accounting_json IS NULL THEN NULL ELSE excluded.accounting_json END,
                 ending_equity_gbp = excluded.ending_equity_gbp,
                 peak_equity_gbp = excluded.peak_equity_gbp,
                 realized_pnl_gbp = excluded.realized_pnl_gbp,
@@ -783,11 +810,11 @@ impl PaperLedger {
                 ending_equity_gbp.to_string(),
                 peak_equity_gbp.to_string(),
                 day.realized_pnl_gbp.to_string(),
-                day.unrealized_pnl_gbp.to_string(),
-                day.gross_edge_gbp.to_string(),
+                (net - day.realized_pnl_gbp).to_string(),
+                (net + day.fees_gbp + day.slippage_gbp).to_string(),
                 day.fees_gbp.to_string(),
                 day.slippage_gbp.to_string(),
-                day.net_pnl_gbp().to_string(),
+                net.to_string(),
                 day.trade_count as i64,
                 day.win_count as i64,
                 day.max_intraday_drawdown_bps,
@@ -798,6 +825,7 @@ impl PaperLedger {
                 day.profit_lock_events as i64,
                 regime_json,
                 day.estimated_api_cost_gbp.to_string(),
+                accounting_json,
             ],
         )?;
         Ok(())
@@ -808,75 +836,88 @@ impl PaperLedger {
         account_id: &str,
         limit_days: usize,
     ) -> Result<Vec<DailyDayInput>, LedgerError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT utc_date, realized_pnl_gbp, unrealized_pnl_gbp, gross_edge_gbp, fees_gbp,
-                    slippage_gbp, trade_count, win_count, max_intraday_drawdown_bps,
-                    cost_gate_rejections, stale_feed_seconds, uptime_seconds, halt_count,
-                    profit_lock_count, regime_seconds_json, estimated_api_cost_gbp
-             FROM daily_stats WHERE account_id = ?1 ORDER BY utc_date ASC LIMIT ?2",
-        )?;
-        let rows = stmt
-            .query_map(params![account_id, limit_days as i64], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, i64>(6)?,
-                    r.get::<_, i64>(7)?,
-                    r.get::<_, i64>(8)?,
-                    r.get::<_, i64>(9)?,
-                    r.get::<_, i64>(10)?,
-                    r.get::<_, i64>(11)?,
-                    r.get::<_, i64>(12)?,
-                    r.get::<_, i64>(13)?,
-                    r.get::<_, String>(14)?,
-                    r.get::<_, Option<String>>(15)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+        Ok(self
+            .load_daily_records(account_id, limit_days)?
+            .into_iter()
+            .map(|row| row.day)
+            .collect())
+    }
 
-        let mut out = Vec::with_capacity(rows.len());
-        for (d, rp, up, ge, fees, slip, tc, wc, dd, cg, sf, up_s, hc, plc, reg_j, api_cost_s) in
-            rows
-        {
-            let utc_date = NaiveDate::parse_from_str(&d, "%Y-%m-%d")
-                .map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?;
-            let regime_seconds: BTreeMap<String, u64> =
-                serde_json::from_str(&reg_j).unwrap_or_default();
-            let estimated_api_cost_gbp = match api_cost_s.as_deref() {
-                Some(v) if !v.trim().is_empty() => {
-                    Decimal::from_str(v).map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?
-                }
-                _ => Decimal::ZERO,
+    pub fn load_daily_records(
+        &self,
+        account_id: &str,
+        limit_days: usize,
+    ) -> Result<Vec<DailyRecord>, LedgerError> {
+        let accounting = if self.schema_version()? == 7 {
+            "NULL"
+        } else {
+            "accounting_json"
+        };
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT utc_date, starting_equity_gbp, ending_equity_gbp, peak_equity_gbp,
+                    realized_pnl_gbp, fees_gbp, slippage_gbp, trade_count, win_count,
+                    max_intraday_drawdown_bps, cost_gate_rejections, stale_feed_seconds,
+                    uptime_seconds, halt_count, profit_lock_count, regime_seconds_json,
+                    estimated_api_cost_gbp, {accounting}
+             FROM daily_stats WHERE account_id = ?1 ORDER BY utc_date DESC LIMIT ?2"
+        ))?;
+        let mut rows = stmt.query(params![
+            account_id,
+            i64::try_from(limit_days).unwrap_or(i64::MAX)
+        ])?;
+        let mut records = Vec::new();
+        while let Some(row) = rows.next()? {
+            let money = |i: usize| decimal(&row.get::<_, String>(i)?);
+            let starting_equity_gbp = money(1)?;
+            let ending_equity_gbp = money(2)?;
+            let net = ending_equity_gbp - starting_equity_gbp;
+            let realized_pnl_gbp = money(4)?;
+            let fees_gbp = money(5)?;
+            let slippage_gbp = money(6)?;
+            let accounting = row
+                .get::<_, Option<String>>(17)?
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|e| LedgerError::InvalidSnapshot(e.to_string()))?;
+            let day = DailyDayInput {
+                utc_date: NaiveDate::parse_from_str(&row.get::<_, String>(0)?, "%Y-%m-%d")
+                    .map_err(|e| LedgerError::InvalidSnapshot(e.to_string()))?,
+                realized_pnl_gbp,
+                unrealized_pnl_gbp: net - realized_pnl_gbp,
+                gross_edge_gbp: net + fees_gbp + slippage_gbp,
+                fees_gbp,
+                slippage_gbp,
+                trade_count: row.get::<_, u32>(7)? as usize,
+                win_count: row.get::<_, u32>(8)? as usize,
+                max_intraday_drawdown_bps: row.get(9)?,
+                cost_gate_rejections: row.get::<_, u32>(10)? as usize,
+                stale_feed_seconds: row.get::<_, u32>(11)? as u64,
+                uptime_seconds: row.get::<_, u32>(12)? as u64,
+                halt_events: row.get::<_, u32>(13)? as usize,
+                profit_lock_events: row.get::<_, u32>(14)? as usize,
+                regime_seconds: serde_json::from_str(&row.get::<_, String>(15)?)
+                    .map_err(|e| LedgerError::InvalidSnapshot(e.to_string()))?,
+                estimated_api_cost_gbp: money(16)?,
             };
-            out.push(DailyDayInput {
-                utc_date,
-                realized_pnl_gbp: Decimal::from_str(&rp)
-                    .map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?,
-                unrealized_pnl_gbp: Decimal::from_str(&up)
-                    .map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?,
-                gross_edge_gbp: Decimal::from_str(&ge)
-                    .map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?,
-                fees_gbp: Decimal::from_str(&fees)
-                    .map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?,
-                slippage_gbp: Decimal::from_str(&slip)
-                    .map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?,
-                trade_count: tc.max(0) as usize,
-                win_count: wc.max(0) as usize,
-                max_intraday_drawdown_bps: dd,
-                cost_gate_rejections: cg.max(0) as usize,
-                stale_feed_seconds: sf.max(0) as u64,
-                uptime_seconds: up_s.max(0) as u64,
-                halt_events: hc.max(0) as usize,
-                profit_lock_events: plc.max(0) as usize,
-                regime_seconds,
-                estimated_api_cost_gbp,
+            records.push(DailyRecord {
+                day,
+                starting_equity_gbp,
+                ending_equity_gbp,
+                peak_equity_gbp: money(3)?,
+                accounting,
             });
         }
-        Ok(out)
+        records.reverse();
+        Ok(records)
+    }
+
+    pub fn daily_accounts(&self) -> Result<Vec<String>, LedgerError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT account_id FROM daily_stats ORDER BY account_id")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
     /// Accumulate reporting-only estimated API spend for one account and UTC

@@ -393,7 +393,7 @@ fn ledger_partial_fills_tables_and_dual_account_partitioning() {
     let hist = ledger.load_daily_stats("strategy_a", 30).unwrap();
     assert_eq!(hist.len(), 1);
     let rep = compute_report(&day, &hist);
-    assert_eq!(rep.net_pnl_gbp, Decimal::new(8, 0));
+    assert_eq!(rep.net_pnl_gbp, Decimal::new(10, 0));
 
     // Read back the persisted columns directly instead of trusting the writer.
     let conn = Connection::open(&db).unwrap();
