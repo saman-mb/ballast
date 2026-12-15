@@ -427,17 +427,20 @@ fn memory_audit_log_stores_events_including_gbp_fill_fields() {
 fn phase1_direct_dependencies_match_allowlist() {
     let cargo_toml = include_str!("../Cargo.toml");
     let approved = [
+        "base64",
         "chrono",
         "chrono-tz",
         "clap",
         "crc32fast",
         "futures-util",
+        "hmac",
         "reqwest",
         "rusqlite",
         "rust_decimal",
         "serde",
         "serde_json",
         "serde_yaml",
+        "sha2",
         "thiserror",
         "tokio",
         "tokio-tungstenite",

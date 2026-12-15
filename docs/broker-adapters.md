@@ -36,6 +36,16 @@ These are the primary live venues, both 24/7 spot crypto.
 
 The allowlist in `config/allowlist.example.yaml` is the same five pairs on both venues: BTC/USD, ETH/USD, BTC/GBP, ETH/GBP, SOL/USD. Keys are trade-only, with withdrawals disabled. The scaffold's `validate_signal` still rejects `Venue::Kraken` and `Venue::CoinbaseAdvanced`, so a signal cannot select those venues yet.
 
+### Kraken live execution adapter
+
+`engine/src/live/kraken.rs` holds the Kraken spot execution adapter behind the live credential boundary in `engine/src/live.rs`. It constructs only from a `LiveAuthorization` produced by a passing live preflight, starts with the kill switch engaged, and is not wired into the paper daemon. Live routing remains refused by `enforce_scaffold_mode(TradingMode::Live)`.
+
+- Private REST requests sign the documented Kraken base (request path plus SHA-256 of the nonce and urlencoded body) with HMAC-SHA512 using the base64-decoded trade-only secret. Nonces increase per process. Keys, signatures, and WebSocket tokens have redacted `Debug` output and are never logged or persisted.
+- The authenticated WebSocket client obtains a short-lived token from `GetWebSocketsToken`, subscribes to `openOrders` and `ownTrades`, refreshes the token before expiry, and clears it on refresh, disconnect, and shutdown.
+- Startup reconciliation compares venue open orders and balances with the SQLite ledger. Matching open orders are adopted once by `client_order_id`; an unexplained mismatch engages the kill switch (cancel-all) and sends no corrective order.
+- Kill-switch engage calls Kraken `CancelAll` before refusing new submits. `cancel` maps to `CancelOrder`; the adapter adds no withdraw, transfer, or key-export method.
+- Symbols are translated between canonical `BASE/QUOTE` and Kraken native names (`BTC/USD` to `XBT/USD`), sells are limited to reducing an open long, and fee tiers and order quantities stay decimal text.
+
 ## Binance (UK data & paper venue only)
 
 Binance is registered solely as a **public market-data and paper-fill venue** for UK operators, using `data-api.binance.vision` and `data-stream.binance.vision` only. It advertises `has_gbp_pairs = false` (`QuotePolicy::UsdtOnly`), emits canonical `BASE/USDT` symbols, and has no private endpoints or live order routing in Phase 1.

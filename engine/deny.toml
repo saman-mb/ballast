@@ -32,11 +32,13 @@ wildcards = "deny"
 # the resolved graph, so the transitive closure is listed below it; a crate that
 # is not listed here fails `cargo deny check bans`.
 allow = [
+    "base64",
     "chrono",
     "chrono-tz",
     "clap",
     "crc32fast",
     "futures-util",
+    "hmac",
     "proptest",
     "reqwest",
     "rusqlite",
@@ -44,6 +46,7 @@ allow = [
     "serde",
     "serde_json",
     "serde_yaml",
+    "sha2",
     "tempfile",
     "tokio",
     "tokio-tungstenite",
@@ -63,7 +66,6 @@ allow = [
     "arrayvec",
     "atomic-waker",
     "autocfg",
-    "base64",
     "bit-set",
     "bit-vec",
     "bitflags",
@@ -98,6 +100,7 @@ allow = [
     "form_urlencoded",
     "futures-channel",
     "futures-core",
+    "futures-io",
     "futures-macro",
     "futures-sink",
     "futures-task",

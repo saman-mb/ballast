@@ -965,6 +965,28 @@ impl PaperLedger {
         Ok(out)
     }
 
+    /// Per-asset balances recorded for one account, as fixed-point decimals
+    /// parsed from the decimal-text `paper_balances` rows.
+    pub fn balances_for_account(
+        &self,
+        account_id: &str,
+    ) -> Result<BTreeMap<String, Decimal>, LedgerError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT asset, available FROM paper_balances WHERE account_id = ?1")?;
+        let rows = stmt.query_map(params![account_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = BTreeMap::new();
+        for row in rows {
+            let (asset, amount) = row?;
+            let parsed = Decimal::from_str(&amount)
+                .map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?;
+            out.insert(asset, parsed);
+        }
+        Ok(out)
+    }
+
     pub fn recover(&self) -> Result<RecoveredState, LedgerError> {
         let (engaged, reason): (i32, String) = self.conn.query_row(
             "SELECT engaged, reason FROM kill_switch_events ORDER BY rowid DESC LIMIT 1",
