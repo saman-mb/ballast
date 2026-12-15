@@ -23,7 +23,8 @@ pub const BINANCE_MAX_OUTBOUND_MSGS_PER_SEC: u32 = 5;
 #[derive(Debug, Default)]
 pub struct BinanceAdapter {
     pub last_update_id: Option<u64>,
-    symbol_update_ids: Mutex<HashMap<String, u64>>,
+    // Raw update ranges can span several IDs. Emit one sequence per accepted frame.
+    symbol_update_ids: Mutex<HashMap<String, (u64, u64)>>,
 }
 
 impl Clone for BinanceAdapter {
@@ -55,7 +56,7 @@ impl BinanceAdapter {
         self.symbol_update_ids
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(symbol.as_str().to_owned(), last_update_id);
+            .insert(symbol.as_str().to_owned(), (last_update_id, last_update_id));
         MarketEvent::BookSnapshot {
             symbol: symbol.clone(),
             timestamp: Utc::now(),
@@ -104,8 +105,16 @@ impl BinanceAdapter {
         let mut events = Vec::with_capacity(symbols.len());
         for sym in symbols {
             let url = self.depth_snapshot_url(rest_base, sym, limit)?;
+            // WebSocket deltas can arrive during the REST response. Its local
+            // completion time is later than their venue timestamps. Use the
+            // request start as a conservative bound on snapshot freshness.
+            let requested = Utc::now();
             let body = http.get_text(&url).await?;
-            events.push(self.parse_depth_snapshot_json(sym, &body)?);
+            let mut snapshot = self.parse_depth_snapshot_json(sym, &body)?;
+            if let MarketEvent::BookSnapshot { timestamp, .. } = &mut snapshot {
+                *timestamp = requested;
+            }
+            events.push(snapshot);
         }
         Ok(events)
     }
@@ -237,6 +246,13 @@ impl MarketDataAdapter for BinanceAdapter {
         .to_string()])
     }
 
+    fn reset_session(&self) {
+        self.symbol_update_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
     fn parse_ws_message(&self, raw: &str) -> Result<Vec<MarketEvent>, AdapterError> {
         let msg: BinanceCombined = serde_json::from_str(raw)
             .map_err(|e| AdapterError::Transient(format!("invalid binance json: {e}")))?;
@@ -258,23 +274,41 @@ impl MarketDataAdapter for BinanceAdapter {
                     timestamp: ts,
                     price: parse_dec(data["p"].as_str().unwrap_or("0"))?,
                     quantity: parse_dec(data["q"].as_str().unwrap_or("0"))?,
-                    is_buyer_maker: data["m"].as_bool().unwrap_or(false),
+                    is_buyer_maker: data["m"].as_bool().ok_or_else(|| {
+                        AdapterError::Transient("missing Binance maker side".to_owned())
+                    })?,
                 }])
             }
             "kline" => {
                 let k = &data["k"];
                 let sym = self.from_native_symbol(k["s"].as_str().unwrap_or_default())?;
                 let open_time = parse_ms(k["t"].as_i64().unwrap_or(0))?;
-                let close_time = parse_ms(k["T"].as_i64().unwrap_or(0))?;
-                let interval = match k["i"].as_str().unwrap_or("5m") {
+                let raw_end = parse_ms(k["T"].as_i64().unwrap_or(0))?;
+                let interval = match k["i"].as_str().unwrap_or_default() {
                     "1m" => CandleInterval::M1,
                     "5m" => CandleInterval::M5,
                     "15m" => CandleInterval::M15,
                     "1h" => CandleInterval::H1,
                     "4h" => CandleInterval::H4,
                     "1d" => CandleInterval::D1,
-                    _ => CandleInterval::M5,
+                    _ => {
+                        return Err(AdapterError::Unsupported(
+                            "unknown Binance kline interval".to_owned(),
+                        ))
+                    }
                 };
+                let close_time = open_time
+                    .checked_add_signed(chrono::Duration::seconds(interval.seconds()))
+                    .ok_or_else(|| {
+                        AdapterError::Transient("Binance kline timestamp overflow".to_owned())
+                    })?;
+                if raw_end != close_time
+                    && close_time - raw_end != chrono::Duration::milliseconds(1)
+                {
+                    return Err(AdapterError::Transient(
+                        "invalid Binance kline end".to_owned(),
+                    ));
+                }
                 Ok(vec![MarketEvent::Candle {
                     symbol: sym,
                     interval,
@@ -299,26 +333,34 @@ impl MarketDataAdapter for BinanceAdapter {
                     .symbol_update_ids
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                let Some(&prev) = map.get(sym.as_str()) else {
+                let Some(&(prev, seq)) = map.get(sym.as_str()) else {
                     return Err(AdapterError::Desync(
                         "binance depthUpdate before REST snapshot".to_owned(),
                     ));
                 };
+                if first_u == 0 || first_u > final_u {
+                    map.remove(sym.as_str());
+                    return Err(AdapterError::Desync(
+                        "invalid Binance depth range".to_owned(),
+                    ));
+                }
                 if final_u <= prev {
                     return Ok(Vec::new());
                 }
                 if first_u > prev + 1 {
+                    map.remove(sym.as_str());
                     return Err(AdapterError::Desync(format!(
                         "binance depth gap: prev={prev} first_u={first_u}"
                     )));
                 }
-                map.insert(sym.as_str().to_owned(), final_u);
+                let sequence = seq + 1;
+                map.insert(sym.as_str().to_owned(), (final_u, sequence));
                 Ok(vec![MarketEvent::BookDelta {
                     symbol: sym,
                     timestamp: ts,
                     bids,
                     asks,
-                    sequence: final_u,
+                    sequence,
                 }])
             }
             _ => {

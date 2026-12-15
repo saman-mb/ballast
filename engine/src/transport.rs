@@ -7,11 +7,10 @@
 //! Security invariant: this module accepts public URLs only. It has no API-key,
 //! secret, or signing hook.
 
-use crate::adapter::{AdapterError, MarketDataAdapter};
+use crate::adapter::{AdapterError, MarketDataAdapter, MarketIntegrity};
 use crate::domain::{FeedStatus, MarketEvent};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::header::RETRY_AFTER;
-use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -244,7 +243,7 @@ pub type BookResyncFuture = Pin<Box<dyn Future<Output = Result<Vec<MarketEvent>,
 type BookResyncFn = Arc<dyn Fn() -> BookResyncFuture + Send + Sync>;
 
 /// Hook that re-fetches order-book snapshots (e.g. REST `/api/v3/depth`)
-/// before each WebSocket connection attempt when `require_book_resync` is set.
+/// after subscribing to each new socket when `require_book_resync` is set.
 #[derive(Clone)]
 pub struct BookResync {
     hook: BookResyncFn,
@@ -306,72 +305,17 @@ pub async fn run_public_ws_loop(
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) {
     let mut attempt: u32 = 0;
-    let mut sessions: u32 = 0;
 
     loop {
         if *shutdown_rx.borrow() {
             return;
         }
 
-        // Re-seed snapshots before every connection attempt (including inner
-        // reconnects). A failed seed is retried with backoff rather than
-        // connecting with an unseeded/stale book.
-        let mut preloaded_snapshots: Vec<MarketEvent> = Vec::new();
-        if config.require_book_resync {
-            if let Some(resync) = &config.book_resync {
-                let fetched = tokio::select! {
-                    r = resync.fetch() => Some(r),
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
-                            return;
-                        }
-                        None
-                    }
-                };
-                let Some(fetched) = fetched else { continue };
-                match fetched {
-                    Ok(events) => preloaded_snapshots = events,
-                    Err(err) => {
-                        tracing::warn!(error = %err, "book resync failed; retrying before connecting");
-                        send_status(
-                            &events_tx,
-                            FeedStatus::Reconnecting,
-                            format!("book resync failed: {err}"),
-                        )
-                        .await;
-                        let delay = config
-                            .backoff
-                            .delay_for_attempt(attempt, u64::from(attempt).wrapping_mul(17));
-                        attempt = attempt.saturating_add(1);
-                        tokio::select! {
-                            _ = sleep(delay) => {}
-                            _ = shutdown_rx.changed() => {
-                                if *shutdown_rx.borrow() {
-                                    return;
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                }
-            }
-        }
-
+        adapter.reset_session();
         match connect_async(&config.url).await {
             Ok((ws_stream, _)) => {
-                attempt = 0;
-                let first_session = sessions == 0;
-                sessions = sessions.saturating_add(1);
                 let (mut write, mut read) = ws_stream.split();
-                let mut session_connected = first_session;
-                if first_session {
-                    send_status(
-                        &events_tx,
-                        FeedStatus::Connected,
-                        format!("connected to {}", config.url),
-                    )
-                    .await;
-                }
+                let mut session_connected = false;
                 let mut sub_ok = true;
                 for frame in &config.subscribe_frames {
                     if write
@@ -385,12 +329,58 @@ pub async fn run_public_ws_loop(
                 }
 
                 if sub_ok {
+                    // Subscribe first. The socket buffers deltas during the bounded
+                    // REST read. The adapter discards updates covered by its snapshot
+                    // and requires the first newer range to bridge its lastUpdateId.
+                    let mut preloaded_snapshots: Vec<MarketEvent> = Vec::new();
+                    if config.require_book_resync {
+                        if let Some(resync) = &config.book_resync {
+                            let fetched = tokio::select! {
+                                r = resync.fetch() => Some(r),
+                                _ = shutdown_rx.changed() => {
+                                    if *shutdown_rx.borrow() {
+                                        return;
+                                    }
+                                    None
+                                }
+                            };
+                            let Some(fetched) = fetched else { continue };
+                            match fetched {
+                                Ok(events) => preloaded_snapshots = events,
+                                Err(err) => {
+                                    tracing::warn!(error = %err, "book resync failed; resubscribing after backoff");
+                                    send_status(
+                                        &events_tx,
+                                        FeedStatus::Reconnecting,
+                                        format!("book resync failed: {err}"),
+                                    )
+                                    .await;
+                                    let delay = config.backoff.delay_for_attempt(
+                                        attempt,
+                                        u64::from(attempt).wrapping_mul(17),
+                                    );
+                                    attempt = attempt.saturating_add(1);
+                                    tokio::select! {
+                                        _ = sleep(delay) => {}
+                                        _ = shutdown_rx.changed() => {
+                                            if *shutdown_rx.borrow() {
+                                                return;
+                                            }
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+
                     let mut watchdog =
                         HeartbeatWatchdog::new(config.ping_interval, config.stale_timeout);
-                    let mut synced_symbols: HashSet<String> = HashSet::new();
+                    let mut feed = MarketIntegrity::default();
                     for ev in preloaded_snapshots.drain(..) {
-                        if let MarketEvent::BookSnapshot { symbol, .. } = &ev {
-                            synced_symbols.insert(symbol.as_str().to_owned());
+                        if let Err(err) = feed.observe(&ev) {
+                            tracing::warn!(error = %err, "invalid seeded snapshot");
+                            continue;
                         }
                         if events_tx.send(ev).await.is_err() {
                             return;
@@ -402,7 +392,7 @@ pub async fn run_public_ws_loop(
                     stale_tick.tick().await;
 
                     let session_start = Instant::now();
-                    loop {
+                    'session: loop {
                         if let Some(max_dur) = config.max_session_duration {
                             if session_start.elapsed() >= max_dur {
                                 let _ = write.close().await;
@@ -438,34 +428,36 @@ pub async fn run_public_ws_loop(
                             msg = read.next() => {
                                 match msg {
                                     Some(Ok(Message::Text(text))) => {
-                                        watchdog.record_inbound();
                                         match adapter.parse_ws_message(&text) {
                                             Ok(events) => {
-                                                if !session_connected {
-                                                    send_status(
-                                                        &events_tx,
-                                                        FeedStatus::Connected,
-                                                        format!("connected to {}", config.url),
-                                                    )
-                                                    .await;
-                                                    session_connected = true;
-                                                }
                                                 for ev in events {
-                                                    match &ev {
-                                                        MarketEvent::BookSnapshot { symbol, .. } => {
-                                                            synced_symbols.insert(
-                                                                symbol.as_str().to_owned(),
-                                                            );
-                                                        }
-                                                        MarketEvent::BookDelta { symbol, .. }
-                                                            if config.require_book_resync
-                                                                && !synced_symbols.contains(
-                                                                    symbol.as_str(),
-                                                                ) =>
-                                                        {
+                                                    if let MarketEvent::BookDelta { symbol, .. } = &ev {
+                                                        if config.require_book_resync && !feed.has_book(symbol) {
                                                             continue;
                                                         }
-                                                        _ => {}
+                                                    }
+                                                    let market_data = match feed.observe(&ev) {
+                                                        Err(AdapterError::Desync(reason)) if !matches!(ev, MarketEvent::Candle { .. }) => {
+                                                            send_status(&events_tx, FeedStatus::Reconnecting, reason).await;
+                                                            break 'session;
+                                                        }
+                                                        // Pass gap candles through so consumers can reset their warmup.
+                                                        Err(AdapterError::Desync(_)) => false,
+                                                        Err(_) => continue,
+                                                        Ok(()) => match &ev {
+                                                            MarketEvent::Tick { .. } | MarketEvent::Trade { .. } => true,
+                                                            MarketEvent::BookSnapshot { symbol, .. } | MarketEvent::BookDelta { symbol, .. } =>
+                                                                feed.best_quote(symbol).is_some(),
+                                                            _ => false,
+                                                        },
+                                                    };
+                                                    if market_data {
+                                                        watchdog.record_inbound();
+                                                        if !session_connected {
+                                                            send_status(&events_tx, FeedStatus::Connected, format!("market data from {}", config.url)).await;
+                                                            session_connected = true;
+                                                            attempt = 0;
+                                                        }
                                                     }
                                                     if events_tx.send(ev).await.is_err() {
                                                         return;
@@ -473,6 +465,7 @@ pub async fn run_public_ws_loop(
                                                 }
                                             }
                                             Err(AdapterError::Desync(reason)) => {
+                                                tracing::warn!(%reason,"market feed out of sequence, resubscribing");
                                                 let _ = events_tx.send(MarketEvent::Status {
                                                     timestamp: chrono::Utc::now(),
                                                     status: FeedStatus::Reconnecting,
@@ -501,38 +494,14 @@ pub async fn run_public_ws_loop(
                                         }
                                     }
                                     Some(Ok(Message::Ping(payload))) => {
-                                        watchdog.record_inbound();
-                                        if !session_connected {
-                                            send_status(
-                                                &events_tx,
-                                                FeedStatus::Connected,
-                                                format!("connected to {}", config.url),
-                                            )
-                                            .await;
-                                            session_connected = true;
-                                        }
                                         if write.send(Message::Pong(payload)).await.is_err() {
                                             break;
-                                        }
-                                    }
-                                    Some(Ok(Message::Pong(_))) => {
-                                        watchdog.record_inbound();
-                                        if !session_connected {
-                                            send_status(
-                                                &events_tx,
-                                                FeedStatus::Connected,
-                                                format!("connected to {}", config.url),
-                                            )
-                                            .await;
-                                            session_connected = true;
                                         }
                                     }
                                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
                                         break;
                                     }
-                                    Some(Ok(_)) => {
-                                        watchdog.record_inbound();
-                                    }
+                                    Some(Ok(_)) => {}
                                 }
                             }
                         }

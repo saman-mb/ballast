@@ -15,15 +15,17 @@ use crate::agent_client::FeatureSnapshotV1;
 use crate::audit::MemoryAuditLog;
 use crate::domain::{FeedStatus, MarketEvent, Symbol, UtcTimestamp};
 use crate::fx::GbpFxRates;
-use crate::indicators::{
-    atr_bps, decimal_text, feature_indicators_map, push_capped, spread_bps, OhlcBar,
-};
+use crate::indicators::{decimal_text, feature_indicators_map};
 use crate::kill_switch::KillSwitch;
 use crate::paper_broker::{PaperFillBroker, VenueFeeSchedule};
-use crate::regime::{Regime, RegimeRouter};
+use crate::regime::Regime;
 use crate::risk::{Allowlist, DailyControlsConfig, RiskLimits, RiskManager};
+use crate::runtime::{
+    day_pnl_bps_from_open, event_timestamp, open_exposure_gbp, process_open_exposure_gbp,
+};
+use crate::session::{tick, Market};
 use crate::strategy::{
-    route_intent_to_paper_broker, strategy_configured_event, CandleAggregator, IntentKind, Strategy,
+    route_intent_to_paper_broker, strategy_configured_event, IntentKind, Strategy,
 };
 use chrono::NaiveDate;
 use rust_decimal::prelude::ToPrimitive;
@@ -70,6 +72,7 @@ pub struct RegimeKpis {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BacktestKpis {
     pub total_events: usize,
+    pub day_end_equity_gbp: BTreeMap<NaiveDate, Decimal>,
     pub total_fills: usize,
     pub ending_cash_gbp: Decimal,
     pub ending_equity_gbp: Decimal,
@@ -216,8 +219,9 @@ fn first_event_date(events: &[MarketEvent]) -> Option<NaiveDate> {
 
 fn quote_to_gbp_rate(symbol: &str, fx: &GbpFxRates) -> Decimal {
     Symbol::parse(symbol)
-        .map(|sym| fx.gbp_per_quote_unit(&sym))
-        .unwrap_or(Decimal::ONE)
+        .ok()
+        .and_then(|sym| fx.rate(&sym))
+        .expect("fills require validated quote currency")
 }
 
 /// Daily-return statistics from UTC day-end equity marks.
@@ -296,6 +300,21 @@ fn return_kpis(
     }
 }
 
+fn cancel_replay(broker: &PaperFillBroker, strategy: &mut dyn Strategy) {
+    for c in broker.take_cancelled_orders() {
+        if let Ok(symbol) = Symbol::parse(&c.symbol) {
+            strategy.on_cancel(
+                &symbol,
+                if c.side == crate::signal::Side::Buy {
+                    IntentKind::EnterLong
+                } else {
+                    IntentKind::ExitLong
+                },
+            );
+        }
+    }
+}
+
 pub fn run_deterministic_replay(
     events: &[MarketEvent],
     strategy: &mut dyn Strategy,
@@ -323,7 +342,7 @@ pub fn run_deterministic_replay_with_audit(
     fx: &GbpFxRates,
 ) -> (BacktestKpis, Vec<FeatureTrainingRow>, MemoryAuditLog) {
     let broker = PaperFillBroker::new("paper", starting_equity_gbp, fee_schedule.clone());
-    broker.set_latency_ms(0);
+
     broker.set_gbp_fx_rates(fx.clone());
     let allowlist = Allowlist::example_liquid_crypto();
     let mut kill_switch = KillSwitch::clear("backtest replay").unwrap();
@@ -336,14 +355,8 @@ pub fn run_deterministic_replay_with_audit(
         first_event_date(events)
             .unwrap_or_else(|| NaiveDate::from_ymd_opt(2026, 12, 1).expect("valid fallback date")),
     );
-    // Regime is judged per symbol: one router and one spread sample each.
-    let mut routers: HashMap<Symbol, RegimeRouter> = HashMap::new();
-    let mut spreads: HashMap<Symbol, Decimal> = HashMap::new();
-    let mut feed_stale = false;
+    let mut market = Market::default();
     let mut audit = MemoryAuditLog::new();
-    let mut bars: HashMap<(crate::domain::Symbol, crate::domain::CandleInterval), Vec<OhlcBar>> =
-        HashMap::new();
-    let mut last_prices: HashMap<String, Decimal> = HashMap::new();
     let mut day_end_equity: BTreeMap<NaiveDate, Decimal> = BTreeMap::new();
     let mut training_rows = Vec::new();
     let mut trade_book = TradeBook::default();
@@ -352,11 +365,56 @@ pub fn run_deterministic_replay_with_audit(
     let mut pending_entry_regimes: HashMap<String, Regime> = HashMap::new();
     audit.append(strategy_configured_event(
         strategy,
-        chrono::Utc::now().to_rfc3339(),
+        events
+            .iter()
+            .find_map(event_timestamp)
+            .unwrap_or_default()
+            .to_rfc3339(),
     ));
 
     for ev in events {
+        let Some(at) = event_timestamp(ev) else {
+            continue;
+        };
+        let prior = broker.quote_cash() + open_exposure_gbp(&broker, &market.prices, fx);
+        let bars = match market.observe(ev, true) {
+            Ok(bars) => bars,
+            Err(crate::adapter::AdapterError::Desync(_)) => {
+                broker.invalidate_market();
+                cancel_replay(&broker, strategy);
+                continue;
+            }
+            Err(_) => continue,
+        };
+        rm.on_utc_date(at.date_naive(), prior);
+        if let MarketEvent::Status { status, .. } = ev {
+            let age = if *status == FeedStatus::Connected {
+                0
+            } else {
+                rm.controls.stale_feed_halt_seconds
+            };
+            rm.set_feed_stale(age, &mut audit, &at.to_rfc3339());
+            if *status == FeedStatus::Disconnected {
+                rm.record_error(&mut kill_switch, &mut audit, &at.to_rfc3339());
+            }
+        }
+        if bars.iter().any(|bar| bar.gap) {
+            broker.cancel_entries(None);
+        }
+        if !market.disconnected
+            && matches!(
+                ev,
+                MarketEvent::BookSnapshot { .. }
+                    | MarketEvent::BookDelta { .. }
+                    | MarketEvent::Tick { .. }
+                    | MarketEvent::Trade { .. }
+            )
+        {
+            rm.record_success();
+        }
+        broker.expire_entries(at);
         let fills = broker.on_market_event(ev);
+        cancel_replay(&broker, strategy);
         for f in fills {
             match f.side {
                 crate::signal::Side::Buy => {
@@ -375,140 +433,142 @@ pub fn run_deterministic_replay_with_audit(
             }
         }
 
-        match ev {
-            MarketEvent::Tick {
-                symbol,
-                bid,
-                ask,
-                last,
-                ..
-            } => {
-                last_prices.insert(symbol.as_str().to_owned(), *last);
-                if let Some(sp) = spread_bps(*bid, *ask) {
-                    spreads.insert(symbol.clone(), sp);
-                }
-            }
-            MarketEvent::Trade { symbol, price, .. } => {
-                last_prices.insert(symbol.as_str().to_owned(), *price);
-            }
-            MarketEvent::BookSnapshot {
-                symbol, bids, asks, ..
-            }
-            | MarketEvent::BookDelta {
-                symbol, bids, asks, ..
-            } => {
-                if let (Some(best_bid), Some(best_ask)) = (bids.first(), asks.first()) {
-                    if let Some(sp) = spread_bps(best_bid.price, best_ask.price) {
-                        spreads.insert(symbol.clone(), sp);
-                    }
-                }
-            }
-            MarketEvent::Status { status, .. } => {
-                // Feed health gates the regime: stale feeds yield Regime::Stale.
-                feed_stale = !matches!(status, FeedStatus::Connected);
-                continue;
-            }
-            _ => {}
+        let equity = broker.quote_cash() + open_exposure_gbp(&broker, &market.prices, fx);
+        rm.update_equity(equity, &mut kill_switch, &mut audit, &at.to_rfc3339());
+        day_end_equity.insert(at.date_naive(), equity);
+        if kill_switch.is_engaged() || rm.profit_locked {
+            broker.cancel_entries(None);
+            cancel_replay(&broker, strategy);
         }
-
-        if let Some(candle) = CandleAggregator::accept(ev) {
-            last_prices.insert(candle.symbol.as_str().to_owned(), candle.close);
-            let date = candle.close_time.date_naive();
-
-            let open_exposure_gbp: Decimal = last_prices
-                .iter()
-                .map(|(s, px)| quote_to_gbp_rate(s, fx) * broker.position_qty(s) * *px)
-                .sum();
-            let current_equity = broker.quote_cash() + open_exposure_gbp;
-            // The UTC rollover stores the equity mark as the new day's open;
-            // day P&L, the daily loss halt, and the profit lock all measure
-            // from it instead of the original funded stake.
-            rm.on_utc_date(date, current_equity);
-            rm.update_equity(
-                current_equity,
-                &mut kill_switch,
-                &mut audit,
-                &candle.close_time.to_rfc3339(),
-            );
-            day_end_equity.insert(date, current_equity);
-
-            let iv_bars = bars
-                .entry((candle.symbol.clone(), candle.interval))
-                .or_default();
-            push_capped(iv_bars, candle.as_bar());
-            let adx_val = crate::indicators::adx(iv_bars, 5).unwrap_or(Decimal::new(20, 0));
-            let atr_val = atr_bps(iv_bars, 5).unwrap_or(Decimal::ZERO); // unknown ATR is warmup, not chaos
-            let spread_val = spreads
-                .get(&candle.symbol)
-                .copied()
-                .unwrap_or(Decimal::ZERO); // unknown spread is warmup, not illiquid
-            let router = routers.entry(candle.symbol.clone()).or_default();
-            let regime = router.update(adx_val, atr_val, spread_val, feed_stale);
-            let pos = broker.position_qty(candle.symbol.as_str());
-
-            if let Some(intent) = strategy.on_closed_candle(&candle, regime, pos, current_equity) {
-                let round_trip_cost_bps = fee_schedule.round_trip_cost_bps();
-
-                let snap = FeatureSnapshotV1 {
-                    feature_schema_version: 1,
-                    symbol: candle.symbol.as_str().to_owned(),
-                    regime,
-                    strategy_id: strategy.id().to_owned(),
-                    candle_close_utc: candle.close_time.to_rfc3339(),
-                    spread_bps: decimal_text(spread_val),
-                    expected_move_bps: intent.expected_move_bps,
-                    round_trip_cost_bps,
-                    day_pnl_bps: 0,
-                    open_positions: usize::from(pos > Decimal::ZERO),
-                    indicators: feature_indicators_map(iv_bars),
-                };
-
-                let open_gross_pence = (open_exposure_gbp * Decimal::new(100, 0))
-                    .to_i64()
-                    .unwrap_or(0)
-                    .max(0);
-                let notional_pence = fx
-                    .gbp_pence(&candle.symbol, intent.quantity, candle.close)
-                    .unwrap_or(i64::MAX)
-                    .max(1);
-
-                let dd_bps = rm.max_intraday_drawdown_bps;
-                let accepted = route_intent_to_paper_broker(
+        if let Some((sym, ts, price)) = tick(ev) {
+            let qty = broker.position_qty(sym.as_str());
+            if let Some(intent) = strategy.on_tick(sym, price, qty, ts) {
+                if route_intent_to_paper_broker(
                     &intent,
                     &allowlist,
                     &kill_switch,
                     &mut rm,
                     &broker,
                     &mut audit,
-                    round_trip_cost_bps,
-                    open_gross_pence,
-                    notional_pence,
-                    dd_bps,
+                    fee_schedule.round_trip_cost_bps(),
+                    0,
+                    1,
+                    0,
+                )
+                .is_err()
+                {
+                    strategy.on_reject(sym, intent.kind);
+                }
+                cancel_replay(&broker, strategy);
+            }
+        }
+        for bar in bars {
+            let c = &bar.candle;
+            let sym = &c.symbol;
+            if bar.gap {
+                strategy.reset_history(sym, c.interval);
+            }
+            let pos = broker.position_qty(sym.as_str());
+            let Some(mut intent) = strategy.on_closed_candle(c, bar.regime, pos, equity) else {
+                continue;
+            };
+            let cost = fee_schedule.round_trip_cost_bps();
+            let snapshot = FeatureSnapshotV1 {
+                feature_schema_version: 1,
+                symbol: sym.to_string(),
+                regime: bar.regime,
+                strategy_id: strategy.id().into(),
+                candle_close_utc: c.close_time.to_rfc3339(),
+                spread_bps: decimal_text(bar.spread),
+                expected_move_bps: intent.expected_move_bps,
+                round_trip_cost_bps: cost,
+                day_pnl_bps: day_pnl_bps_from_open(equity, rm.day_open_equity_gbp),
+                open_positions: market
+                    .prices
+                    .keys()
+                    .filter(|s| broker.position_qty(s) > Decimal::ZERO)
+                    .count(),
+                indicators: feature_indicators_map(&market.bars[&(sym.clone(), c.interval)]),
+            };
+            let gross = process_open_exposure_gbp(&[&broker], &market.prices, fx);
+            let open = (gross * Decimal::from(100))
+                .ceil()
+                .to_i64()
+                .unwrap_or(i64::MAX);
+            let permitted = intent.kind != IntentKind::EnterLong
+                || (market.fresh(sym, at, rm.controls.stale_feed_halt_seconds)
+                    && bar.regime.allows_new_entries()
+                    && crate::runtime::cap_entry(
+                        &[&broker],
+                        &market.prices,
+                        fx,
+                        &rm.limits,
+                        &mut intent,
+                        c.close,
+                    ));
+            let notional = fx
+                .gbp_pence(
+                    sym,
+                    intent.quantity,
+                    intent.limit_price.unwrap_or(c.close).max(c.close),
+                )
+                .unwrap_or(i64::MAX);
+            let dd = rm.max_intraday_drawdown_bps;
+            let accepted = permitted
+                && route_intent_to_paper_broker(
+                    &intent,
+                    &allowlist,
+                    &kill_switch,
+                    &mut rm,
+                    &broker,
+                    &mut audit,
+                    cost,
+                    open,
+                    notional,
+                    dd,
                 )
                 .is_ok();
-                if accepted {
-                    if intent.kind == IntentKind::EnterLong {
-                        pending_entry_regimes.insert(candle.symbol.as_str().to_owned(), regime);
-                    }
-                } else {
-                    strategy.on_reject(&intent.symbol, intent.kind);
+            if !accepted {
+                strategy.on_reject(sym, intent.kind);
+            } else if intent.kind == IntentKind::EnterLong {
+                pending_entry_regimes.insert(sym.to_string(), bar.regime);
+            }
+            cancel_replay(&broker, strategy);
+            training_rows.push(FeatureTrainingRow { snapshot, accepted });
+        }
+        if kill_switch.is_engaged() {
+            for sym in market.prices.keys().filter_map(|s| Symbol::parse(s).ok()) {
+                let qty = broker.position_qty(sym.as_str());
+                if qty <= Decimal::ZERO || strategy.has_pending_exit(&sym) {
+                    continue;
                 }
-
-                training_rows.push(FeatureTrainingRow {
-                    snapshot: snap,
-                    accepted,
-                });
+                let intent = crate::runtime::flatten_intent("replay", &sym, qty, at);
+                if route_intent_to_paper_broker(
+                    &intent,
+                    &allowlist,
+                    &kill_switch,
+                    &mut rm,
+                    &broker,
+                    &mut audit,
+                    0,
+                    0,
+                    1,
+                    0,
+                )
+                .is_ok()
+                {
+                    strategy.on_force_exit(&sym);
+                }
             }
         }
     }
-
     let fills = broker.fills();
-    let total_fees: Decimal = fills.iter().map(|f| f.fee_amount).sum();
-    let ending_cash = broker.quote_cash();
-    let inventory_mtm: Decimal = last_prices
+    let total_fees: Decimal = fills
         .iter()
-        .map(|(s, px)| quote_to_gbp_rate(s, fx) * broker.position_qty(s) * *px)
+        .map(|f| f.fee_amount * quote_to_gbp_rate(&f.symbol, fx))
         .sum();
+    let ending_cash = broker.quote_cash();
+    let inventory_mtm = open_exposure_gbp(&broker, &market.prices, fx);
     let ending_equity = ending_cash + inventory_mtm;
     let net_pnl = ending_equity - starting_equity_gbp;
 
@@ -541,6 +601,7 @@ pub fn run_deterministic_replay_with_audit(
         flat_days,
         trades,
         returns: return_kpis(starting_equity_gbp, &day_end_equity),
+        day_end_equity_gbp: day_end_equity,
         regimes,
     };
     (kpis, training_rows, audit)

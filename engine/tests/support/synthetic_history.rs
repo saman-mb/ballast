@@ -113,7 +113,7 @@ pub fn synthetic_history(
             timestamp: close_time + Duration::seconds(1),
             price: close,
             quantity: Decimal::new(12, 0),
-            is_buyer_maker: false,
+            is_buyer_maker: true,
         });
         events.push(MarketEvent::Tick {
             symbol: symbol.clone(),

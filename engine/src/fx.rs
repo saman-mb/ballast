@@ -1,17 +1,11 @@
-//! GBP quote-currency conversion for non-GBP symbols.
-//!
-//! Exposure and signal sizing are always expressed in GBP. Symbols quoted in
-//! another currency (e.g. `SOL/USD`) convert through a GBP-per-quote-unit rate
-//! so a $150 position never counts as £150. GBP-quoted symbols, unknown
-//! symbols, and missing or invalid entries all convert 1:1 (identity), never
-//! to zero.
+//! Explicit sterling conversions shared by sizing, risk and paper execution.
 
 use crate::domain::Symbol;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use std::collections::BTreeMap;
 
-/// Per-symbol GBP-per-quote-unit rates with identity fallback.
+/// GBP per unit of each symbol's quote currency.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GbpFxRates {
     rates: BTreeMap<Symbol, Decimal>,
@@ -23,7 +17,6 @@ impl GbpFxRates {
         Self::default()
     }
 
-    /// Set the GBP-per-quote-unit rate for `symbol`.
     pub fn set(&mut self, symbol: Symbol, gbp_per_quote_unit: Decimal) {
         self.rates.insert(symbol, gbp_per_quote_unit);
     }
@@ -37,26 +30,28 @@ impl GbpFxRates {
             .filter(|r| *r > Decimal::ZERO)
     }
 
-    /// GBP per one quote-currency unit of `symbol` (`Decimal::ONE` unless a
-    /// strictly positive rate is configured).
+    /// Only GBP has an implicit exchange rate.
     #[must_use]
-    pub fn gbp_per_quote_unit(&self, symbol: &Symbol) -> Decimal {
-        self.configured_rate(symbol).unwrap_or(Decimal::ONE)
+    pub fn rate(&self, symbol: &Symbol) -> Option<Decimal> {
+        if symbol.quote() == "GBP" {
+            Some(Decimal::ONE)
+        } else {
+            self.configured_rate(symbol)
+        }
     }
 
-    /// Convert a quote-currency notional to GBP.
     #[must_use]
-    pub fn to_gbp(&self, symbol: &Symbol, quote_notional: Decimal) -> Decimal {
-        quote_notional * self.gbp_per_quote_unit(symbol)
+    pub fn to_gbp(&self, symbol: &Symbol, quote_notional: Decimal) -> Option<Decimal> {
+        quote_notional.checked_mul(self.rate(symbol)?)
     }
 
-    /// GBP notional of `qty * quote_price` in integer pence for the risk
-    /// exposure snapshot. `None` on overflow; callers must refuse the order.
+    /// Round positive exposure up to whole pence. Missing FX or overflow
+    /// returns `None` so the risk check can refuse the order.
     #[must_use]
     pub fn gbp_pence(&self, symbol: &Symbol, qty: Decimal, quote_price: Decimal) -> Option<i64> {
-        qty.checked_mul(quote_price)?
-            .checked_mul(self.gbp_per_quote_unit(symbol))?
-            .checked_mul(Decimal::new(100, 0))
-            .and_then(|d| d.to_i64())
+        self.to_gbp(symbol, qty.checked_mul(quote_price)?)?
+            .checked_mul(Decimal::new(100, 0))?
+            .ceil()
+            .to_i64()
     }
 }

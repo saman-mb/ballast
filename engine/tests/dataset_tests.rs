@@ -60,6 +60,7 @@ fn fill(
         price: Decimal::new(price, 0),
         fee_amount: fee.parse().unwrap(),
         fee_asset: "GBP".to_owned(),
+        slippage_gbp: Decimal::ZERO,
         is_maker: side == Side::Buy,
         filled_at_utc: at,
         economics: FillEconomics {

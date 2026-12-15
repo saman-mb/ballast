@@ -1,0 +1,550 @@
+//! Each pair runs in its own paper portfolio. Control limits are never
+//! shared with experiments. Only controls can trip the global switch.
+use super::*;
+use crate::agent_brain::AgentDecisionRecord;
+use crate::broker::Broker;
+use crate::domain::UtcTimestamp;
+use crate::session::Market;
+use crate::signal::Side;
+use rusqlite::params;
+use std::str::FromStr;
+
+pub(super) const PAIRS: [(&str, [&str; 2]); 6] = [
+    ("control", ["strategy_a", "strategy_b"]),
+    (
+        "meta",
+        [STRATEGY_A_SHADOW_ACCOUNT, STRATEGY_B_SHADOW_ACCOUNT],
+    ),
+    ("regime", ["regime_a", "regime_b"]),
+    ("news", ["news_a", "news_b"]),
+    ("macro", ["macro_a", "macro_b"]),
+    ("local_model", ["local_model_a", "local_model_b"]),
+];
+
+#[derive(Default, Clone, Copy)]
+pub(super) struct Coverage {
+    pub active: chrono::Duration,
+    pub stale: chrono::Duration,
+}
+
+impl Coverage {
+    fn accrue(&mut self, start: UtcTimestamp, end: UtcTimestamp, enabled: bool, stale: bool) {
+        if !enabled || end <= start {
+            return;
+        }
+        self.active += end - start;
+        if stale {
+            self.stale += end - start;
+        }
+    }
+}
+
+pub(super) fn accrue(pairs: &mut [Pair], start: UtcTimestamp, end: UtcTimestamp, stale: bool) {
+    for pair in pairs {
+        for slot in &mut pair.slots {
+            slot.coverage.accrue(start, end, pair.enabled, stale);
+        }
+    }
+}
+
+pub(super) struct Slot {
+    pub coverage: Coverage,
+    pub id: &'static str,
+    pub active: String,
+    pub requested: String,
+    pub broker: Arc<PaperFillBroker>,
+    pub strategy: Box<dyn Strategy>,
+    pub risk: RiskManager,
+    pub local: KillSwitch,
+    pub generation: u64,
+}
+
+pub(super) struct Pair {
+    pub name: &'static str,
+    pub slots: Vec<Slot>,
+    pub enabled: bool,
+    pub final_mark: bool,
+}
+
+pub(super) fn db(e: impl std::fmt::Display) -> String {
+    format!("paper ledger: {e}")
+}
+
+pub(super) fn prepare(l: &PaperLedger) -> Result<(), String> {
+    l.conn.execute_batch("CREATE TABLE IF NOT EXISTS execution_checkpoint(
+      account_id TEXT PRIMARY KEY, owner TEXT NOT NULL, minute INTEGER NOT NULL,
+      minute_orders INTEGER NOT NULL, trailing_json TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS context_decisions(
+      id INTEGER PRIMARY KEY, decided_at TEXT NOT NULL, expires_at TEXT NOT NULL, evidence TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS context_by_time ON context_decisions(decided_at);
+      CREATE TABLE IF NOT EXISTS strategy_changes(
+      id INTEGER PRIMARY KEY, account_id TEXT NOT NULL, changed_at TEXT NOT NULL, previous TEXT NOT NULL, active TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS paper_marks(symbol TEXT PRIMARY KEY, price TEXT NOT NULL);").map_err(db)
+}
+
+pub(super) fn persist_strategy_states(
+    l: &PaperLedger,
+    acct: &str,
+    strategy: &dyn Strategy,
+) -> Result<(), String> {
+    for (sym, state) in strategy.symbol_states() {
+        l.save_strategy_state(acct, sym.as_str(), &state)
+            .map_err(db)?;
+    }
+    Ok(())
+}
+
+pub(super) fn checkpoint(
+    l: &PaperLedger,
+    acct: &str,
+    strategy: &dyn Strategy,
+    rm: &RiskManager,
+) -> Result<(), String> {
+    l.save_risk_state(acct, rm).map_err(db)?;
+    persist_strategy_states(l, acct, strategy)?;
+    let stops: BTreeMap<_, _> = strategy
+        .symbol_states()
+        .into_iter()
+        .filter_map(|(s, _)| strategy.trailing_stop(&s).map(|p| (s, p)))
+        .collect();
+    l.conn
+        .execute(
+            "INSERT OR REPLACE INTO execution_checkpoint VALUES(?1,?2,?3,?4,?5)",
+            params![
+                acct,
+                strategy.id(),
+                rm.last_order_minute,
+                rm.orders_this_minute,
+                serde_json::to_string(&stops).map_err(db)?
+            ],
+        )
+        .map_err(db)?;
+    Ok(())
+}
+
+pub(super) fn save_marks(l: &PaperLedger, m: &Market) -> Result<(), String> {
+    for (sym, px) in &m.prices {
+        l.conn
+            .execute(
+                "INSERT OR REPLACE INTO paper_marks VALUES(?1,?2)",
+                params![sym, px.to_string()],
+            )
+            .map_err(db)?;
+    }
+    Ok(())
+}
+
+pub(super) fn drain(
+    l: &PaperLedger,
+    b: &PaperFillBroker,
+    s: &mut dyn Strategy,
+) -> Result<bool, String> {
+    let cancelled = b.take_cancelled_orders();
+    for c in &cancelled {
+        let sym = Symbol::parse(&c.symbol).map_err(db)?;
+        s.on_cancel(
+            &sym,
+            if c.side == Side::Buy {
+                IntentKind::EnterLong
+            } else {
+                IntentKind::ExitLong
+            },
+        );
+        l.record_order_cancelled(&c.broker_order_id).map_err(db)?;
+    }
+    Ok(!cancelled.is_empty())
+}
+
+impl Slot {
+    pub fn save(&self, l: &PaperLedger) -> Result<(), String> {
+        checkpoint(l, self.id, self.strategy.as_ref(), &self.risk)
+    }
+    pub fn cancel_entries(&mut self, l: &PaperLedger) -> Result<(), String> {
+        self.broker.cancel_entries(None);
+        if drain(l, &self.broker, self.strategy.as_mut())? {
+            self.save(l)?;
+        }
+        Ok(())
+    }
+
+    pub fn equity(&self, m: &Market, fx: &GbpFxRates) -> Decimal {
+        self.broker.quote_cash() + open_exposure_gbp(&self.broker, &m.prices, fx)
+    }
+
+    pub fn switch(
+        &mut self,
+        target: &str,
+        m: &Market,
+        fx: &GbpFxRates,
+        l: &PaperLedger,
+        audit: &mut MemoryAuditLog,
+    ) -> Result<(), String> {
+        let target = normalize_strategy_id(target).ok_or("invalid strategy id")?;
+        if target != self.requested {
+            self.generation = self.generation.saturating_add(1);
+            self.requested = target.into();
+        }
+        if self.active == target {
+            return Ok(());
+        }
+        self.cancel_entries(l)?;
+        // Keep the original exit policy until inventory and exits are gone.
+        if self
+            .strategy
+            .symbol_states()
+            .iter()
+            .any(|(sym, _)| self.broker.position_qty(sym.as_str()) > Decimal::ZERO)
+            || !self.broker.open_orders().map_err(db)?.is_empty()
+        {
+            return Ok(());
+        }
+        let mut next = build_strategy(target, fx.clone())?;
+        next.seed_seq(l.recover().map_err(db)?.next_seq);
+        let mut candles: Vec<_> = m.history.values().flatten().collect();
+        candles.sort_by_key(|c| c.close_time);
+        for candle in candles {
+            next.warmup_candle(candle);
+        }
+        let ts = Utc::now().to_rfc3339();
+        l.conn.execute("INSERT INTO strategy_changes(account_id,changed_at,previous,active) VALUES(?1,?2,?3,?4)",params![self.id,ts,self.active,target]).map_err(db)?;
+        audit.append(strategy_configured_event(next.as_ref(), ts));
+        self.strategy = next;
+        self.active = target.into();
+        self.save(l)
+    }
+
+    pub fn settle(
+        &mut self,
+        ev: &MarketEvent,
+        peer: &PaperFillBroker,
+        used: &mut Decimal,
+        l: &PaperLedger,
+        audit: &mut MemoryAuditLog,
+    ) -> Result<bool, String> {
+        let fills = self.broker.on_portfolio_event(ev, peer, used);
+        for fill in &fills {
+            tracing::info!(trace_id=%uuid::Uuid::new_v4(),account=self.id,fill_id=%fill.fill_id,"paper fill");
+            if !l.record_fill_idempotent(self.id, fill, audit).map_err(db)? {
+                return Err(format!("unexpected duplicate paper fill for {}", self.id));
+            }
+            self.strategy.on_fill(
+                &Symbol::parse(&fill.symbol).map_err(db)?,
+                fill.side,
+                fill.price,
+                self.broker.position_qty(&fill.symbol),
+            );
+        }
+        if drain(l, &self.broker, self.strategy.as_mut())? || !fills.is_empty() {
+            self.save(l)?;
+        }
+        Ok(!fills.is_empty())
+    }
+}
+
+impl Pair {
+    pub fn gross(&self, m: &Market, fx: &GbpFxRates) -> Decimal {
+        process_open_exposure_gbp(
+            &[&self.slots[0].broker, &self.slots[1].broker],
+            &m.prices,
+            fx,
+        )
+    }
+    pub fn report(&self) -> bool {
+        self.enabled
+            || self.final_mark
+            || self.name == "control"
+            || self.slots.iter().any(|s| {
+                s.strategy
+                    .symbol_states()
+                    .iter()
+                    .any(|(_, st)| st.entry_price.is_some())
+            })
+    }
+}
+
+pub(super) fn record_decision(l: &PaperLedger, record: &AgentDecisionRecord) -> Result<(), String> {
+    l.conn
+        .execute(
+            "INSERT INTO context_decisions(decided_at,expires_at,evidence) VALUES(?1,?2,?3)",
+            params![
+                record.timestamp_utc,
+                record.expires_at_utc.to_rfc3339(),
+                serde_json::to_string(record).map_err(db)?
+            ],
+        )
+        .map_err(db)?;
+    Ok(())
+}
+
+pub(super) fn targets(
+    decision: &AgentDecisionRecord,
+    name: &str,
+    now: UtcTimestamp,
+) -> [String; 2] {
+    decision.effective(name, now).map_or_else(
+        || ["paused".into(), "paused".into()],
+        |r| [r.slot_a.clone(), r.slot_b.clone()],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn recover_pairs(
+    cfg: &DaemonConfig,
+    l: &PaperLedger,
+    adapter: &dyn MarketDataAdapter,
+    fx: &GbpFxRates,
+    fees: &crate::paper_broker::VenueFeeSchedule,
+    limits: crate::risk::RiskLimits,
+    controls: DailyControlsConfig,
+    m: &mut Market,
+    initial: Decimal,
+    meta: bool,
+) -> Result<(Vec<Pair>, KillSwitch), String> {
+    use rusqlite::OptionalExtension;
+    prepare(l)?;
+    let today = Utc::now().date_naive();
+    let tx = l.transaction().map_err(db)?;
+    let preferences = l.load_account_strategies().map_err(db)?;
+    let rec = l.recover().map_err(db)?;
+    for (acct, sym, qty) in &rec.positions {
+        if !qty.is_zero() && !cfg.symbols.iter().any(|s| s.as_str() == sym) {
+            return Err(format!(
+                "missing subscription for open position {acct} {sym}"
+            ));
+        }
+    }
+    for sym in &cfg.symbols {
+        let mark: Option<String> = l
+            .conn
+            .query_row(
+                "SELECT price FROM paper_marks WHERE symbol=?1",
+                [sym.as_str()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db)?;
+        if let Some(value) = mark {
+            m.prices
+                .insert(sym.to_string(), Decimal::from_str(&value).map_err(db)?);
+        }
+    }
+    let mut pairs = Vec::new();
+    for (name, ids) in PAIRS {
+        let mut slots = Vec::new();
+        let budget = Arc::new(SharedOrderBudget::new());
+        for (index, id) in ids.into_iter().enumerate() {
+            l.ensure_account(id, initial).map_err(db)?;
+            let ctrl = PAIRS[0].1[index];
+            let requested = if matches!(name, "control" | "meta") {
+                match preferences.get(ctrl) {
+                    Some(raw) => normalize_strategy_id(raw).ok_or("unknown configured strategy")?,
+                    None => default_strategy_for_account(ctrl),
+                }
+            } else {
+                "paused"
+            };
+            if name == "control" {
+                l.set_account_strategy(id, requested).map_err(db)?;
+            }
+            let mut risk = RiskManager::new(limits, controls, today);
+            l.load_risk_state(id, &mut risk).map_err(db)?;
+            let saved:Option<(String,i64,u32,String)>=l.conn.query_row("SELECT owner,minute,minute_orders,trailing_json FROM execution_checkpoint WHERE account_id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(db)?;
+            let mut active = requested;
+            let mut stops = HashMap::<Symbol, Decimal>::new();
+            if let Some((owner, minute, count, raw)) = saved {
+                active = normalize_strategy_id(&owner).ok_or("unknown strategy owner")?;
+                risk.last_order_minute = minute;
+                risk.orders_this_minute = count;
+                stops = serde_json::from_str(&raw).map_err(db)?;
+            } else if name != "control" && name != "meta" {
+                active = "paused";
+            }
+            budget.seed(risk.current_utc_date, risk.orders_today);
+            budget.restore_minute(
+                risk.current_utc_date,
+                risk.last_order_minute,
+                risk.orders_this_minute,
+            );
+            risk.attach_shared_order_budget(budget.clone());
+            let broker = Arc::new(PaperFillBroker::new_for_account(
+                id,
+                &cfg.venue,
+                initial,
+                fees.clone(),
+            ));
+            broker.set_gbp_fx_rates(fx.clone());
+            for sym in &cfg.symbols {
+                broker.register_instrument(adapter.default_instrument_meta(sym).map_err(db)?);
+            }
+            let cash = rec
+                .accounts
+                .iter()
+                .find(|(k, _)| k == id)
+                .map_or(initial, |(_, c)| *c);
+            let positions = rec
+                .positions
+                .iter()
+                .filter(|(k, _, _)| k == id)
+                .map(|(_, s, q)| (s.clone(), *q))
+                .collect();
+            let orders = rec
+                .open_orders
+                .iter()
+                .filter(|o| o.account_id == id)
+                .cloned()
+                .collect();
+            broker.rehydrate(cash, positions, orders, rec.next_seq);
+            let mut strategy = build_strategy(active, fx.clone())?;
+            let open = broker.open_orders().map_err(db)?;
+            if open
+                .iter()
+                .any(|o| !cfg.symbols.iter().any(|sym| sym.as_str() == o.symbol))
+            {
+                return Err(format!("missing subscription for working order in {id}"));
+            }
+            for order in &open {
+                let symbol = Symbol::parse(&order.symbol).map_err(db)?;
+                fx.rate(&symbol).ok_or("missing FX for recovered order")?;
+            }
+            let mut states: HashMap<_, _> = l
+                .load_strategy_states(id)
+                .map_err(db)?
+                .into_iter()
+                .collect();
+            for sym in &cfg.symbols {
+                let state = states.entry(sym.clone()).or_default();
+                let qty = broker.position_qty(sym.as_str());
+                if qty > Decimal::ZERO {
+                    fx.rate(sym).ok_or("missing FX for recovered position")?;
+                    if state.entry_price.is_none() {
+                        let avg:String=l.conn.query_row("SELECT avg_entry_price FROM paper_positions WHERE account_id=?1 AND symbol=?2",params![id,sym.as_str()],|r|r.get(0)).map_err(db)?;
+                        state.entry_price = Some(Decimal::from_str(&avg).map_err(db)?);
+                    }
+                    let entry = state
+                        .entry_price
+                        .filter(|p| *p > Decimal::ZERO)
+                        .ok_or("invalid entry mark")?;
+                    m.prices.entry(sym.to_string()).or_insert(entry);
+                    if let Some(stop) = stops.get(sym) {
+                        strategy.restore_trailing_stop(sym.clone(), *stop);
+                    }
+                } else if qty == Decimal::ZERO {
+                    *state = Default::default();
+                } else {
+                    return Err("negative paper position".into());
+                }
+                state.pending_entry = open
+                    .iter()
+                    .any(|o| o.symbol == sym.as_str() && o.side == Side::Buy);
+                state.pending_exit = open
+                    .iter()
+                    .any(|o| o.symbol == sym.as_str() && o.side == Side::Sell);
+            }
+            strategy.rehydrate_symbol_states(states.into_iter().collect());
+            strategy.seed_seq(rec.next_seq);
+            let local = if name != "control"
+                && (risk.manual_or_error_halted
+                    || (risk.current_utc_date == today && risk.daily_loss_halted))
+            {
+                KillSwitch::engage("restored shadow halt").map_err(db)?
+            } else {
+                KillSwitch::clear("paper comparison").map_err(db)?
+            };
+            let prior = l.load_daily_stats(id, 1).map_err(db)?;
+            let coverage =
+                prior
+                    .last()
+                    .filter(|d| d.utc_date == today)
+                    .map_or_else(Coverage::default, |d| Coverage {
+                        active: chrono::Duration::seconds(d.uptime_seconds.min(86400) as i64),
+                        stale: chrono::Duration::seconds(d.stale_feed_seconds.min(86400) as i64),
+                    });
+            if cfg.ws_url_override.is_none() {
+                broker.expire_entries(Utc::now());
+            }
+            let mut slot = Slot {
+                coverage,
+                id,
+                active: active.into(),
+                requested: requested.into(),
+                strategy,
+                broker,
+                risk,
+                local,
+                generation: 0,
+            };
+            drain(l, &slot.broker, slot.strategy.as_mut())?;
+            if rec.kill_switch.is_engaged()
+                || active != requested
+                || active == "paused"
+                || !matches!(name, "control" | "meta")
+                || (name == "meta" && !meta)
+            {
+                slot.cancel_entries(l)?;
+            }
+            slot.risk.on_utc_date(today, slot.equity(m, fx));
+            slot.save(l)?;
+            slots.push(slot);
+        }
+        pairs.push(Pair {
+            name,
+            slots,
+            final_mark: false,
+            enabled: name == "control" || (name == "meta" && meta),
+        });
+    }
+    tx.commit().map_err(db)?;
+    Ok((pairs, rec.kill_switch))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn midnight_preserves_fractional_seconds_and_disabled_time_is_excluded() {
+        let midnight = "2026-12-15T00:00:00Z".parse::<UtcTimestamp>().unwrap();
+        let end = midnight + chrono::Duration::days(1);
+        let mut stats = Coverage::default();
+        let first = midnight + chrono::Duration::milliseconds(800);
+        stats.accrue(midnight, first, true, true);
+        stats.accrue(first, end, true, false);
+        assert_eq!(stats.active.num_seconds(), 86400);
+        let late = end - chrono::Duration::seconds(60);
+        let mut shadow = Coverage::default();
+        shadow.accrue(midnight, late, false, false);
+        shadow.accrue(late, end, true, true);
+        assert_eq!(shadow.active.num_seconds(), 60);
+        assert_eq!(shadow.stale.num_seconds(), 60);
+    }
+
+    #[test]
+    fn model_requires_a_fresh_response_to_inherit_an_earlier_layer() {
+        let now = Utc::now();
+        let expiry = now + chrono::Duration::seconds(55);
+        let mut record = AgentDecisionRecord::default();
+        for cohort in ["regime", "news", "macro", "local_model"] {
+            record
+                .recommendations
+                .push(crate::agent_brain::ShadowRecommendation {
+                    cohort: cohort.into(),
+                    slot_a: "a".into(),
+                    slot_b: "b".into(),
+                    enabled: cohort == "regime",
+                    decided_at_utc: now,
+                    expires_at_utc: expiry,
+                    reason: String::new(),
+                    provenance: vec![],
+                });
+        }
+        assert_eq!(targets(&record, "news", now), ["a", "b"]);
+        assert_eq!(targets(&record, "local_model", now), ["paused", "paused"]);
+        record.local_model.mode = "local".into();
+        record.local_model.completed_at_utc = Some(now);
+        record.local_model.expires_at_utc = Some(now + chrono::Duration::seconds(20));
+        assert_eq!(targets(&record, "local_model", now), ["a", "b"]);
+        assert_eq!(
+            targets(&record, "local_model", now + chrono::Duration::seconds(21)),
+            ["paused", "paused"]
+        );
+    }
+}

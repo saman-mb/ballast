@@ -210,6 +210,7 @@ pub fn meta_filter_request_payload(
 }
 
 struct RequestOutcome {
+    usage: Option<TokenUsage>,
     reachable: bool,
     latency_ms: u64,
     result: Result<MetaFilterEvaluation, String>,
@@ -309,11 +310,20 @@ impl OpenAiMetaFilterClient {
         }
     }
 
+    pub(crate) async fn metered_request(
+        &self,
+        snapshot: &FeatureSnapshotV1,
+    ) -> (Option<TokenUsage>, Result<MetaFilterEvaluation, String>) {
+        let outcome = self.request_once(snapshot).await;
+        (outcome.usage, outcome.result)
+    }
+
     async fn request_once(&self, snapshot: &FeatureSnapshotV1) -> RequestOutcome {
         let payload = match meta_filter_request_payload(&self.config, snapshot) {
             Ok(payload) => payload,
             Err(err) => {
                 return RequestOutcome {
+                    usage: None,
                     reachable: false,
                     latency_ms: 0,
                     result: Err(err),
@@ -336,6 +346,7 @@ impl OpenAiMetaFilterClient {
             Ok(resp) => resp,
             Err(err) => {
                 return RequestOutcome {
+                    usage: None,
                     reachable: false,
                     latency_ms: elapsed_ms(started),
                     result: Err(format!("agent request failed: {err}")),
@@ -345,18 +356,20 @@ impl OpenAiMetaFilterClient {
         let latency_ms = elapsed_ms(started);
         if !resp.status().is_success() {
             return RequestOutcome {
+                usage: None,
                 reachable: true,
                 latency_ms,
                 result: Err(format!("agent HTTP {}", resp.status())),
             };
         }
-        let text = match resp.text().await {
-            Ok(text) => text,
-            Err(err) => {
+        let text = match bounded_text(resp, 128 * 1024).await {
+            Some(text) => text,
+            None => {
                 return RequestOutcome {
+                    usage: None,
                     reachable: true,
                     latency_ms,
-                    result: Err(format!("invalid json: {err}")),
+                    result: Err("invalid or oversized model response".into()),
                 };
             }
         };
@@ -364,6 +377,7 @@ impl OpenAiMetaFilterClient {
             Ok(body) => body,
             Err(err) => {
                 return RequestOutcome {
+                    usage: None,
                     reachable: true,
                     latency_ms,
                     result: Err(format!("invalid json: {err}")),
@@ -376,6 +390,7 @@ impl OpenAiMetaFilterClient {
         };
         let Some(content) = body["choices"][0]["message"]["content"].as_str() else {
             return RequestOutcome {
+                usage: Some(usage),
                 reachable: true,
                 latency_ms,
                 result: Err("missing choices[0].message.content".to_owned()),
@@ -385,6 +400,7 @@ impl OpenAiMetaFilterClient {
             Ok(parsed) => parsed,
             Err(err) => {
                 return RequestOutcome {
+                    usage: Some(usage),
                     reachable: true,
                     latency_ms,
                     result: Err(format!("invalid MetaFilterResponseV1: {err}")),
@@ -393,12 +409,14 @@ impl OpenAiMetaFilterClient {
         };
         if let Err(err) = parsed.validated_multiplier() {
             return RequestOutcome {
+                usage: Some(usage),
                 reachable: true,
                 latency_ms,
                 result: Err(err),
             };
         }
         RequestOutcome {
+            usage: Some(usage),
             reachable: true,
             latency_ms,
             result: Ok(MetaFilterEvaluation {
@@ -929,4 +947,23 @@ pub fn read_spool_signals(spool_dir: &Path) -> Result<Vec<Signal>, String> {
         }
     }
     Ok(out)
+}
+
+/// Bound the actual body even when Content-Length is absent or incorrect.
+pub(crate) async fn bounded_text(mut response: reqwest::Response, limit: usize) -> Option<String> {
+    if !response.status().is_success()
+        || response
+            .content_length()
+            .is_some_and(|len| len > limit as u64)
+    {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if chunk.len() > limit - bytes.len() {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    String::from_utf8(bytes).ok()
 }

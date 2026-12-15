@@ -1,6 +1,10 @@
 //! View state for the operator shell.
 
-use crate::health::{HealthReport, HealthStatus};
+use crate::chart::ChartIndicators;
+use crate::health::{
+    ActiveStrategyView, AgentBrainView, HealthReport, HealthStatus, MarketTelemetryView,
+    StrategySpecView, TelemetryCandleView, TelemetryReport,
+};
 use crate::ledger::{
     AccountView, AuditEntry, DailyStatView, EquitySnapshotView, FillView, LedgerSnapshot,
     OrderView, PositionView, RecentOrderView,
@@ -45,6 +49,55 @@ pub struct PollOutcome {
     pub health: Result<HealthReport, String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ChartTimeframe {
+    M1,
+    M5,
+    M15,
+    H1,
+    H4,
+    D1,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveView {
+    Dashboard,
+    FullscreenChart,
+    StrategyLibrary,
+    AgentBrain,
+}
+
+impl ChartTimeframe {
+    #[must_use]
+    pub const fn all() -> [Self; 6] {
+        [Self::M1, Self::M5, Self::M15, Self::H1, Self::H4, Self::D1]
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::M1 => "1m",
+            Self::M5 => "5m",
+            Self::M15 => "15m",
+            Self::H1 => "1h",
+            Self::H4 => "4h",
+            Self::D1 => "1d",
+        }
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::M1 => Self::M5,
+            Self::M5 => Self::H1,
+            Self::H1 => Self::M15,
+            Self::M15 => Self::H4,
+            Self::H4 => Self::D1,
+            Self::D1 => Self::M1,
+        }
+    }
+}
+
 /// Everything the shell renders. Initial state is fail-safe: mode paper and
 /// the kill switch engaged until the ledger or health endpoint says otherwise.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,12 +130,27 @@ pub struct ViewState {
     pub operator: OperatorUi,
     pub health_ledger_mismatch: Option<String>,
     pub viewport: (u16, u16),
+    pub telemetry: Option<TelemetryReport>,
+    pub selected_symbol_idx: usize,
+    pub chart_timeframe: ChartTimeframe,
+    pub active_view: ActiveView,
+    pub selected_strategy_idx: usize,
+    pub chart_indicators: ChartIndicators,
+    pub chart_zoom_bars: usize,
+    pub chart_cursor_col: Option<usize>,
+    pub cached_candles: BTreeMap<(String, ChartTimeframe), Vec<TelemetryCandleView>>,
+    pub selected_decision_idx: usize,
+    pub news_scroll: usize,
 }
 
 impl Default for ViewState {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn control(id: &str) -> bool {
+    matches!(id, "strategy_a" | "strategy_b")
 }
 
 impl ViewState {
@@ -117,7 +185,221 @@ impl ViewState {
             operator: OperatorUi::new(),
             health_ledger_mismatch: None,
             viewport: (0, 0),
+            telemetry: None,
+            selected_symbol_idx: 0,
+            chart_timeframe: ChartTimeframe::M5,
+            active_view: ActiveView::Dashboard,
+            selected_strategy_idx: 0,
+            chart_indicators: ChartIndicators::default(),
+            chart_zoom_bars: 80,
+            chart_cursor_col: None,
+            cached_candles: BTreeMap::new(),
+            selected_decision_idx: 0,
+            news_scroll: 0,
         }
+    }
+
+    pub fn apply_telemetry(&mut self, telemetry: Option<TelemetryReport>) {
+        if let Some(t) = telemetry {
+            if !t.markets.is_empty() && self.selected_symbol_idx >= t.markets.len() {
+                self.selected_symbol_idx = 0;
+            }
+            self.telemetry = Some(t);
+        }
+    }
+
+    pub fn cycle_symbol(&mut self, forward: bool) {
+        let len = self.telemetry.as_ref().map_or(0, |t| t.markets.len());
+        if len == 0 {
+            self.selected_symbol_idx = 0;
+            return;
+        }
+        if forward {
+            self.selected_symbol_idx = (self.selected_symbol_idx + 1) % len;
+        } else {
+            self.selected_symbol_idx = (self.selected_symbol_idx + len - 1) % len;
+        }
+    }
+
+    pub fn toggle_timeframe(&mut self) {
+        self.chart_timeframe = self.chart_timeframe.next();
+        self.chart_cursor_col = None;
+    }
+
+    pub fn set_timeframe(&mut self, tf: ChartTimeframe) {
+        self.chart_timeframe = tf;
+        self.chart_cursor_col = None;
+    }
+
+    pub fn apply_candles(
+        &mut self,
+        symbol: String,
+        tf: ChartTimeframe,
+        candles: Vec<TelemetryCandleView>,
+    ) {
+        if !candles.is_empty() {
+            self.cached_candles.insert((symbol, tf), candles);
+        }
+    }
+
+    #[must_use]
+    pub fn active_candles(&self) -> Vec<TelemetryCandleView> {
+        let Some(market) = self.selected_market() else {
+            return Vec::new();
+        };
+        if let Some(cached) = self
+            .cached_candles
+            .get(&(market.symbol.clone(), self.chart_timeframe))
+        {
+            if !cached.is_empty() {
+                return cached.clone();
+            }
+        }
+        match self.chart_timeframe {
+            ChartTimeframe::M5 => market.candles_m5.clone(),
+            ChartTimeframe::H1 => market.candles_h1.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn zoom_chart(&mut self, delta: isize) {
+        let next = (self.chart_zoom_bars as isize + delta).clamp(20, 120);
+        self.chart_zoom_bars = next as usize;
+        self.chart_cursor_col = None;
+    }
+
+    pub fn move_chart_cursor(&mut self, delta: isize, visible_count: usize, start_col: usize) {
+        if visible_count == 0 {
+            self.chart_cursor_col = None;
+            return;
+        }
+        let max_col = start_col + visible_count - 1;
+        let cur = self.chart_cursor_col.unwrap_or(max_col);
+        let next = (cur as isize + delta).clamp(start_col as isize, max_col as isize) as usize;
+        self.chart_cursor_col = Some(next);
+    }
+
+    #[must_use]
+    pub fn agent_brain(&self) -> Option<&AgentBrainView> {
+        self.telemetry.as_ref()?.agent_brain.as_ref()
+    }
+
+    pub fn cycle_decision(&mut self, forward: bool) {
+        let len = self.agent_brain().map_or(0, |b| b.recent_decisions.len());
+        if len == 0 {
+            self.selected_decision_idx = 0;
+            return;
+        }
+        if forward {
+            self.selected_decision_idx = (self.selected_decision_idx + 1) % len;
+        } else {
+            self.selected_decision_idx = (self.selected_decision_idx + len - 1) % len;
+        }
+    }
+
+    pub fn scroll_news(&mut self, delta: isize) {
+        let total = self.agent_brain().map_or(0, |b| b.headlines.len());
+        let max_scroll = total.saturating_sub(1);
+        let next = (self.news_scroll as isize + delta).clamp(0, max_scroll as isize) as usize;
+        self.news_scroll = next;
+    }
+
+    #[must_use]
+    pub fn selected_market(&self) -> Option<&MarketTelemetryView> {
+        let t = self.telemetry.as_ref()?;
+        t.markets
+            .get(self.selected_symbol_idx)
+            .or_else(|| t.markets.first())
+    }
+
+    pub fn toggle_strategy_library(&mut self) {
+        self.active_view = match self.active_view {
+            ActiveView::StrategyLibrary => ActiveView::Dashboard,
+            _ => ActiveView::StrategyLibrary,
+        };
+    }
+
+    pub fn close_strategy_library(&mut self) {
+        self.active_view = ActiveView::Dashboard;
+    }
+
+    #[must_use]
+    pub fn strategy_library(&self) -> Vec<StrategySpecView> {
+        if let Some(t) = &self.telemetry {
+            if !t.strategy_library.is_empty() {
+                return t.strategy_library.clone();
+            }
+        }
+        fallback_strategy_library()
+    }
+
+    #[must_use]
+    pub fn active_strategies(&self) -> Vec<ActiveStrategyView> {
+        if let Some(t) = &self.telemetry {
+            if !t.active_strategies.is_empty() {
+                return t.active_strategies.clone();
+            }
+        }
+        let lib = self.strategy_library();
+        ["strategy_a", "strategy_b"]
+            .into_iter()
+            .map(|acct| {
+                let raw_id = self
+                    .accounts
+                    .iter()
+                    .find(|a| a.account_id == acct)
+                    .map(|a| a.strategy_id.as_str())
+                    .unwrap_or(acct);
+                let canon = normalize_strategy_id(raw_id);
+                let spec = lib.iter().find(|s| s.id == canon);
+                ActiveStrategyView {
+                    account_id: acct.to_owned(),
+                    strategy_id: canon.to_owned(),
+                    name: spec.map_or_else(|| canon.to_owned(), |s| s.name.clone()),
+                    timeframe: spec.map_or_else(|| "-".to_owned(), |s| s.timeframe.clone()),
+                    regime_requirement: spec
+                        .map_or_else(|| "-".to_owned(), |s| s.regime_requirement.clone()),
+                    tagline: spec.map_or_else(String::new, |s| s.tagline.clone()),
+                    parameters: spec.map_or_else(String::new, |s| s.parameters_summary.clone()),
+                }
+            })
+            .collect()
+    }
+
+    pub fn cycle_strategy(&mut self, forward: bool) {
+        let len = self.strategy_library().len();
+        if len == 0 {
+            self.selected_strategy_idx = 0;
+            return;
+        }
+        if forward {
+            self.selected_strategy_idx = (self.selected_strategy_idx + 1) % len;
+        } else {
+            self.selected_strategy_idx = (self.selected_strategy_idx + len - 1) % len;
+        }
+    }
+
+    #[must_use]
+    pub fn selected_strategy(&self) -> Option<StrategySpecView> {
+        let lib = self.strategy_library();
+        lib.get(self.selected_strategy_idx)
+            .cloned()
+            .or_else(|| lib.into_iter().next())
+    }
+
+    #[must_use]
+    pub fn slots_for_strategy(&self, strategy_id: &str) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        for active in self.active_strategies() {
+            if active.strategy_id == strategy_id {
+                if active.account_id == "strategy_a" {
+                    out.push("A");
+                } else if active.account_id == "strategy_b" {
+                    out.push("B");
+                }
+            }
+        }
+        out
     }
 
     /// Apply one poll result, keeping ledger facts authoritative for the kill
@@ -263,7 +545,11 @@ impl ViewState {
     #[must_use]
     pub fn accounts_in_scope(&self) -> Vec<&AccountView> {
         match &self.selected_account {
-            None => self.accounts.iter().collect(),
+            None => self
+                .accounts
+                .iter()
+                .filter(|a| control(&a.account_id))
+                .collect(),
             Some(id) => self
                 .accounts
                 .iter()
@@ -277,7 +563,7 @@ impl ViewState {
         self.positions
             .iter()
             .filter(|p| match &self.selected_account {
-                None => true,
+                None => control(&p.account_id),
                 Some(id) => &p.account_id == id,
             })
             .filter(|p| match Decimal::from_str(&p.quantity) {
@@ -292,7 +578,7 @@ impl ViewState {
         self.working_orders
             .iter()
             .filter(|o| match &self.selected_account {
-                None => true,
+                None => control(&o.account_id),
                 Some(id) => &o.account_id == id,
             })
             .collect()
@@ -303,7 +589,7 @@ impl ViewState {
         self.recent_fills
             .iter()
             .filter(|f| match &self.selected_account {
-                None => true,
+                None => f.account_id.as_deref().is_some_and(control),
                 Some(id) => f.account_id.as_deref() == Some(id.as_str()),
             })
             .collect()
@@ -312,7 +598,13 @@ impl ViewState {
     #[must_use]
     pub fn fills_in_scope_count(&self) -> usize {
         match &self.selected_account {
-            None => self.fills,
+            None if self.accounts.iter().all(|a| control(&a.account_id)) => self.fills,
+            None => self
+                .fill_counts_by_account
+                .iter()
+                .filter(|(id, _)| control(id))
+                .map(|(_, count)| *count)
+                .sum(),
             Some(id) => self.fill_counts_by_account.get(id).copied().unwrap_or(0),
         }
     }
@@ -322,7 +614,7 @@ impl ViewState {
         self.recent_orders
             .iter()
             .filter(|o| match &self.selected_account {
-                None => true,
+                None => o.account_id.as_deref().is_some_and(control),
                 Some(id) => o.account_id.as_deref() == Some(id.as_str()),
             })
             .collect()
@@ -341,6 +633,90 @@ impl ViewState {
             })
             .collect()
     }
+}
+
+fn normalize_strategy_id(raw: &str) -> &str {
+    match raw.trim() {
+        "trend_breakout" | "strategy_a" | "strategy_a_trend_breakout" => "trend_breakout",
+        "range_mean_reversion" | "strategy_b" | "strategy_b_range_mean_reversion" => {
+            "range_mean_reversion"
+        }
+        "ema_momentum" => "ema_momentum",
+        "volatility_squeeze" => "volatility_squeeze",
+        "paused" | "off" | "none" => "paused",
+        other => other,
+    }
+}
+
+#[must_use]
+pub fn fallback_strategy_library() -> Vec<StrategySpecView> {
+    vec![
+        StrategySpecView {
+            id: "trend_breakout".to_owned(),
+            name: "Trend Breakout".to_owned(),
+            tagline: "Rides sustained 1h/4h breakouts when ADX confirms a real trend.".to_owned(),
+            timeframe: "1h / 4h".to_owned(),
+            regime_requirement: "Trend".to_owned(),
+            order_style: "Maker post-only limit at close".to_owned(),
+            how_it_works: "Waits patiently on hourly candles for price to break above its 20-bar or 40-bar Donchian high while ADX >= 25 confirms trend strength. Sizes positions by ATR volatility (1% equity risk, capped at £500).".to_owned(),
+            entry_rules: "Buys when regime is Trend, ADX(14) >= 25, and an H1/H4 candle closes above the prior 20-bar or 40-bar high.".to_owned(),
+            exit_rules: "Market exit on 2x ATR trailing stop, 3% hard stop (also watched intra-bar on ticks), or 24-bar time stop.".to_owned(),
+            warmup_bars: "41 hourly bars".to_owned(),
+            parameters_summary: "fast=20 slow=40 adx>=25 atr_trail=2x max_hold=24".to_owned(),
+        },
+        StrategySpecView {
+            id: "range_mean_reversion".to_owned(),
+            name: "Range Mean Reversion".to_owned(),
+            tagline: "Buys sharp 5m/15m oversold dips inside sideways markets.".to_owned(),
+            timeframe: "5m / 15m".to_owned(),
+            regime_requirement: "Range".to_owned(),
+            order_style: "Maker post-only limit (no taker fallback)".to_owned(),
+            how_it_works: "Designed for calm, sideways markets where extremes snap back toward the average. Looks for stretched downside moves on 5-minute candles and places a passive maker bid expecting a bounce to the middle band.".to_owned(),
+            entry_rules: "Buys when regime is Range, RSI(14) < 30, and price is at/below the lower Bollinger Band (20, 2) or z-score < -2.".to_owned(),
+            exit_rules: "Market exit when price reverts to the Bollinger midline, hits the 2% hard stop (intra-bar), or reaches 18 bars held.".to_owned(),
+            warmup_bars: "20 M5 bars".to_owned(),
+            parameters_summary: "bb=(20,2) rsi(14)<30 z<-2 max_hold=18 [hypothesis]".to_owned(),
+        },
+        StrategySpecView {
+            id: "ema_momentum".to_owned(),
+            name: "EMA Momentum".to_owned(),
+            tagline: "Catches fast 5m/15m trend waves on a 9/21 EMA cross.".to_owned(),
+            timeframe: "5m / 15m".to_owned(),
+            regime_requirement: "Trend".to_owned(),
+            order_style: "Maker post-only limit at close".to_owned(),
+            how_it_works: "More active than 1h Trend Breakout: tracks the 9-bar and 21-bar exponential moving averages on 5-minute candles and enters when short-term momentum crosses above the slower trend without being overbought.".to_owned(),
+            entry_rules: "Buys when regime is Trend, EMA(9) crosses above EMA(21), and RSI(14) is between 50 and 70.".to_owned(),
+            exit_rules: "Market exit on 2x ATR trailing stop, 2% hard stop (intra-bar), bearish EMA(9) < EMA(21) cross, or 18 bars held.".to_owned(),
+            warmup_bars: "22 M5 bars".to_owned(),
+            parameters_summary: "ema=(9,21) rsi=(50..70) atr_trail=2x hard_stop=2% max_hold=18".to_owned(),
+        },
+        StrategySpecView {
+            id: "volatility_squeeze".to_owned(),
+            name: "Volatility Squeeze".to_owned(),
+            tagline: "Buys explosive breakouts right after quiet Bollinger compression.".to_owned(),
+            timeframe: "5m / 15m".to_owned(),
+            regime_requirement: "Trend or Range".to_owned(),
+            order_style: "Maker post-only limit at close".to_owned(),
+            how_it_works: "Spots periods when Bollinger Bands pinch tight (bandwidth <= 1.2%), signaling coiling energy, then enters when a candle expands and closes cleanly above the upper band with bullish RSI.".to_owned(),
+            entry_rules: "Buys in Trend or Range when prior Bollinger bandwidth <= 1.2%, close > upper band, and RSI(14) >= 55.".to_owned(),
+            exit_rules: "Market exit on 2x ATR trailing stop, 2.5% hard stop (intra-bar), close below Bollinger midline, or 20 bars held.".to_owned(),
+            warmup_bars: "21 M5 bars".to_owned(),
+            parameters_summary: "bb=(20,2) bw<=0.012 rsi>=55 atr_trail=2x hard_stop=2.5% max_hold=20".to_owned(),
+        },
+        StrategySpecView {
+            id: "paused".to_owned(),
+            name: "Paused (Off)".to_owned(),
+            tagline: "Stops new entries on this slot while keeping protective stops active.".to_owned(),
+            timeframe: "All".to_owned(),
+            regime_requirement: "None (idle)".to_owned(),
+            order_style: "No new entries".to_owned(),
+            how_it_works: "Parks the account slot safely in cash. No new buy orders will be emitted, while any existing open position keeps a 3% protective hard stop and remains manageable by the kill switch.".to_owned(),
+            entry_rules: "Never opens new positions.".to_owned(),
+            exit_rules: "Market exit if an inherited open position breaches a 3% hard stop.".to_owned(),
+            warmup_bars: "0 bars".to_owned(),
+            parameters_summary: "entries=off protective_hard_stop=3%".to_owned(),
+        },
+    ]
 }
 
 #[cfg(test)]
@@ -560,6 +936,7 @@ mod tests {
             .into_iter()
             .collect(),
             feed_latency_ms: Some(42),
+            telemetry: false,
         };
         state.apply_health(&Ok(report));
         let regimes = state.effective_regimes();
