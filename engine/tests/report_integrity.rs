@@ -473,3 +473,21 @@ fn entry_only_day_is_active_and_no_losing_trades_means_undefined_profit_factor()
     assert_eq!(report["green_days_active_pct"], "100");
     assert!(report["profit_factor"].is_null());
 }
+
+#[test]
+fn nominal_uptime_cannot_hide_missing_model_evidence() {
+    use ballast_engine::report::{DailyRecord, DayAccounting, ModelCoverage};
+    let mut row = DailyRecord {
+        day: day(0),
+        starting_equity_gbp: 100.into(),
+        ending_equity_gbp: 100.into(),
+        peak_equity_gbp: 100.into(),
+        accounting: Some(DayAccounting::default()),
+    };
+    let today = row.day.utc_date.succ_opt().unwrap();
+    assert!(!row.partial(today));
+    for (usable, total, partial) in [(0, 0, true), (1, 1400, true), (1200, 1400, false)] {
+        row.accounting.as_mut().unwrap().model = Some(ModelCoverage { usable, total });
+        assert_eq!(row.partial(today), partial);
+    }
+}

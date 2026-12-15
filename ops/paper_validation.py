@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -100,6 +101,8 @@ local_providers:
                     due=(start + dt.timedelta(seconds=args.seconds)).isoformat())
         (folder / "trial.json").write_text(json.dumps(info, indent=2))
         seen_quotes = seen_model = False
+        samples = usable = 0
+        previous = None
         last = clock
         with (folder / "samples.jsonl").open("w") as output:
             while True:
@@ -111,7 +114,15 @@ local_providers:
                 telemetry = fetch(port, "telemetry")
                 brain = telemetry.get("agent_brain") or {}
                 local = brain.get("local_model") or {}
-                seen_model |= local.get("mode") == "local" and not local.get("error")
+                valid = local.get("mode") == "local" and not local.get("error")
+                seen_model |= valid
+                if elapsed >= 120:
+                    samples += 1
+                    usable += int(valid)
+                    current = telemetry.get("updated_at_utc")
+                    if not brain.get("auto_steer_enabled") or not current or (current == previous and now - last > 5):
+                        errors.append([round(elapsed), "no shadow telemetry progress"])
+                    previous = current
                 seen_quotes |= len(telemetry.get("markets", [])) == 2 and all(
                     m.get("bid") and m.get("ask") for m in telemetry["markets"])
                 if health.get("mode") != "paper":
@@ -137,17 +148,30 @@ local_providers:
             subprocess.run(command("weekly-report"), check=True, stdout=output, **options)
         if not seen_quotes or not info["decisions"] or (model and not seen_model):
             errors.append("missing quote, decision or model evidence")
+        if elapsed >= 86400:
+            if samples < 1400 or info["decisions"] < 1200:
+                errors.append("incomplete daily coverage")
+            if model and usable * 5 < samples * 4:
+                errors.append("insufficient local model observations")
         info.update(issues=errors, elapsed_seconds=elapsed, quotes_seen=seen_quotes, model_seen=seen_model,
+                    samples=samples, usable_model_samples=usable,
                     passed_24h=not errors and elapsed >= 86400)
         (folder / "result.json").write_text(json.dumps(info, indent=2))
         print(json.dumps(info), flush=True)
         return int(bool(errors))
     finally:
-        finish(daemon)
-        finish(model)
+        try:
+            finish(daemon)
+        finally:
+            finish(model)
+
+
+def stop(signum, frame):
+    raise SystemExit(128 + signum)
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, stop)
     parser = argparse.ArgumentParser()
     parser.add_argument("--adapter", type=Path)
     parser.add_argument("--seconds", type=int, default=86400)

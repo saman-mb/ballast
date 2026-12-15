@@ -76,6 +76,7 @@ pub(super) fn prepare(l: &PaperLedger) -> Result<(), String> {
       minute_orders INTEGER NOT NULL, trailing_json TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS context_decisions(
       id INTEGER PRIMARY KEY, decided_at TEXT NOT NULL, expires_at TEXT NOT NULL, evidence TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS context_by_time ON context_decisions(decided_at);
       CREATE TABLE IF NOT EXISTS strategy_changes(
       id INTEGER PRIMARY KEY, account_id TEXT NOT NULL, changed_at TEXT NOT NULL, previous TEXT NOT NULL, active TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS paper_marks(symbol TEXT PRIMARY KEY, price TEXT NOT NULL);").map_err(db)

@@ -46,6 +46,8 @@ pub struct Week {
     pub missing_days: Vec<NaiveDate>,
     pub legacy_days: Vec<NaiveDate>,
     pub partial_days: Vec<NaiveDate>,
+    pub model_observations: u64,
+    pub usable_model_observations: u64,
     pub discontinuous_days: Vec<NaiveDate>,
     pub max_drawdown_bps: i64,
     pub max_intraday_drawdown_bps: Option<i64>,
@@ -252,6 +254,14 @@ fn week_between(
         };
         if rows.iter().any(|r| r.legacy()) {
             week.legacy_days.push(date);
+        }
+        // Both model slots share the same classifier. Count it once.
+        if let Some(model) = rows
+            .iter()
+            .find_map(|r| r.accounting.as_ref()?.model.as_ref())
+        {
+            week.model_observations += model.total;
+            week.usable_model_observations += model.usable;
         }
         if rows.iter().any(|r| r.partial(today)) {
             week.partial_days.push(date);

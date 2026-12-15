@@ -435,6 +435,22 @@ fn flush_day_stats(
     starting_equity: Decimal,
 ) -> Result<(), String> {
     let tx = l.transaction().map_err(|e| e.to_string())?;
+    let model = if accounts.iter().any(|s| s.id == "local_model_a") {
+        let next = day.succ_opt().ok_or("date overflow")?;
+        let counts = l.conn.query_row(
+            "SELECT COUNT(*),COUNT(CASE WHEN json_extract(evidence,'$.local_model.mode')='local'
+                AND json_extract(evidence,'$.local_model.error') IS NULL THEN 1 END)
+             FROM context_decisions WHERE decided_at>=?1 AND decided_at<?2",
+            [day.to_string(), next.to_string()],
+            |r| Ok(crate::report::ModelCoverage {
+                total: u64::from(r.get::<_, u32>(0)?),
+                usable: u64::from(r.get::<_, u32>(1)?),
+            }),
+        ).map_err(db)?;
+        Some(counts)
+    } else {
+        None
+    };
     for slot in accounts {
         let (acct, brk, rm, strat) = (
             slot.id,
@@ -457,7 +473,10 @@ fn flush_day_stats(
         } else {
             starting_equity
         };
-        let accounting = l.day_accounting(acct, day).map_err(|e| e.to_string())?;
+        let mut accounting = l.day_accounting(acct, day).map_err(|e| e.to_string())?;
+        if matches!(acct, "local_model_a" | "local_model_b") {
+            accounting.model = model.clone();
+        }
         let fills = &accounting.totals;
         let net = eq - day_open;
         let day_in = DailyDayInput {

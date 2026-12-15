@@ -25,7 +25,24 @@ pub struct Attribution {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelCoverage {
+    pub total: u64,
+    pub usable: u64,
+}
+
+impl ModelCoverage {
+    pub fn sufficient(&self) -> bool {
+        // A continuously running minute sampler should cover most intervals.
+        self.total >= 1200
+            && self.usable <= self.total
+            && self.usable.saturating_mul(5) >= self.total.saturating_mul(4)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DayAccounting {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelCoverage>,
     pub legacy: bool,
     pub totals: Attribution,
     pub maker_fills: usize,
@@ -46,7 +63,13 @@ pub struct DailyRecord {
 
 impl DailyRecord {
     pub fn partial(&self, today: NaiveDate) -> bool {
-        self.day.utc_date >= today || self.day.uptime_seconds != 86_400
+        self.day.utc_date >= today
+            || self.day.uptime_seconds != 86_400
+            || self
+                .accounting
+                .as_ref()
+                .and_then(|a| a.model.as_ref())
+                .is_some_and(|c| !c.sufficient())
     }
 
     pub fn legacy(&self) -> bool {
