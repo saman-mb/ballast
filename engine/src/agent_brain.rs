@@ -297,7 +297,13 @@ impl AgentBrain {
         };
         let deadline = expires(&combined);
         if let Some(worker) = self.worker.as_mut() {
-            self.model_status = worker.poll(features, now, deadline, monotonic && market_ready);
+            self.model_status = worker.poll(
+                features,
+                now,
+                deadline,
+                monotonic && market_ready,
+                &mut combined,
+            );
         }
         let model_target = match self.model_status.action {
             Action::Constructive => Some(TREND),
@@ -306,7 +312,7 @@ impl AgentBrain {
         };
         if let (Some(model), Some(observed), Some(expiry)) = (
             &self.model_status.model,
-            self.model_status.observed_at_utc,
+            self.model_status.completed_at_utc,
             self.model_status.expires_at_utc,
         ) {
             combined.push(Provenance {
@@ -364,7 +370,12 @@ impl AgentBrain {
             recommended_slot_a: rec_a.into(),
             recommended_slot_b: rec_b.into(),
             action_taken: action,
-            expires_at_utc: deadline,
+            expires_at_utc: recommendations
+                .iter()
+                .filter(|r| r.enabled)
+                .map(|r| r.expires_at_utc)
+                .min()
+                .unwrap_or(deadline),
             recommendations,
             features,
             local_model: self.model_status.clone(),

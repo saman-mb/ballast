@@ -1,12 +1,15 @@
 //! Keyless loopback context classifier. Only aggregate counts reach the model.
 
+use super::Provenance;
 use crate::agent_client::{bounded_text, validate_prompt_no_scaffold_ceilings};
 use crate::config::AgentConfig;
+use chrono::{DateTime, Utc};
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, watch};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -215,6 +218,7 @@ pub struct BenchmarkResult {
     pub model: Option<String>,
     pub samples: usize,
     pub schema_valid: bool,
+    pub calibrated: bool,
     pub latency_ms: Vec<u128>,
     pub actions: Vec<Action>,
     pub error: Option<&'static str>,
@@ -224,56 +228,60 @@ pub struct BenchmarkResult {
 pub async fn benchmark(config: &AgentConfig) -> Vec<BenchmarkResult> {
     let mut reports = Vec::new();
     for provider in config.local_providers.iter().take(4) {
-        let mut report = BenchmarkResult {
-            provider: provider.kind,
-            model: None,
-            samples: 0,
-            schema_valid: false,
-            latency_ms: vec![],
-            actions: vec![],
-            error: None,
-        };
-        let result = async {
-            let http = client(config.timeout_ms)?;
-            for features in [
-                ContextFeatures::default(),
-                ContextFeatures {
-                    disrupted: 3,
-                    bearish: 4,
-                    macro_window: true,
-                    ..Default::default()
-                },
-                ContextFeatures {
-                    trend: 3,
-                    bullish: 4,
-                    fear_greed: Some(61),
-                    ..Default::default()
-                },
-            ] {
-                let model = provider.discover(&http).await?;
-                if report.model.as_ref().is_some_and(|id| *id != model) {
-                    return Err("resident model changed");
-                }
-                report.model = Some(model.clone());
-                report.samples += 1;
-                let start = Instant::now();
-                let reply = provider.infer(&http, &model, &features).await;
-                report.latency_ms.push(start.elapsed().as_millis());
-                report.actions.push(reply?);
-            }
-            Ok(())
-        }
-        .await;
-        report.error = result.err();
-        report.schema_valid = report.error.is_none();
-        reports.push(report);
+        reports.push(calibrate(provider, config.timeout_ms).await);
     }
     reports
 }
 
-use chrono::{DateTime, Utc};
-use tokio::sync::{mpsc, watch};
-
+async fn calibrate(provider: &Provider, timeout_ms: u64) -> BenchmarkResult {
+    let mut report = BenchmarkResult {
+        provider: provider.kind,
+        model: None,
+        samples: 0,
+        schema_valid: false,
+        calibrated: false,
+        latency_ms: vec![],
+        actions: vec![],
+        error: None,
+    };
+    let result = async {
+        let http = client(timeout_ms)?;
+        for features in [
+            ContextFeatures::default(),
+            ContextFeatures {
+                disrupted: 3,
+                bearish: 4,
+                fear_greed: Some(10),
+                macro_window: true,
+                ..Default::default()
+            },
+            ContextFeatures {
+                trend: 3,
+                bullish: 4,
+                fear_greed: Some(61),
+                ..Default::default()
+            },
+        ] {
+            let model = provider.discover(&http).await?;
+            if report.model.as_ref().is_some_and(|id| *id != model) {
+                return Err("resident model changed");
+            }
+            report.model = Some(model.clone());
+            report.samples += 1;
+            let start = Instant::now();
+            let reply = provider.infer(&http, &model, &features).await;
+            report.latency_ms.push(start.elapsed().as_millis());
+            report.actions.push(reply?);
+        }
+        Ok(())
+    }
+    .await;
+    report.error = result.err();
+    report.schema_valid = report.error.is_none();
+    report.calibrated = report.schema_valid
+        && report.actions == [Action::Neutral, Action::Defensive, Action::Constructive];
+    report
+}
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelStatus {
     pub mode: String,
@@ -283,11 +291,13 @@ pub struct ModelStatus {
     pub latency_ms: Option<u64>,
     pub error: Option<String>,
     pub observed_at_utc: Option<DateTime<Utc>>,
+    pub completed_at_utc: Option<DateTime<Utc>>,
     pub expires_at_utc: Option<DateTime<Utc>>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Job {
+    inputs: Vec<Provenance>,
     features: ContextFeatures,
     observed: DateTime<Utc>,
     expires: DateTime<Utc>,
@@ -307,12 +317,14 @@ impl Worker {
         }
         let http = client(config.timeout_ms).ok()?;
         let providers = config.local_providers.clone();
+        let timeout_ms = config.timeout_ms;
         let (tx, mut jobs) = mpsc::channel::<Job>(1);
         let (results, rx) = watch::channel(None);
         tokio::spawn(async move {
             let mut pinned = None;
+            let mut next_probe = Instant::now();
             while let Some(job) = jobs.recv().await {
-                if Utc::now() >= job.expires {
+                if !(job.observed..job.expires).contains(&Utc::now()) {
                     continue;
                 }
                 let mut status = ModelStatus {
@@ -323,22 +335,24 @@ impl Worker {
                 };
                 let start = Instant::now();
                 let result = async {
-                    for provider in providers.iter().take(4) {
-                        if pinned.as_ref().is_some_and(|(p, _)| p != provider) {
-                            continue;
+                    if pinned.is_none() && Instant::now() >= next_probe {
+                        next_probe = Instant::now() + Duration::from_secs(600);
+                        for provider in providers.iter().take(4) {
+                            let report = calibrate(provider, timeout_ms).await;
+                            if let Some(model) = report.model.filter(|_| report.calibrated) {
+                                pinned = Some((provider.clone(), model));
+                                break;
+                            }
                         }
-                        let Ok(id) = provider.discover(&http).await else {
-                            continue;
-                        };
-                        if pinned.as_ref().is_some_and(|(_, model)| model != &id) {
-                            return Err("resident model changed");
-                        }
-                        status.provider = Some(provider.kind);
-                        status.model = Some(id.clone());
-                        pinned = Some((provider.clone(), id.clone()));
-                        return provider.infer(&http, &id, &job.features).await;
                     }
-                    Err("no resident model")
+                    let (provider, model) =
+                        pinned.as_ref().ok_or("no calibrated resident model")?;
+                    status.provider = Some(provider.kind);
+                    status.model = Some(model.clone());
+                    if provider.discover(&http).await? != *model {
+                        return Err("resident model changed");
+                    }
+                    provider.infer(&http, model, &job.features).await
                 };
                 match tokio::time::timeout(Duration::from_secs(6), result)
                     .await
@@ -350,6 +364,7 @@ impl Worker {
                         status.error = Some(problem.into());
                     }
                 }
+                status.completed_at_utc = Some(Utc::now());
                 status.latency_ms = Some(start.elapsed().as_millis() as u64);
                 if results.send(Some((job, status))).is_err() {
                     break;
@@ -369,25 +384,34 @@ impl Worker {
         now: DateTime<Utc>,
         expires: DateTime<Utc>,
         eligible: bool,
+        inputs: &mut Vec<Provenance>,
     ) -> ModelStatus {
-        let job = Job {
-            features,
-            observed: now,
-            expires,
-        };
         if eligible
             && self
                 .submitted
                 .is_none_or(|at| now - at >= chrono::Duration::minutes(1))
-            && self.tx.try_send(job).is_ok()
+            && self
+                .tx
+                .try_send(Job {
+                    features,
+                    observed: now,
+                    expires,
+                    inputs: inputs.clone(),
+                })
+                .is_ok()
         {
             self.submitted = Some(now);
         }
         if let Some((original, status)) = &*self.rx.borrow() {
             if eligible
                 && original.features == features
-                && (original.observed..original.expires).contains(&now)
+                && status
+                    .completed_at_utc
+                    .is_some_and(|at| at >= original.observed && at <= now)
+                && now < original.expires
             {
+                // Equal aggregate counts can come from a different set of articles or closed bars.
+                inputs.clone_from(&original.inputs);
                 return status.clone();
             }
         }
@@ -401,6 +425,9 @@ impl Worker {
 impl super::AgentBrain {
     pub fn start_local_model(&mut self, config: &AgentConfig) {
         self.worker = Worker::start(config);
-        self.model_status.mode = if self.worker.is_some() { "idle" } else { "off" }.into();
+        self.model_status = ModelStatus {
+            mode: if self.worker.is_some() { "idle" } else { "off" }.into(),
+            ..Default::default()
+        };
     }
 }
