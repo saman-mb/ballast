@@ -455,35 +455,49 @@ impl PaperLedger {
 
         let transaction = self.local_transaction()?;
         let tx = &self.conn;
-        let existing: Option<(String, String)> = tx
+        let replay: Option<bool> = tx
             .query_row(
-                "SELECT order_id, account_id FROM paper_open_orders WHERE client_order_id = ?1",
-                params![client_order_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                "SELECT p.order_id = ?2 AND p.account_id = ?3 AND p.symbol = ?4 AND p.side = ?5
+                AND p.order_type = ?6 AND p.time_in_force = ?7 AND p.quantity = ?8
+                AND p.limit_price IS ?9 AND p.post_only = ?10 AND o.signal_id = ?11
+             FROM paper_open_orders p JOIN orders o USING(order_id)
+             WHERE p.client_order_id = ?1",
+                params![
+                    client_order_id,
+                    order_id,
+                    account_id,
+                    symbol,
+                    side,
+                    ot_str,
+                    tif_str,
+                    qty.to_string(),
+                    lp_str,
+                    post_only,
+                    signal_id
+                ],
+                |r| r.get(0),
             )
             .optional()?;
-        if let Some((existing_oid, existing_acct)) = existing {
-            if existing_oid != order_id || existing_acct != account_id {
-                return Err(LedgerError::Sqlite(rusqlite::Error::SqliteFailure(
-                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE),
-                    Some(format!(
-                        "client_order_id {client_order_id} already belongs to order {existing_oid} ({existing_acct})"
-                    )),
+        if let Some(same_order) = replay {
+            if !same_order {
+                return Err(LedgerError::InvalidSnapshot(format!(
+                    "conflicting replay for client_order_id {client_order_id}"
                 )));
             }
+            return Ok(());
         }
         tx.execute(
-            "INSERT OR IGNORE INTO signals (signal_id, received_at_utc, source, venue, symbol, base_asset, quote_asset, side, intent, confidence, horizon, rationale, raw_json)
+            "INSERT INTO signals (signal_id, received_at_utc, source, venue, symbol, base_asset, quote_asset, side, intent, confidence, horizon, rationale, raw_json)
              VALUES (?1, ?2, 'strategy', 'paper', ?3, ?4, ?5, ?6, CASE ?6 WHEN 'buy' THEN 'enter' ELSE 'exit' END, '1.0', 'intraday', 'deterministic', '{}')",
             params![signal_id, now, symbol, base, quote, side],
         )?;
         tx.execute(
-            "INSERT OR IGNORE INTO orders (order_id, signal_id, created_at_utc, mode, venue, symbol, base_asset, quote_asset, side, order_type, time_in_force, quantity, limit_price, status)
+            "INSERT INTO orders (order_id, signal_id, created_at_utc, mode, venue, symbol, base_asset, quote_asset, side, order_type, time_in_force, quantity, limit_price, status)
              VALUES (?1, ?2, ?3, 'paper', 'paper', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'open')",
             params![order_id, signal_id, now, symbol, base, quote, side, ot_str, tif_str, qty.to_string(), lp_str],
         )?;
         tx.execute(
-            "INSERT OR IGNORE INTO paper_open_orders (order_id, client_order_id, account_id, symbol, side, order_type, time_in_force, quantity, filled_quantity, limit_price, post_only, created_at_utc, status, updated_at_utc)
+            "INSERT INTO paper_open_orders (order_id, client_order_id, account_id, symbol, side, order_type, time_in_force, quantity, filled_quantity, limit_price, post_only, created_at_utc, status, updated_at_utc)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '0', ?9, ?10, ?11, 'open', ?11)",
             params![order_id, client_order_id, account_id, symbol, side, ot_str, tif_str, qty.to_string(), lp_str, i32::from(post_only), now],
         )?;
@@ -574,16 +588,71 @@ impl PaperLedger {
     ) -> Result<bool, LedgerError> {
         let transaction = self.local_transaction()?;
         let tx = &self.conn;
-        let exists: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM fills WHERE fill_id = ?1",
-            params![fill.fill_id],
-            |r| r.get(0),
+        let ts_str = fill.filled_at_utc.to_rfc3339();
+        let side = match fill.side {
+            Side::Buy => "buy",
+            Side::Sell => "sell",
+        };
+        let (qty, filled, status): (String, String, String) = tx.query_row(
+            "SELECT quantity, filled_quantity, status FROM paper_open_orders
+             WHERE order_id = ?1 AND account_id = ?2 AND client_order_id = ?3
+               AND symbol = ?4 AND side = ?5",
+            params![
+                fill.broker_order_id,
+                account_id,
+                fill.client_order_id,
+                fill.symbol,
+                side
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
-        if exists > 0 {
-            return Ok(false);
+        let replay: Option<bool> = tx
+            .query_row(
+                "SELECT order_id = ?2 AND filled_at_utc = ?3 AND quantity = ?4 AND price = ?5
+                AND fee_amount = ?6 AND fee_asset = ?7 AND gbp_fx_rate = ?8
+                AND (slippage_gbp IS NULL OR slippage_gbp = ?9)
+                AND (is_maker IS NULL OR is_maker = ?10)
+             FROM fills WHERE fill_id = ?1",
+                params![
+                    fill.fill_id,
+                    fill.broker_order_id,
+                    ts_str,
+                    fill.quantity.to_string(),
+                    fill.price.to_string(),
+                    fill.fee_amount.to_string(),
+                    fill.fee_asset,
+                    fill.economics.gbp_fx_rate,
+                    fill.slippage_gbp.to_string(),
+                    fill.is_maker
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match replay {
+            Some(true) => return Ok(false),
+            Some(false) => {
+                return Err(LedgerError::InvalidSnapshot(
+                    "conflicting fill replay".into(),
+                ))
+            }
+            None => {}
+        }
+        let ord_qty = decimal(&qty)?;
+        let cur_filled = decimal(&filled)?;
+        let new_filled = cur_filled + fill.quantity;
+        if !matches!(status.as_str(), "open" | "partially_filled")
+            || fill.quantity <= Decimal::ZERO
+            || fill.price <= Decimal::ZERO
+            || cur_filled < Decimal::ZERO
+            || new_filled > ord_qty
+            || fill.symbol.split_once('/')
+                != Some((&fill.economics.base_asset, &fill.economics.quote_asset))
+        {
+            return Err(LedgerError::InvalidSnapshot(
+                "fill does not match open order".into(),
+            ));
         }
 
-        let ts_str = fill.filled_at_utc.to_rfc3339();
         tx.execute(
             "INSERT INTO fills (fill_id, order_id, filled_at_utc, base_asset, quote_asset, quantity, price, fee_amount, fee_asset, gbp_value, gbp_fx_rate, gbp_fx_source, slippage_gbp, is_maker)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
@@ -671,7 +740,12 @@ impl PaperLedger {
                 };
                 (total_q, avg)
             }
-            Side::Sell => ((cur_qty - fill.quantity).max(Decimal::ZERO), cur_avg),
+            Side::Sell if cur_qty >= fill.quantity => (cur_qty - fill.quantity, cur_avg),
+            Side::Sell => {
+                return Err(LedgerError::InvalidSnapshot(
+                    "fill exceeds held quantity".into(),
+                ))
+            }
         };
         tx.execute(
             "INSERT INTO paper_positions (account_id, symbol, quantity, avg_entry_price, updated_at_utc)
@@ -686,16 +760,6 @@ impl PaperLedger {
         )?;
 
         // Update partial vs full order status.
-        let (ord_qty_s, cur_filled_s): (String, String) = tx.query_row(
-            "SELECT quantity, filled_quantity FROM paper_open_orders WHERE order_id = ?1",
-            params![fill.broker_order_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let ord_qty = Decimal::from_str(&ord_qty_s)
-            .map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?;
-        let cur_filled = Decimal::from_str(&cur_filled_s)
-            .map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?;
-        let new_filled = cur_filled + fill.quantity;
         let new_status = if new_filled >= ord_qty {
             "filled"
         } else {
@@ -1409,7 +1473,7 @@ impl PaperLedger {
         let mut ostmt = self.conn.prepare(
             "SELECT account_id, order_id, client_order_id, symbol, side, order_type, time_in_force,
                     quantity, filled_quantity, limit_price, post_only, created_at_utc, status
-             FROM paper_open_orders WHERE status IN ('open', 'partially_filled')",
+             FROM paper_open_orders WHERE status NOT IN ('filled', 'cancelled', 'rejected')",
         )?;
         let open_rows = ostmt
             .query_map([], |r| {
@@ -1437,37 +1501,51 @@ impl PaperLedger {
             open_rows
         {
             open_order_ids.push(oid.clone());
-            let side = if side_s == "sell" {
-                Side::Sell
-            } else {
-                Side::Buy
+            let invalid = |field| {
+                LedgerError::InvalidSnapshot(format!("invalid {field} on paper order {oid}"))
             };
-            let order_type = if ot_s == "limit" {
-                OrderType::Limit
-            } else {
-                OrderType::Market
+            crate::domain::Symbol::parse(&sym).map_err(|_| invalid("symbol"))?;
+            let side = match side_s.as_str() {
+                "sell" => Side::Sell,
+                "buy" => Side::Buy,
+                _ => return Err(invalid("side")),
+            };
+            let order_type = match ot_s.as_str() {
+                "market" => OrderType::Market,
+                "limit" => OrderType::Limit,
+                _ => return Err(invalid("order type")),
             };
             let time_in_force = match tif_s.as_str() {
                 "gtc" => TimeInForce::Gtc,
                 "fok" => TimeInForce::Fok,
-                _ => TimeInForce::Ioc,
+                "ioc" => TimeInForce::Ioc,
+                _ => return Err(invalid("time in force")),
             };
-            let quantity =
-                Decimal::from_str(&q_s).map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?;
-            let filled_quantity =
-                Decimal::from_str(&fq_s).map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?;
-            let limit_price = lp_s
-                .as_deref()
-                .map(Decimal::from_str)
-                .transpose()
-                .map_err(|e| LedgerError::InvalidDecimal(e.to_string()))?;
+            let quantity = decimal(&q_s)?;
+            let filled_quantity = decimal(&fq_s)?;
+            let limit_price = lp_s.as_deref().map(decimal).transpose()?;
+            if quantity <= Decimal::ZERO
+                || filled_quantity < Decimal::ZERO
+                || filled_quantity >= quantity
+                || !matches!(po_i, 0 | 1)
+                || (order_type == OrderType::Limit) != limit_price.is_some()
+                || limit_price.is_some_and(|price| price <= Decimal::ZERO)
+                || (po_i != 0 && order_type == OrderType::Market)
+                || [account_id.as_str(), oid.as_str(), cid.as_str()]
+                    .iter()
+                    .any(|id| id.trim().is_empty())
+            {
+                return Err(invalid("order parameters"));
+            }
             let created_at_utc = DateTime::parse_from_rfc3339(&cat_s)
                 .map(|dt| dt.with_timezone(&Utc))
-                .unwrap_or_else(|_| Utc::now());
-            let status = if st_s == "partially_filled" {
-                OrderStatus::PartiallyFilled
-            } else {
-                OrderStatus::Open
+                .map_err(|_| invalid("creation timestamp"))?;
+            let status = match st_s.as_str() {
+                "partially_filled" if filled_quantity > Decimal::ZERO => {
+                    OrderStatus::PartiallyFilled
+                }
+                "open" if filled_quantity.is_zero() => OrderStatus::Open,
+                _ => return Err(invalid("status")),
             };
             open_orders.push(RehydratedOrder {
                 account_id,

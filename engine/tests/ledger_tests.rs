@@ -300,8 +300,33 @@ fn ledger_partial_fills_tables_and_dual_account_partitioning() {
         },
     };
     assert!(ledger
+        .record_fill_idempotent("strategy_b", &pf1, &mut audit)
+        .is_err());
+    let wrong_side = PaperFill {
+        side: Side::Sell,
+        ..pf1.clone()
+    };
+    assert!(ledger
+        .record_fill_idempotent("strategy_a", &wrong_side, &mut audit)
+        .is_err());
+    let too_large = PaperFill {
+        quantity: Decimal::ONE,
+        ..pf1.clone()
+    };
+    assert!(ledger
+        .record_fill_idempotent("strategy_a", &too_large, &mut audit)
+        .is_err());
+    assert_eq!(ledger.recover().unwrap().fill_count, 0);
+    assert!(ledger
         .record_fill_idempotent("strategy_a", &pf1, &mut audit)
         .unwrap());
+    let collision = PaperFill {
+        price: Decimal::ONE,
+        ..pf1.clone()
+    };
+    assert!(ledger
+        .record_fill_idempotent("strategy_a", &collision, &mut audit)
+        .is_err());
 
     let rec = ledger.recover().unwrap();
     assert_eq!(rec.open_orders.len(), 2);
@@ -1246,4 +1271,75 @@ fn failed_outer_batch_rolls_back_accepted_order() {
         assert_eq!(ledger.recover().unwrap().open_orders.len(), 1);
     }
     assert!(ledger.recover().unwrap().open_orders.is_empty());
+}
+
+#[test]
+fn reject_conflicting_order_and_signal_replays_without_partial_rows() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("conflict.sqlite");
+    let ledger = PaperLedger::open(&path).unwrap();
+    let mut audit = MemoryAuditLog::new();
+    let mut accept = |s, o, c, account, side| {
+        ledger.record_signal_and_order_accepted(
+            s,
+            o,
+            c,
+            account,
+            "ETH/GBP",
+            side,
+            Decimal::ONE,
+            &mut audit,
+        )
+    };
+    accept("s1", "o1", "c1", "a", "buy").unwrap();
+    assert!(accept("s2", "o1", "c2", "b", "buy").is_err());
+    assert!(accept("s1", "o2", "c2", "b", "buy").is_err());
+    assert!(accept("s1", "o1", "c1", "a", "sell").is_err());
+    let count: i64 = Connection::open(&path)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM signals", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(ledger.recover().unwrap().open_orders.len(), 1);
+}
+
+#[test]
+fn recovery_refuses_corrupt_orders_instead_of_inventing_defaults() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("invalid.sqlite");
+    let ledger = PaperLedger::open(&path).unwrap();
+    ledger.ensure_account("a", 100.into()).unwrap();
+    ledger
+        .record_signal_and_order_accepted(
+            "s",
+            "o",
+            "c",
+            "a",
+            "ETH/GBP",
+            "sell",
+            Decimal::ONE,
+            &mut MemoryAuditLog::new(),
+        )
+        .unwrap();
+    let db = Connection::open(path).unwrap();
+    for update in [
+        "side='invalid'",
+        "time_in_force='invalid'",
+        "order_type='invalid'",
+        "created_at_utc='yesterday'",
+        "status='invalid'",
+        "quantity='0'",
+        "filled_quantity='2'",
+        "limit_price='-1'",
+        "post_only=2",
+        "symbol='bad'",
+    ] {
+        db.execute(&format!("UPDATE paper_open_orders SET {update}"), [])
+            .unwrap();
+        assert!(ledger.recover().is_err(), "accepted {update}");
+        db.execute("UPDATE paper_open_orders SET side='sell', time_in_force='ioc', order_type='market',
+                   created_at_utc='2025-01-01T00:00:00Z', status='open', quantity='1', filled_quantity='0',
+                   limit_price=NULL, post_only=0, symbol='ETH/GBP'",[]).unwrap();
+        assert_eq!(ledger.recover().unwrap().open_orders.len(), 1);
+    }
 }
