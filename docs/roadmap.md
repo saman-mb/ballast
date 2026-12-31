@@ -2,6 +2,8 @@
 
 Each phase ends with the engine still refusing to do the next phase's job. Live trading is last, and it stays behind the reviewed `--live` preflight gate (`engine/src/live.rs`) plus a reviewed change to `enforce_scaffold_mode`.
 
+See the [paper redesign](superpowers/specs/2026-12-31-paper-decisions-design.md) and [incremental plan](superpowers/plans/2026-12-31-paper-decisions.md) for decision coverage, execution evidence and weekly scoring.
+
 ## 1. Scaffold
 
 This tree. Rust stubs compile under `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test --all-targets`. JSON Schemas parse and the examples validate. gitleaks runs from the open-source CLI. The binary prints paper mode, an engaged kill switch, and `submission_implemented=false`, then exits.
