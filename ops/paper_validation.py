@@ -115,6 +115,51 @@ def decision_sample(health, elapsed, previous):
                 summary="journal fault" if fault else summary or "missing", intervals=intervals)
 
 
+def review_dates(start, due):
+    """All UTC dates touched by the requested observation, excluding a midnight endpoint."""
+    day = dt.timedelta(days=1)
+    return (start.date().isoformat(),
+            ((due - dt.timedelta(microseconds=1)).date() + day).isoformat())
+
+
+def trial_review(decisions, score):
+    """Keep the quote, close, strategy and ledger denominators separate."""
+    intervals = decisions["intervals"]
+    scheduled = bool(intervals) and all(row["scheduled"] is not None for row in intervals)
+    dispositions, outcomes = Counter(), Counter()
+    for row in intervals:
+        dispositions.update(row["dispositions"])
+    for row in decisions["strategies"]:
+        outcomes.update(row["outcomes"])
+    # Both controls see the same close. Only one may act on its interval.
+    outcomes.pop("other_interval", None)
+    return dict(
+        decision_history_available=decisions["decision_history_available"],
+        scheduled_closes=sum(row["scheduled"] for row in intervals) if scheduled else None,
+        missing_closes=sum(row["missing"] for row in intervals) if scheduled else None,
+        missing_control_evaluations=sum(row["missing_control_evaluations"] for row in intervals)
+        if intervals else None,
+        history_resets=sum(row["history_resets"] for row in intervals) if intervals else None,
+        dispositions=dispositions, outcomes=outcomes, paper_ledger=decisions["ledger_all_time"],
+        calendar={key: score[key] for key in (
+            "scheduled_full_weeks", "complete_weeks", "partial_weeks", "missing_weeks",
+            "invalid_weeks", "execution_coverage")},
+    )
+
+
+def reports(command, options, folder, start, due):
+    def export(name, *args):
+        path = folder / f"{name}.json"
+        with path.open("w") as output:
+            subprocess.run(command(name, *args), check=True, stdout=output, **options)
+        return json.loads(path.read_text())
+
+    first, end = review_dates(start, due)
+    decisions = export("decision-report", "--from", start.isoformat(), "--until", due.isoformat())
+    score = export("weekly-score", "--start", first, "--end-exclusive", end)
+    return trial_review(decisions, score)
+
+
 def run(args, folder, log):
     engine = folder / "ballast-engine"
     shutil.copy2(ROOT / "engine/target/release/ballast-engine", engine)
@@ -146,8 +191,9 @@ def run(args, folder, log):
         missing = 0
         clock = time.monotonic()
         start = dt.datetime.now(dt.timezone.utc)
+        due = start + dt.timedelta(seconds=args.seconds)
         info.update(daemon_pid=daemon.pid, health_port=port, started=start.isoformat(),
-                    due=(start + dt.timedelta(seconds=args.seconds)).isoformat())
+                    due=due.isoformat())
         (folder / "trial.json").write_text(json.dumps(info, indent=2))
         seen_quotes = seen_model = False
         samples = usable = 0
@@ -206,6 +252,7 @@ def run(args, folder, log):
             info["decisions"] = con.execute("select count(*) from context_decisions").fetchone()[0]
         with (folder / "weekly.json").open("w") as output:
             subprocess.run(command("weekly-report"), check=True, stdout=output, **options)
+        info["review"] = reports(command, options, folder, start, due)
         if not seen_quotes or not info["decisions"]:
             errors.append("missing quote or decision evidence")
         if elapsed >= 86400:

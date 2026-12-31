@@ -1,5 +1,6 @@
 """Offline trials with synthetic health samples and no child processes."""
 import contextlib
+import datetime as dt
 import io
 import json
 from pathlib import Path
@@ -27,8 +28,19 @@ class PaperValidationTests(unittest.TestCase):
         run = runpy.run_path(str(SCRIPT))["run"]
         daemon = SimpleNamespace(pid=42, poll=lambda: None, terminate=lambda: None,
                                  wait=lambda timeout: None, returncode=0)
+        def fake_report(cmd, **options):
+            if cmd[1] == "decision-report":
+                self.assertIn("--from", cmd)
+                self.assertIn("--until", cmd)
+                json.dump(dict(decision_history_available=False, intervals=[], strategies=[],
+                               sessions=[], ledger_all_time={"fills": 0}), options["stdout"])
+            if cmd[1] == "weekly-score":
+                json.dump(dict(scheduled_full_weeks=0, complete_weeks=0, partial_weeks=1,
+                               missing_weeks=0, invalid_weeks=0, execution_coverage="unverified"),
+                          options["stdout"])
+
         processes = SimpleNamespace(check_output=lambda *a, **kw: "test",
-                                    run=lambda *a, **kw: None, Popen=lambda *a, **kw: daemon)
+                                    run=fake_report, Popen=lambda *a, **kw: daemon)
         elapsed = iter([0, *range(0, len(snapshots) * 60, 60)])
         clock = SimpleNamespace(monotonic=lambda: next(elapsed), sleep=lambda _: None)
         health = iter(snapshots)
@@ -58,8 +70,40 @@ class PaperValidationTests(unittest.TestCase):
                 code = run(SimpleNamespace(seconds=60 * (len(snapshots) - 1)), folder, None)
             result = json.loads((folder / "result.json").read_text())
             self.assertEqual(json.loads(stdout.getvalue()), result)
+            for name in ("decision-report", "weekly-score"):
+                self.assertTrue(json.loads((folder / f"{name}.json").read_text()))
+            self.assertEqual(result["review"]["calendar"]["complete_weeks"], 0)
+            self.assertIsNone(result["review"]["scheduled_closes"])
             samples = [json.loads(line) for line in (folder / "samples.jsonl").read_text().splitlines()]
             return code, result, samples
+
+    def test_review_separates_physical_closes_from_strategy_checks(self):
+        review = runpy.run_path(str(SCRIPT))["trial_review"]
+        summary = dict(decision_history_available=True, ledger_all_time={
+            "entry_signals": 1, "cost_refused": 1, "orders": 0, "fills": 0},
+            sessions=[dict(journal_fault=False)],
+            intervals=[dict(scheduled=4, missing=1, history_resets=1, missing_control_evaluations=1,
+                            dispositions=dict(evaluated=2, late=1))],
+            strategies=[dict(outcomes=dict(other_interval=2)),
+                        dict(outcomes=dict(warming_up=1, cost_refused=1))])
+        score = dict(scheduled_full_weeks=0, complete_weeks=0, partial_weeks=1,
+                     missing_weeks=0, invalid_weeks=0, execution_coverage="unverified")
+        result = review(summary, score)
+        self.assertEqual((result["scheduled_closes"], result["missing_closes"]), (4, 1))
+        self.assertEqual(result["dispositions"], {"evaluated": 2, "late": 1})
+        self.assertEqual(result["outcomes"], {"warming_up": 1, "cost_refused": 1})
+        self.assertEqual(result["missing_control_evaluations"], 1)
+        self.assertEqual(result["paper_ledger"]["cost_refused"], 1)
+        self.assertEqual(result["calendar"]["partial_weeks"], 1)
+        summary["intervals"][0]["scheduled"] = None
+        self.assertIsNone(review(summary, score)["scheduled_closes"])
+
+    def test_weekly_dates_cover_touched_utc_dates_only(self):
+        dates = runpy.run_path(str(SCRIPT))["review_dates"]
+        a = dt.datetime(2026, 12, 31, 21, 15, tzinfo=dt.timezone.utc)
+        b = dt.datetime(2027, 1, 1, tzinfo=dt.timezone.utc)
+        self.assertEqual(dates(a, b), ("2026-12-31", "2027-01-01"))
+        self.assertEqual(dates(a, b + dt.timedelta(microseconds=1)), ("2026-12-31", "2027-01-02"))
 
     def test_fresh_quotes_do_not_imply_advancing_strategy_closes(self):
         cold = interval("history_only", "2026-12-31T04:00:00Z", 3600)

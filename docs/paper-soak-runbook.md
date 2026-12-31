@@ -35,6 +35,14 @@
 
 For a separate disposable validation, `ops/paper_validation.py` records interval states alongside samples, carries forward any observed journal fault to the result and resets its progress comparison across breaks. Read the sample coverage next to the pass flag. This is an operational test. It can finish without a trade and does not demonstrate a weekly return.
 
+### Read the trial after shutdown
+
+1. In `result.json`, check `issues` and the sampled health history in `decision_coverage`. The legacy `decisions` counter measures context updates. It can increase for hours while a strategy receives no usable close.
+2. Compare `review.scheduled_closes`, `missing_closes` and `dispositions` with `decision-report.json`. The intended window counts closes strictly after the declared start through the due time, including a boundary whose observation period began before startup. The monitor stops at the due time, so it can miss a final publication that arrives later. A null calendar count means the schedule could not be established.
+3. Inspect `review.outcomes`. It excludes checks routed to a different interval. Account checks and physical closes have different denominators. Missing evaluations, warm-up and regime exclusions have different remedies. `review.paper_ledger` counts the entire fresh paper ledger, including experimental activity and exits. Never subtract those counts from strategy outcomes.
+4. Open `weekly-score.json` for the control portfolio and `weekly.json` for the account reports. The score covers all UTC dates touched by the requested trial and stops short of an exact midnight endpoint. A partial or stale week cannot establish a weekly return. `review.calendar` reports coverage separately from the operational pass.
+
+
 ## Mac mini Unattended 24/7 Notes
 - Disable system sleep (`sudo pmset -a sleep 0 disablesleep 1` or System Settings → Energy) so the WebSocket loop and health endpoint are not suspended.
 - If using `ops/launchd/dev.ballast.engine.plist`, copy it outside the repo, replace the `__BALLAST_*__` placeholders, and set `RunAtLoad` to `true` only on your local installed copy (`KeepAlive` remains `true`, `BALLAST_MODE=paper`, no secrets).

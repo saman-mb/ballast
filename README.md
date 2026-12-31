@@ -49,9 +49,11 @@ cargo build --locked --release --manifest-path engine/Cargo.toml
 python3 ops/paper_validation.py --seconds 130
 ```
 
-The script prints a new folder under `engine/target/`. It clears the kill switch with a recorded reason and enables experimental portfolios only for that trial. After 130 seconds it stops the engine and writes `result.json` and `weekly.json` in the same folder.
+The script prints a new folder under `engine/target/`. It clears the kill switch with a recorded reason and enables experimental portfolios only for that disposable trial. It stops the engine after the requested duration. Omitting `--seconds` runs a 24-hour operational check.
 
-Open `result.json` and look for `"quotes_seen": true` and a `decisions` count above zero. A short run can finish without a trade. Omitting `--seconds` runs a 24-hour check.
+Open `result.json`. The `decisions` count measures context activity. To see why a trial stayed in cash, start with `review`. Check scheduled and missing closes, strategy outcomes, entry signals, cost refusals, orders and fills in that order. A short test might cover no scheduled closes. A technical pass does not establish that a strategy could place an order or earn a return.
+
+For details, use `decision-report.json` for the two clocks and control outcomes, `weekly-score.json` for calendar coverage and control performance, and `weekly.json` for the existing account reports. See the [paper runbook](docs/paper-soak-runbook.md) for scope and timing.
 
 The [weekly report](docs/paper-reports.md) marks partial weeks as incomplete. To compare weekly results, record a full Monday through Sunday in UTC.
 
