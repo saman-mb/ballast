@@ -1,9 +1,9 @@
 //! The two views share time and navigation. Only display preferences persist.
 use super::*;
-use egui::{Context, Id, ViewportBuilder, ViewportClass, ViewportId};
+use rune::{Key, SharedWindowSpec, WindowPlacement};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub(super) struct Plot {
     pub style: Style,
     pub enabled: [bool; STUDIES.len()],
@@ -40,159 +40,125 @@ impl Plot {
             previous: false,
         }
     }
-
-    pub(super) fn controls(&mut self, ui: &mut Ui) {
-        egui::ComboBox::from_id_salt("chart-type")
-            .width(90.)
-            .selected_text(self.style.title())
-            .show_ui(ui, |ui| {
-                for style in STYLES {
-                    ui.selectable_value(&mut self.style, style, style.title());
-                }
-            });
-        ui.menu_button("Indicators", |ui| {
-            for study in STUDIES {
-                if study == Study::Volume {
-                    ui.separator();
-                }
-                ui.checkbox(&mut self.enabled[study as usize], study.title());
-            }
-            ui.separator();
-            ui.checkbox(&mut self.events, "Event markers");
-            ui.checkbox(&mut self.overview, "Overview strip");
-            ui.checkbox(&mut self.previous, "Previous period")
-                .on_hover_text(
-                "Compare the preceding equal number of bars, rebased to this period’s first open.",
-            );
-        });
-    }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-struct Layout {
+const WINDOW: &str = "ballast-chart-comparison";
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct Layout {
     plots: [Plot; 2],
     detached: bool,
     window_size: [f32; 2],
     // Fit all is independent of platform word size.
     zoom: Option<usize>,
 }
-fn layout_id() -> Id {
-    Id::new("ballast.chart.layout.v1")
+
+impl Default for Layout {
+    fn default() -> Self {
+        Charts::default().layout()
+    }
 }
 
 impl Charts {
-    pub(super) fn restore_layout(&mut self, ctx: &Context) {
-        if self.restored {
-            return;
-        }
-        self.restored = true;
-        if let Some(prefs) = ctx.data_mut(|data| data.get_persisted::<Layout>(layout_id())) {
-            self.plots = prefs.plots;
-            self.detached = prefs.detached;
+    /// Drop all market state on session changes. Preserve the actual native window
+    /// so the next poll does not try to open a duplicate window with the same key.
+    pub fn reset(&mut self, prefs: Layout) {
+        *self = Self {
+            window_open: self.window_open,
+            ..Self::default()
+        };
+        self.plots = prefs.plots;
+        self.detached = prefs.detached;
+        self.view.count = prefs.zoom.map_or(usize::MAX, |z| z.max(1));
+        if prefs.window_size.iter().all(|n| n.is_finite() && *n > 0.) {
             self.window_size = prefs.window_size;
-            self.view.count = prefs.zoom.map_or(usize::MAX, |z| z.max(1));
         }
     }
-    pub(super) fn save_layout(&self, ctx: &Context) {
-        let prefs = Layout {
+
+    pub(super) fn layout(&self) -> Layout {
+        Layout {
             plots: self.plots,
             detached: self.detached,
             window_size: self.window_size,
             zoom: (self.view.count != usize::MAX).then_some(self.view.count),
-        };
-        ctx.data_mut(|data| data.insert_persisted(layout_id(), prefs));
-    }
-
-    pub(super) fn show_comparison(
-        &mut self,
-        ctx: &Context,
-        bars: &[Bar],
-        markers: &[Marker],
-        replaying: bool,
-    ) {
-        let id = ViewportId::from_hash_of("ballast.chart.comparison");
-        let title = format!(
-            "{}  ·  {}  ·  Ballast comparison",
-            self.symbol, self.interval
-        );
-        let builder = ViewportBuilder::default()
-            .with_title(&title)
-            .with_inner_size(self.window_size)
-            .with_min_inner_size([370., 310.]);
-        let mut open = true;
-        let before = (self.view, self.crosshair[1]);
-        ctx.show_viewport_immediate(id, builder, |ctx, class| {
-            if class == ViewportClass::Embedded {
-                egui::Window::new(&title)
-                    .id(Id::new("ballast.chart.embedded"))
-                    .default_size([740., 470.])
-                    .min_size([320., 240.])
-                    .open(&mut open)
-                    .show(ctx, |ui| {
-                        self.comparison_panel(ui, bars, markers, replaying)
-                    });
-            } else if ctx.input(|i| i.viewport().close_requested()) {
-                open = false;
-            } else {
-                // Avoid restoring stale monitor coordinates after a display is unplugged.
-                ctx.input(|i| {
-                    let v = i.viewport();
-                    if v.maximized != Some(true)
-                        && v.fullscreen != Some(true)
-                        && v.minimized != Some(true)
-                    {
-                        if let Some(rect) =
-                            v.inner_rect.filter(|r| r.is_positive() && r.is_finite())
-                        {
-                            self.window_size = [rect.width(), rect.height()];
-                        }
-                    }
-                });
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    self.comparison_panel(ui, bars, markers, replaying)
-                });
-            }
-        });
-        self.detached &= open;
-        if !self.detached || before != (self.view, self.crosshair[1]) {
-            ctx.request_repaint_of(ViewportId::ROOT);
         }
     }
 
-    fn comparison_panel(&mut self, ui: &mut Ui, bars: &[Bar], markers: &[Marker], replaying: bool) {
-        ui.push_id("chart-comparison", |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.strong(format!("{}  {}", self.symbol, self.interval));
-                self.plots[1].controls(ui);
-                ui.toggle_value(&mut self.plots[1].previous, "Previous period")
-                    .on_hover_text("Rebase the previous range to the current opening price.");
-                let range = self.view.range(bars.len());
-                if self.plots[1].previous
-                    && bars.len() > 1
-                    && range.start < range.len()
-                    && ui.small_button("Fit two periods").clicked()
-                {
-                    self.view = View {
-                        count: bars.len() / 2,
-                        offset: 0.,
-                    };
-                }
-                if ui.button("Close comparison").clicked() {
-                    self.detached = false;
-                }
-            });
-            if replaying {
-                if let Some(bar) = bars.last() {
-                    ui.weak(format!(
-                        "Replay  ·  {} UTC  ·  Controlled from Markets",
-                        timestamp(bar.time, "%d %b %Y %H:%M")
-                    ));
-                }
-            } else {
-                ui.weak("Zoom, cursor and drawings follow the main chart");
+    fn comparison_spec(&self) -> SharedWindowSpec<Desk> {
+        let [w, h] = self.window_size;
+        SharedWindowSpec::new(
+            WINDOW,
+            "Ballast  ·  Market comparison",
+            (w, h),
+            Desk::comparison,
+        )
+        .min_size((370., 310.))
+        .on_placement(Desk::chart_placement)
+        .on_key(|s, event, _| {
+            event.key == Key::Escape && (s.charts.menus[1].take().is_some() || s.charts.escape())
+        })
+        .on_open_failed(|s, _, _| s.say("Could not open the comparison window."))
+        .on_close(Desk::comparison_closed)
+    }
+
+    pub(super) fn open_comparison(&mut self, tx: &mut Tx) {
+        if !self.window_open {
+            self.window_open = true;
+            tx.open_shared_window(self.comparison_spec());
+        }
+    }
+
+    pub(super) fn close_comparison(&mut self, tx: &mut Tx) {
+        self.window_open = false;
+        self.menus[1] = None;
+        self.crosshair[1] = None;
+        self.pointer[1] = None;
+        tx.in_window(WINDOW, Tx::close_window);
+    }
+}
+
+impl Desk {
+    pub(super) fn save_chart_layout(&mut self) {
+        let prefs = self.charts.layout();
+        if self.prefs.chart_layout != prefs {
+            self.prefs.chart_layout = prefs;
+            self.save();
+        }
+    }
+
+    pub(super) fn toggle_comparison(&mut self, tx: &mut Tx) {
+        self.charts.detached = !self.charts.detached;
+        if self.charts.detached {
+            self.charts.open_comparison(tx);
+        } else {
+            self.charts.close_comparison(tx);
+        }
+        self.save_chart_layout();
+    }
+
+    pub(super) fn comparison_closed(&mut self, _: &mut Tx) {
+        // Leaving Markets temporarily closes the native window. In that case keep
+        // the preference so that returning restores comparison and its studies.
+        if self.charts.window_open {
+            self.charts.window_open = false;
+            self.charts.detached = false;
+            self.charts.pointer[1] = None;
+            self.charts.crosshair[1] = None;
+            self.charts.menus[1] = None;
+            self.save_chart_layout();
+        }
+    }
+
+    pub(super) fn chart_placement(&mut self, p: WindowPlacement, _: &mut Tx) -> bool {
+        // Save points, not physical pixels or a position on a potentially unplugged display.
+        if !p.maximized && !p.full_screen && !p.minimized && p.scale.is_finite() && p.scale > 0. {
+            let (w, h) = p.content_size;
+            if w > 0 && h > 0 {
+                self.charts.window_size = [w as f32 / p.scale as f32, h as f32 / p.scale as f32];
+                self.save_chart_layout();
             }
-            self.show_plot(ui, bars, markers, 1, replaying);
-        });
+        }
+        false
     }
 }
 

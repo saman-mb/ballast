@@ -252,6 +252,14 @@ pub fn explain(q: &str, v: &V, topic: Option<&str>) -> (String, Page) {
         return(format!("Drawdown from the peak in the loaded equity window is {}. Longer windows may include a higher peak.",pct(p.drawdown())),Page::Analytics);
     }
     let key = intent(q);
+    if !v["accounts"].is_array()
+        && matches!(
+            key,
+            "portfolio" | "fees" | "trade" | "strategy" | "performance"
+        )
+    {
+        return ("Ledger details are unavailable in this session. Attach a desktop-enabled paper engine to inspect balances, strategies and history.".into(),Page::Settings);
+    }
     if key == "unknown" {
         // A well-formed label can still be wrong. Only offer a navigation hint.
         let destination = match topic {
@@ -275,7 +283,7 @@ pub fn explain(q: &str, v: &V, topic: Option<&str>) -> (String, Page) {
         }
     }
     match key{
- "portfolio"=>(format!("The two control accounts hold {} in marked equity, with {} in cash. Net change from starting capital is {}. Experimental balances are excluded.",gbp(p.value),gbp(p.capital.map(|_|p.cash)),signed(p.net())),Page::Overview),
+ "portfolio"=>(format!("The two control accounts hold {} in marked equity, with {} in cash. Net change from starting capital is {}. Experimental balances are excluded.",gbp(p.value),gbp(p.cash),signed(p.net())),Page::Overview),
  "fees"=>(if w["complete_weeks"].as_u64().unwrap_or(0)==0{"No complete control weeks yet. Individual fees are listed in the fill journal.".into()}else{format!("Fees total {} across {} complete weeks. Recorded slippage is {}.",gbp(num(&w["fees_gbp"])),w["complete_weeks"],gbp(num(&w["slippage_gbp"])))},Page::Analytics),
  "trade"=> (controls(&v["trades"]).max_by_key(|r|ts(&r["filled_at_utc"])).map_or("No recorded control fills in this snapshot.".into(),|r|format!("Latest control fill was {} {} {} at {}. The recorded fee is {} {}. I cannot infer the entry rationale from a fill alone.",s(&r["side"]),s(&r["quantity"]),s(&r["symbol"]),s(&r["price"]),s(&r["fee_amount"]),s(&r["fee_asset"]))),Page::Activity),
  "performance"=>{let comparison=&v["weekly"]["comparisons"]["local_model"];

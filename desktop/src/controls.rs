@@ -1,495 +1,362 @@
+//! Paper strategy assignments, research and the venue selector shared with onboarding.
 use super::*;
 use ballast_engine::strategy::library::strategy_catalog;
+
+const VENUES: [(&str, &str, &str); 3] = [
+    ("kraken", "Kraken", "BTC/GBP,ETH/GBP"),
+    ("coinbase_advanced", "Coinbase", "BTC/USD,ETH/USD"),
+    ("binance", "Binance", "BTC/USDT,ETH/USDT"),
+];
+
 impl Desk {
-    pub(super) fn welcome(&mut self, ui: &mut Ui) {
-        let k = self.k;
-        ScrollArea::vertical().show(ui,|ui|{
- ui.add_space(30.);
- ui.horizontal(|ui|{ui.add_space(((ui.available_width()-625.)*0.5).max(0.));ui.vertical(|ui|{
- ui.set_max_width(605.);ui.label(RichText::new("Your paper portfolio").font(title(34.)));
- ui.label("Run a new portfolio on this computer or connect to a paper engine. The engine works independently of the desktop.");
- ui.add_space(14.);
- k.paper().show(ui,|ui|{
- ui.set_width(ui.available_width());k.heading(ui,"On this computer");
- k.text(ui,"New ledgers start halted. Existing portfolios retain the recorded switch state.");
- self.setup(ui);
- ui.horizontal(|ui|{
- if k.action(ui,"Start local portfolio"){
- if self.prefs.source!=Source::Managed{self.switch(Source::Managed)}
- self.confirm(Change::Start);
- }
- if !self.forced_demo&&ui.button("Explore demo").clicked(){self.switch(Source::Demo)}
- });
- });
- self.connection(ui);
- if self.prefs.source==Source::Managed{ui.label("Use Settings to review the kill switch before restarting.");}
- });});
- });
-    }
-    fn setup(&mut self, ui: &mut Ui) {
-        let mut edited = false;
-        ui.horizontal_wrapped(|ui| {
-            for (id, label, pairs) in [
-                ("kraken", "Kraken", "BTC/GBP,ETH/GBP"),
-                ("coinbase_advanced", "Coinbase", "BTC/USD,ETH/USD"),
-                ("binance", "Binance", "BTC/USDT,ETH/USDT"),
-            ] {
-                if ui
-                    .selectable_value(&mut self.prefs.venue, id.into(), label)
-                    .changed()
-                {
-                    self.prefs.symbols = pairs.into();
-                    edited = true
-                }
-            }
-        });
-        let quote = match self.prefs.venue.as_str() {
-            "kraken" => "GBP",
-            "binance" => "USDT",
-            _ => "USD",
-        };
-        ui.horizontal(|ui| {
-            for base in ["BTC", "ETH"] {
-                let pair = format!("{base}/{quote}");
-                let mut items = self
-                    .prefs
-                    .symbols
-                    .split(',')
-                    .map(str::to_string)
-                    .collect::<Vec<_>>();
-                let mut on = items.contains(&pair);
-                if ui.checkbox(&mut on, &pair).changed() {
-                    if on {
-                        items.push(pair)
-                    } else if items.len() > 1 {
-                        items.retain(|p| *p != pair)
-                    }
-                    self.prefs.symbols = items.join(",");
-                    edited = true;
-                }
-            }
-        });
-        if quote != "GBP" {
-            self.k
-                .text(ui, "This venue uses fixed paper FX assumptions.")
-        }
-        if edited {
-            self.save()
+    pub fn choose_venue(&mut self, id: &str, pairs: &str) {
+        if self.prefs.venue != id {
+            self.prefs.venue = id.into();
+            self.prefs.symbols = pairs.into();
+            self.save();
         }
     }
-    fn connection(&mut self, ui: &mut Ui) {
-        if self.forced_demo {
-            self.k.text(
-                ui,
-                "Standalone demo. Restart without --demo to connect a paper engine.",
-            );
-            return;
-        }
-        let k = self.k;
-        ui.add_space(8.);
-        k.heading(ui, "Attach to an existing engine");
-        k.text(
-            ui,
-            "Choose the directory passed to the engine’s --desktop-dir option.",
-        );
-        ui.horizontal(|ui| {
-            ui.add(
-                TextEdit::singleline(&mut self.path)
-                    .hint_text("Session directory")
-                    .desired_width(360.),
-            );
-            if ui
-                .add_enabled(!self.path.trim().is_empty(), Button::new("Connect"))
-                .clicked()
-            {
-                self.switch(Source::Attach(self.path.trim().into()))
+    pub fn toggle_pair(&mut self, pair: &str) {
+        let mut pairs = self.prefs.symbols.split(',').collect::<Vec<_>>();
+        if pairs.contains(&pair) {
+            if pairs.len() == 1 {
+                return;
             }
-        });
-        ui.horizontal(|ui| {
-            k.text(ui, "Legacy engine on localhost");
-            ui.add(DragValue::new(&mut self.monitor).range(1..=65535));
-            if ui.button("Monitor only").clicked() {
-                self.switch(Source::Legacy(self.monitor))
-            }
-        });
-    }
-    pub(super) fn settings(&mut self, ui: &mut Ui) {
-        let k = self.k;
-        k.heading(ui, "Workspace");
-        let mut changed = false;
-        ui.horizontal_wrapped(|ui| {
-            for n in ["System", "Dark", "Light"] {
-                if ui
-                    .selectable_value(&mut self.prefs.theme, n.into(), n)
-                    .changed()
-                {
-                    let dark = if n == "System" {
-                        ui.ctx().system_theme() != Some(Theme::Light)
-                    } else {
-                        n == "Dark"
-                    };
-                    self.k = Ink::new(dark);
-                    self.k.apply(ui.ctx(), dark);
-                    changed = true;
-                }
-            }
-            changed |= ui
-                .checkbox(&mut self.prefs.local_time, "Local event times")
-                .changed();
-        });
-        k.text(
-            ui,
-            "Accounts use GBP. Candle timestamps and weekly boundaries use UTC.",
-        );
-        if ui
-            .checkbox(
-                &mut self.prefs.privacy,
-                "Hide money in the tray and notifications",
-            )
-            .changed()
-        {
-            if let Some(tray) = &self.tray {
-                tray.set_private(self.prefs.privacy)
-            }
-            changed = true
-        }
-        changed |= ui
-            .checkbox(
-                &mut self.prefs.notifications,
-                "Notify on fills, price alerts and health changes",
-            )
-            .changed();
-        if self.prefs.notifications {
-            ui.horizontal(|ui| {
-                changed |= ui.checkbox(&mut self.prefs.quiet, "Quiet hours").changed();
-                if self.prefs.quiet {
-                    changed |= ui
-                        .add(DragValue::new(&mut self.prefs.from).range(0..=23))
-                        .changed();
-                    ui.label("to");
-                    changed |= ui
-                        .add(DragValue::new(&mut self.prefs.to).range(0..=23))
-                        .changed();
-                    k.text(ui, "Local time");
-                }
-            });
-        }
-        if !self.forced_demo {
-            ui.horizontal(|ui| {
-                let mut launch = self.prefs.launch;
-                let mut resume = self.prefs.resume;
-                if ui.checkbox(&mut launch, "Launch at login").changed() {
-                    self.send(Job::Login(launch, launch && resume))
-                }
-                if launch
-                    && self.prefs.source == Source::Managed
-                    && ui
-                        .checkbox(&mut resume, "Resume this paper engine at login")
-                        .changed()
-                {
-                    self.send(Job::Login(true, resume))
-                }
-            });
-        }
-        if self.tray.is_some() {
-            k.text(ui,"Closing the window keeps the tray running. Quitting the desktop leaves the engine running.")
+            pairs.retain(|p| *p != pair);
         } else {
-            k.text(
-                ui,
-                "No tray available. Closing this window exits the desktop only.",
-            )
+            pairs.push(pair);
         }
-        k.line(ui);
-        k.heading(ui, "Local analyst");
-        k.text(ui,"Optionally use a local chat model to classify questions. Only your question goes to the model. The trading classifier is separate.");
-        ui.horizontal_wrapped(|ui| {
-            k.text(ui, "127.0.0.1");
-            if ui
-                .add(DragValue::new(&mut self.prefs.model_port).range(1..=65535))
-                .changed()
-            {
-                self.models.clear();
-                self.prefs.model.clear();
-                changed = true
-            }
-            if ui.button("Find local models").clicked() {
-                self.send(Job::Discover(self.prefs.model_port))
-            }
-            changed |= ui
-                .selectable_value(&mut self.prefs.model, String::new(), "Built-in")
-                .changed();
-            for id in &self.models {
-                changed |= ui
-                    .selectable_value(&mut self.prefs.model, id.clone(), id)
-                    .changed()
-            }
-        });
-        if !self.forced_demo {
-            ui.collapsing("Set up a local model", |ui| {
-                let _ = self.local.show(ui);
-            });
-        }
-        if !self.prefs.model.is_empty() {
-            k.text(ui, format!("Selected model    {}", self.prefs.model))
-        }
-        changed |= ui
-            .checkbox(
-                &mut self.prefs.remember,
-                "Remember the last 20 questions on this device",
-            )
-            .changed();
-        if ui.button("Delete conversation").clicked() {
-            self.prefs.history.clear();
-            changed = true
-        }
-        if changed {
-            self.save()
-        }
-        k.line(ui);
-        k.heading(ui, "Paper session");
-        ui.label(format!("Current source    {:?}", self.prefs.source));
-        k.text(ui, format!("Profile    {}", self.root.display()));
-        if !self.forced_demo {
-            if self.prefs.source != Source::Managed {
-                if ui.button("Connect to local portfolio").clicked() {
-                    self.switch(Source::Managed)
-                }
-            } else if !self.writable() {
-                self.setup(ui);
-                ui.horizontal(|ui| {
-                    if ui.button("Start engine").clicked() {
-                        self.confirm(Change::Start)
-                    }
-                    if ui.button("Clear stopped switch…").clicked() {
-                        self.confirm(Change::Clear)
-                    }
-                });
-                k.text(ui,"Keep markets with open positions subscribed. The engine checks this during recovery.");
-            } else if ui.button("Stop engine…").clicked() {
-                self.confirm(Change::Shutdown)
-            }
-            self.connection(ui);
-            if ui.button("Explore example data").clicked() {
-                self.switch(Source::Demo)
-            }
-        }
-        if ui.button("Quit desktop").clicked() {
-            self.quit = true;
-            ui.ctx().send_viewport_cmd(ViewportCommand::Close)
-        }
+        self.prefs.symbols = pairs.join(",");
+        self.save();
     }
-    pub(super) fn markets(&mut self, ui: &mut Ui) {
-        let mut changed = false;
-        ui.horizontal_wrapped(|ui| {
-            for m in rows(&self.snap["telemetry"]["markets"]) {
-                let sym = s(&m["symbol"]);
-                changed |= ui
-                    .selectable_value(&mut self.prefs.pair, sym.into(), sym)
-                    .changed();
-            }
-            ui.separator();
-            for (i, _) in PERIODS {
-                changed |= ui
-                    .selectable_value(&mut self.prefs.interval, i.into(), i)
-                    .changed()
-            }
-        });
-        if changed {
-            self.request_chart()
-        }
-        if self.charts.replaying() {
-            ui.colored_label(
-                self.k.gold,
-                "Historical replay    /    Latest quotes hidden",
+
+    pub fn setup_venue(&self, k: Ink) -> El {
+        let mut venues = flow();
+        let mut symbols = flow();
+        for (id, label, markets) in VENUES {
+            let active = self.prefs.venue == id;
+            venues = venues.child(
+                k.button(id, label, active)
+                    .h(34.)
+                    .on_press(move |s: &mut Desk| s.choose_venue(id, markets)),
             );
-        } else {
-            let m = market(&self.snap, &self.prefs.pair);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(fixed(&m["last"], 2)).font(title(24.)));
-                self.k.text(
-                    ui,
-                    format!(
-                        "{}   /   spread {} bp     ADX {}     RSI {}     ATR {} bp",
-                        s(&m["regime"]),
-                        fixed(&m["spread_bps"], 2),
-                        fixed(&m["adx"], 1),
-                        fixed(&m["rsi"], 1),
-                        fixed(&m["atr_bps"], 1)
-                    ),
-                );
-            });
+            if active {
+                for pair in markets.split(',') {
+                    let selected = self.prefs.symbols.split(',').any(|p| p == pair);
+                    let mut button = k
+                        .button(format!("toggle-{pair}"), pair, selected)
+                        .h(34.)
+                        .role("checkbox")
+                        .checked(selected)
+                        .on_press(move |s: &mut Desk| s.toggle_pair(pair));
+                    if selected {
+                        button = button.child(k.icon("check", 14., k.gold));
+                    }
+                    symbols = symbols.child(button);
+                }
+            }
         }
-        if !self.chart_err.is_empty() {
-            ui.colored_label(self.k.gold, &self.chart_err);
+        let mut content = col()
+            .gap(10.)
+            .child(k.label("Exchange"))
+            .child(venues)
+            .child(k.label("Markets"))
+            .child(symbols);
+        if self.prefs.venue != "kraken" {
+            content = content.child(
+                k.label("This market uses fixed exchange rates for paper trading.")
+                    .wrap(),
+            );
         }
-        let markers = markers(&self.snap, &self.prefs.pair);
-        self.charts.show(
-            ui,
-            &self.prefs.pair,
-            &self.prefs.interval,
-            &self.bars,
-            &markers,
+        content
+    }
+
+    fn choose_policy(&self, k: Ink, research: bool) -> El {
+        flow().children(
+            strategy_catalog()
+                .iter()
+                .enumerate()
+                .filter(|(_, spec)| !research || spec.id != "paused")
+                .map(|(i, spec)| {
+                    let selected = if research { self.research } else { self.slot };
+                    k.button(format!("policy-{i}"), &spec.name, i == selected)
+                        .h(32.)
+                        .a11y_selected(i == selected)
+                        .on_press(
+                            move |s: &mut Desk| if research { s.research = i } else { s.slot = i },
+                        )
+                }),
         )
     }
-    pub(super) fn strategies(&mut self, ui: &mut Ui) {
-        let k = self.k;
+
+    pub fn strategies(&self, k: Ink, width: f32) -> El {
         let library = strategy_catalog();
-        k.heading(ui, "Control assignments");
-        ui.columns(2, |cols| {
-            for (i, col) in cols.iter_mut().enumerate() {
-                let name = ["strategy_a", "strategy_b"][i];
-                let active = controls(&self.snap["accounts"]).find(|a| a["account_id"] == name);
-                let current = active
-                    .and_then(|a| library.iter().find(|spec| spec.id == a["strategy_id"]))
-                    .map(|a| a.name.clone())
-                    .unwrap_or_else(|| "Unavailable".into());
-                let other_owner = active
-                    .and_then(|a| {
-                        a["exit_owner"]
-                            .as_str()
-                            .filter(|id| a["strategy_id"] != *id)
-                    })
-                    .map(|owner| owner.replace('_', " "));
-                k.paper().show(col, |ui| {
-                    ui.set_width(ui.available_width());
-                    k.text(ui, format!("Slot {}", ["A", "B"][i]));
-                    k.heading(ui, current);
-                    if let Some(owner) = other_owner {
-                        k.text(ui, format!("Existing exits managed by {owner}"));
-                    }
-                    if ui
-                        .add_enabled(self.writable(), Button::new("Pause new entries…"))
-                        .clicked()
-                    {
-                        self.confirm(Change::Strategy(name.into(), "paused".into()))
-                    }
-                });
-            }
-        });
-        ui.add_space(12.);
-        k.heading(ui, "Strategy library");
-        ui.horizontal_wrapped(|ui| {
-            for (i, spec) in library.iter().enumerate() {
-                ui.selectable_value(&mut self.slot, i, &spec.name);
-            }
-        });
-        let spec = &library[self.slot];
-        k.line(ui);
-        ui.heading(&spec.name);
-        ui.label(&spec.how_it_works);
-        for (t, v) in [
-            ("Entry", &spec.entry_rules),
-            ("Exit", &spec.exit_rules),
-            ("Warm-up", &spec.warmup_bars),
-            ("Parameters", &spec.parameters_summary),
-        ] {
-            ui.add_space(3.);
-            k.text(ui, t);
-            ui.label(v);
-        }
-        ui.horizontal_wrapped(|ui| {
-            for (i, a) in ["strategy_a", "strategy_b"].iter().enumerate() {
-                if ui
-                    .add_enabled(
-                        self.writable(),
-                        Button::new(format!("Assign to {}…", ["A", "B"][i])),
-                    )
-                    .clicked()
-                {
-                    self.confirm(Change::Strategy(a.to_string(), spec.id.clone()))
-                }
-            }
-            if spec.id != "paused" && ui.button("Test in research").clicked() {
-                self.research = self.slot;
-                self.page = Page::Research
-            }
-        });
-        ui.add_space(10.);
-        k.line(ui);
-        k.heading(ui, "Current conditions");
-        for m in rows(&self.snap["telemetry"]["markets"]) {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(s(&m["symbol"]));
-                k.text(
-                    ui,
-                    format!(
-                        "{}  /  ADX {}    RSI {}    {} five-minute bars    {} hourly bars",
-                        s(&m["regime"]),
-                        fixed(&m["adx"], 1),
-                        fixed(&m["rsi"], 1),
-                        m["m5_bars"],
-                        m["h1_bars"]
-                    ),
+        let mut slots = row().gap(16.);
+        let can_change = self.writable() && fresh(&self.snap) && !self.busy;
+        for (i, account) in ["strategy_a", "strategy_b"].into_iter().enumerate() {
+            let active = controls(&self.snap["accounts"]).find(|r| r["account_id"] == account);
+            let spec = active.and_then(|a| library.iter().find(|v| a["strategy_id"] == v.id));
+            let name = spec.map_or("Unavailable", |v| v.name.as_str());
+            let label = if i == 0 { "Slot A" } else { "Slot B" };
+            let mut slot = k
+                .panel()
+                .grow(1.)
+                .min_w(0.)
+                .gap(9.)
+                .child(
+                    line()
+                        .child(k.tag(label, if i == 0 { k.up } else { k.blue }))
+                        .child(space())
+                        .child(k.label(spec.map_or("—", |v| v.timeframe.as_str()))),
+                )
+                .child(k.heading(name).wrap());
+            if let Some(owner) =
+                active.and_then(|a| a["exit_owner"].as_str().filter(|o| a["strategy_id"] != *o))
+            {
+                slot = slot.child(
+                    k.label(format!(
+                        "Existing exits managed by {}",
+                        owner.replace('_', " ")
+                    ))
+                    .color(k.gold)
+                    .wrap(),
                 );
-            });
-        }
-        k.text(ui,"The engine evaluates each closed bar. Market conditions alone cannot confirm an entry.");
-    }
-    pub(super) fn research_ui(&mut self, ui: &mut Ui) {
-        let k = self.k;
-        k.heading(ui, "Strategy laboratory");
-        k.text(ui,"Isolated replay using the chart’s closed candles. Each comparison starts with independent paper capital. Book depth, spread and prints are hypothetical.");
-        let lib = strategy_catalog();
-        ui.horizontal_wrapped(|ui| {
-            for (i, spec) in lib.iter().enumerate().filter(|(_, r)| r.id != "paused") {
-                ui.selectable_value(&mut self.research, i, &spec.name);
             }
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.label(format!(
-                "{}   {}   {} bars",
-                self.prefs.pair,
-                self.prefs.interval,
-                self.bars.len()
+            if let Some(spec) = spec {
+                slot = slot.child(k.label(&spec.tagline).wrap());
+            }
+            if can_change && spec.is_some_and(|v| v.id != "paused") {
+                slot = slot.child(
+                    k.button(format!("pause-{i}"), "Pause new entries…", false)
+                        .self_start()
+                        .on_press(move |s: &mut Desk| {
+                            s.confirm(Change::Strategy(account.into(), "paused".into()))
+                        }),
+                );
+            }
+            slots = slots.child(slot);
+        }
+        let selected = &library[self.slot];
+        let mut rules = col().gap(12.);
+        for (title, value) in [
+            ("Entry", &selected.entry_rules),
+            ("Exit", &selected.exit_rules),
+            ("Warm-up", &selected.warmup_bars),
+            ("Parameters", &selected.parameters_summary),
+        ] {
+            rules = rules.child(
+                row()
+                    .gap(14.)
+                    .child(k.label(title).w(100.))
+                    .child(k.body(value).wrap().grow(1.)),
+            );
+        }
+        let mut actions = flow();
+        if selected.id != "paused" {
+            actions = actions.child(k.action("test-strategy", "Test in Research").on_press(
+                |s: &mut Desk| {
+                    s.research = s.slot;
+                    s.go(Page::Research)
+                },
             ));
-            if ui.link("Choose chart").clicked() {
-                self.page = Page::Markets
+        }
+        if can_change {
+            for (account, label) in [
+                ("strategy_a", "Assign to A…"),
+                ("strategy_b", "Assign to B…"),
+            ] {
+                let id = selected.id.clone();
+                actions = actions.child(
+                    k.button(format!("set-{account}"), label, false)
+                        .h(34.)
+                        .on_press(move |s: &mut Desk| {
+                            s.confirm(Change::Strategy(account.into(), id.clone()))
+                        }),
+                );
             }
-            let iv = if lib[self.research].id == "trend_breakout" {
-                "1h"
-            } else {
-                "5m"
-            };
-            if self.prefs.interval != iv && ui.button(format!("Use {iv} candles")).clicked() {
-                self.prefs.interval = iv.into();
-                self.request_chart()
-            }
-        });
-        ui.add(
-            Slider::new(&mut self.stress, 110..=300)
-                .suffix("%")
-                .text("Stressed costs relative to base"),
-        );
-        if ui
-            .add_enabled(
-                !self.testing && !self.bars.is_empty(),
-                Button::new("Run comparison"),
+        } else {
+            actions = actions.child(
+                k.label("Assignments need a connected paper session with fresh data.")
+                    .wrap()
+                    .shrink(),
+            );
+        }
+        let mut conditions = col().gap(9.).child(k.heading("Market conditions"));
+        for m in rows(&self.snap["telemetry"]["markets"]) {
+            let symbol = s(&m["symbol"]).to_owned();
+            conditions=conditions.child(line().child(k.link(format!("open-{symbol}"),&symbol)
+                .on_press(move|s:&mut Desk|s.open_market(&symbol)))
+                .child(k.tag(s(&m["regime"]),k.blue))
+                .child(k.label(format!("ADX {}    ·    RSI {}    ·    {} five-minute bars    ·    {} hourly bars",
+                    fixed(&m["adx"],1),fixed(&m["rsi"],1),fixed(&m["m5_bars"],0),fixed(&m["h1_bars"],0))).wrap().grow(1.)));
+        }
+        col()
+            .gap(if width > 800. { 18. } else { 14. })
+            .child(slots)
+            .child(k.heading("Strategy library"))
+            .child(self.choose_policy(k, false))
+            .child(
+                k.panel()
+                    .child(
+                        line()
+                            .child(k.heading(&selected.name))
+                            .child(space())
+                            .child(k.tag(&selected.timeframe, k.blue)),
+                    )
+                    .child(k.body(&selected.how_it_works).wrap())
+                    .child(k.divider())
+                    .child(rules)
+                    .child(actions),
             )
-            .clicked()
-        {
-            self.testing = true;
-            self.send(Job::Study(research::Request {
-                bars: self.bars.clone(),
-                interval: self.prefs.interval.clone(),
-                pair: self.prefs.pair.clone(),
-                strategy: lib[self.research].id.clone(),
-                stress: self.stress,
-                demo: self.prefs.source == Source::Demo,
-            }));
+            .child(conditions)
+    }
+
+    fn run_research(&mut self) {
+        if self.testing || self.bars.is_empty() {
+            return;
         }
-        if self.testing {
-            ui.spinner();
+        let spec = &strategy_catalog()[self.research];
+        self.testing = true;
+        self.send(Job::Study(research::Request {
+            bars: self.bars.clone(),
+            interval: self.prefs.interval.clone(),
+            pair: self.prefs.pair.clone(),
+            strategy: spec.id.clone(),
+            stress: self.stress,
+            demo: self.prefs.source == Source::Demo,
+        }));
+    }
+    fn stress_at(&mut self, x: f32, w: f32) {
+        self.stress = 110 + ((x / w.max(1.)).clamp(0., 1.) * 190.).round() as u32;
+    }
+
+    pub fn research_ui(&self, k: Ink, _width: f32) -> El {
+        let spec = &strategy_catalog()[self.research];
+        let intervals = if spec.id == "trend_breakout" {
+            ["1h", "4h"]
+        } else {
+            ["5m", "15m"]
+        };
+        let compatible = intervals.contains(&self.prefs.interval.as_str());
+        let sterling = self.prefs.pair.ends_with("/GBP");
+        let ready = compatible && sterling && !self.testing && !self.bars.is_empty();
+        let mut switches = flow().child(k.label("Candle interval"));
+        for iv in intervals {
+            switches = switches.child(
+                k.button(format!("research-{iv}"), iv, self.prefs.interval == iv)
+                    .on_press(move |s: &mut Desk| {
+                        s.prefs.interval = iv.into();
+                        s.request_chart();
+                        s.save()
+                    }),
+            );
         }
-        k.line(ui);
-        k.heading(ui, "Saved results");
-        if self.prefs.studies.is_empty() {
-            k.text(ui,"Run a comparison to save its results locally. Repeated experiments on the same history are exploratory.")
+        if !compatible {
+            switches = switches.child(
+                k.label("Select a compatible interval for this strategy.")
+                    .color(k.gold),
+            );
         }
-        for t in &self.prefs.studies {
-            k.paper().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(t);
+        let ratio = (self.stress - 110) as f32 / 190.;
+        let slider = el()
+            .h(28.)
+            .grow(1.)
+            .key("cost-scale")
+            .role("slider")
+            .focusable(true)
+            .label("Stressed costs relative to base")
+            .a11y_value(format!("{}%", self.stress))
+            .cursor(rune::Cursor::Pointer)
+            .focus_ring(2., 2., k.gold)
+            .center_y()
+            .child(
+                el().w_full()
+                    .h(5.)
+                    .radius(3.)
+                    .fill(k.rule)
+                    .child(el().w_frac(ratio).h_full().radius(3.).fill(k.gold))
+                    .child(
+                        el().size(14., 14.)
+                            .fill(k.gold)
+                            .radius(7.)
+                            .absolute_frac(ratio, 0.)
+                            .offset(-7., -4.5),
+                    ),
+            )
+            .on_drag(|s: &mut Desk, d, _| s.stress_at(d.x, d.w))
+            .on_key(|s: &mut Desk, key, _| {
+                match key.key {
+                    Key::Left | Key::Down => s.stress = (s.stress - 1).max(110),
+                    Key::Right | Key::Up => s.stress = (s.stress + 1).min(300),
+                    Key::Home => s.stress = 110,
+                    Key::End => s.stress = 300,
+                    _ => return false,
+                }
+                true
             });
+        let mut lab=k.panel().gap(16.)
+            .child(line().child(k.icon("research",21.,k.gold)).child(k.heading("Strategy replay"))
+                .child(space()).child(k.tag(if self.prefs.source==Source::Demo {"Sample data"} else {"Paper data"},k.gold)))
+            .child(k.body("Replay closed candles twice, with normal and stressed costs. Each run starts with independent paper capital. Spreads, market depth and trades are simulated.").wrap())
+            .child(self.choose_policy(k,true))
+            .child(k.divider())
+            .child(line().child(k.metric("Market",&self.prefs.pair,k.fg))
+                .child(k.metric("Interval",&self.prefs.interval,k.fg))
+                .child(k.metric("Closed candles",self.bars.len().to_string(),k.fg))
+                .child(k.link("choose-chart","Choose market").on_press(|s:&mut Desk|s.go(Page::Markets))))
+            .child(switches);
+        if !sterling {
+            lab = lab.child(
+                k.label("Select a GBP pair in Markets for this simulation.")
+                    .color(k.gold),
+            );
         }
+        if self.bars.is_empty() {
+            lab = lab.child(
+                k.label(if self.chart_err.is_empty() {
+                    "Waiting for closed candles."
+                } else {
+                    &self.chart_err
+                })
+                .color(k.gold),
+            );
+        }
+        lab = lab
+            .child(
+                line()
+                    .gap(19.)
+                    .child(k.label("Stressed costs"))
+                    .child(slider)
+                    .child(figure(format!("{}%", self.stress), 16., k.gold).w(54.)),
+            )
+            .child(
+                line()
+                    .child(
+                        k.action(
+                            "run-replay",
+                            if self.testing {
+                                "Comparing…"
+                            } else {
+                                "Run comparison"
+                            },
+                        )
+                        .disabled(!ready)
+                        .opacity(if ready { 1. } else { 0.48 })
+                        .on_press(Desk::run_research),
+                    )
+                    .child(
+                        k.label("This experiment cannot change your running strategies.")
+                            .wrap()
+                            .grow(1.),
+                    ),
+            );
+        let mut results = col().gap(12.).child(k.heading("Saved results"));
+        if self.prefs.studies.is_empty() {
+            results=results.child(k.label("Your last 30 comparisons will appear here. Repeated experiments on the same history are exploratory.").wrap());
+        }
+        for report in &self.prefs.studies {
+            results = results.child(k.panel().child(k.body(report).wrap().selectable(true)));
+        }
+        col().gap(22.).child(lab).child(results)
     }
 }

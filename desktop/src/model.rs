@@ -64,26 +64,31 @@ pub fn market<'a>(snap: &'a V, pair: &str) -> &'a V {
 pub fn fresh(snap: &V) -> bool {
     let age = Utc::now().timestamp() - ts(&snap["telemetry"]["updated_at_utc"]);
     (-2..=15).contains(&age)
+        && snap["health"]["feed_stale"] != true
+        && snap["health"]["journal_fault"] != true
+        && matches!(s(&snap["health"]["status"]), "ok" | "halt" | "stuck")
 }
 #[derive(Default, Debug)]
 pub struct Portfolio {
     pub points: Vec<(i64, D)>,
-    pub cash: D,
+    pub cash: Option<D>,
     pub capital: Option<D>,
     pub value: Option<D>,
 }
 impl Portfolio {
     pub fn from_snapshot(v: &V) -> Self {
         let accounts = controls(&v["accounts"]).collect::<Vec<_>>();
-        let capital = if accounts.len() == 2 {
-            accounts
-                .iter()
-                .map(|a| num(&a["starting_equity_gbp"]))
-                .sum()
-        } else {
-            None
+        let combined = |field: &str| {
+            let [a, b] = accounts.as_slice() else {
+                return None;
+            };
+            if a["account_id"] == b["account_id"] {
+                return None;
+            }
+            num(&a[field])?.checked_add(num(&b[field])?)
         };
-        let cash = accounts.iter().filter_map(|a| num(&a["cash_gbp"])).sum();
+        let capital = combined("starting_equity_gbp");
+        let cash = combined("cash_gbp");
         let mut points = Vec::new();
         let mut slots = [None, None];
         for row in controls(&v["equity"]) {
@@ -120,7 +125,7 @@ impl Portfolio {
         Some(self.value? - self.capital?)
     }
     pub fn exposure(&self) -> Option<D> {
-        Some(self.value? - self.cash)
+        self.value?.checked_sub(self.cash?)
     }
     pub fn drawdown(&self) -> Option<D> {
         let peak = self.points.iter().map(|p| p.1).chain(self.capital).max()?;
@@ -232,76 +237,5 @@ pub const PERIODS: [(&str, i64); 6] = [
     ("4h", 14400),
     ("1d", 86400),
 ];
-pub fn sample_bars(pair: &str, interval: &str) -> Vec<Bar> {
-    let step = PERIODS.iter().find(|p| p.0 == interval).unwrap().1;
-    let start = Utc::now().timestamp() / step * step - 480 * step;
-    let base = if pair.starts_with("BTC") {
-        35000.
-    } else {
-        1200.
-    };
-    let unscaled = |i: f64| {
-        base * (1.
-            + (i / 40.).sin() * 0.022
-            + (i / 9.).cos() * 0.007
-            + (i * 3.1).sin() * 0.002
-            + i / 14000.)
-    };
-    let scale = base / unscaled(480.0);
-    let price = |i| unscaled(i) * scale;
-    (0..480)
-        .map(|i| {
-            let open = price(i as f64);
-            let close = price(i as f64 + 1.);
-            Bar {
-                time: start + i * step,
-                open,
-                close,
-                high: open.max(close) * 1.001,
-                low: open.min(close) * 0.999,
-                volume: 2. + (i as f64).cos(),
-            }
-        })
-        .collect()
-}
-pub fn demo() -> V {
-    let now = Utc::now();
-    let stamp = |n: i64| (now - chrono::Duration::seconds(n)).to_rfc3339();
-    let mut equity = Vec::new();
-    let mut days = Vec::new();
-    let mut seed = 1833u64;
-    let mut walk = 0.;
-    let mut prev = 2000.;
-    let mut total = 2000.;
-    for i in 0..=720 {
-        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-        walk += ((seed >> 32) as f64 / u32::MAX as f64 - 0.5) * 3.4;
-        let t = i as f64;
-        total = 2000. + walk + t * 0.081 + (t / 21.).sin() * 4. + (t / 62.).sin() * 11.;
-        let at = stamp((720 - i) * 3600);
-        for (id, base) in [("strategy_a", total - 1000.), ("strategy_b", 1000.)] {
-            equity.push(
-                json!({"recorded_at_utc":at,"equity_gbp":format!("{base:.2}"),"account_id":id}),
-            );
-            if i % 24 == 0 {
-                days.push(json!({"account_id":id,"utc_date":&at[..10],"net_pnl_gbp":if id=="strategy_a"{format!("{:.2}",total-prev)}else{"0".into()},"fees_gbp":"0.12","trade_count":1}));
-            }
-        }
-        if i % 24 == 0 {
-            prev = total
-        }
-    }
-    days.reverse();
-    let a = json!({"account_id":"strategy_a","strategy_id":"trend_breakout","starting_equity_gbp":"1000","cash_gbp":format!("{:.2}",total-1350.)});
-    let b = json!({"account_id":"strategy_b","strategy_id":"range_mean_reversion","starting_equity_gbp":"1000","cash_gbp":"1000"});
-    let mut markets = Vec::new();
-    for (pair, px, regime) in [("BTC/GBP", "35000", "trend"), ("ETH/GBP", "1200", "range")] {
-        markets.push(json!({"symbol":pair,"last":px,"regime":regime,"adx":"28.22","rsi":"54.78","spread_bps":"2.82","atr_bps":"104.54","m5_bars":120,"h1_bars":120}));
-    }
-    let d = json!({"timestamp_utc":stamp(7),"summary":"Mixed headlines. Waiting for the next closed bar.","action_taken":"Market regime retained","effective_sources":{"regime":"regime","news":"regime","macro":"regime","local_model":"paused"},"features":{"trend":1,"range":1,"disrupted":0,"macro_window":false}});
-    json!({"mode":"paper","session_id":"example","accounts":[a,b],"equity":equity,"daily_stats":days,"health":{"status":"ok","feed_latency_ms":14,"kill_switch_engaged":false},
- "positions":[{"symbol":"BTC/GBP","account_id":"strategy_a","avg_entry_price":"34680.00","quantity":"0.01"}],
- "trades":[{"symbol":"BTC/GBP","account_id":"strategy_a","filled_at_utc":stamp(7882),"side":"buy","quantity":"0.01","price":"34680.00","fee_amount":"1.39","fee_asset":"GBP","fill_id":"example"}],
- "orders":[],"audit":[{"occurred_at_utc":stamp(23040),"kind":"Paper session started","reason":"Example portfolio"}],"decisions":[d],
- "telemetry":{"venue":"kraken","updated_at_utc":stamp(0),"markets":markets,"agent_brain":{"latest_decision":d,"news_bias":"Mixed","local_model":{"mode":"off"},"headlines":[]}}})
-}
+mod sample;
+pub use sample::{demo, sample_bars};

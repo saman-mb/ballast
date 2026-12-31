@@ -1,17 +1,17 @@
 //! The system menu sends intents to the desktop. It never talks to the engine.
-#[cfg(target_os = "linux")]
-mod linux;
 mod login;
+#[cfg(test)]
+mod tests;
 
-#[cfg(target_os = "linux")]
-pub use linux::configure;
+use crate::Desk;
 pub use login::autostart;
-
-use std::sync::mpsc;
-use tray_icon::{
-    menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem},
-    Icon, TrayIcon, TrayIconBuilder,
+use rune::{
+    App, AppHandle, CloseResponse, Tray, TrayError, TrayEvent, TrayIcon, TrayItem, TraySpec,
 };
+
+const APP_ICON: &[u8] = include_bytes!("../../ops/desktop/ballast.png");
+const TRAY_TEMPLATE: &[u8] = include_bytes!("../../ops/desktop/tray.png");
+const TRAY_COLOR: &[u8] = include_bytes!("../../ops/desktop/tray-color.png");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -24,138 +24,218 @@ pub enum Action {
     Privacy,
 }
 
+impl Action {
+    fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "open" => Some(Self::Open),
+            "ask" => Some(Self::Ask),
+            "activity" => Some(Self::Activity),
+            "halt" => Some(Self::Halt),
+            "settings" => Some(Self::Settings),
+            "quit" => Some(Self::Quit),
+            "privacy" => Some(Self::Privacy),
+            _ => None,
+        }
+    }
+
+    fn wakes_window(self) -> bool {
+        !matches!(self, Self::Privacy | Self::Quit)
+    }
+}
+
 pub struct Resident {
-    events: mpsc::Receiver<Action>,
-    #[cfg(not(target_os = "linux"))]
-    menu: NativeMenu,
-    #[cfg(target_os = "linux")]
-    menu: linux::GtkMenu,
-    last: (String, String),
+    tray: Tray,
+    readout: Readout,
+}
+
+fn can_hide(host: Option<bool>) -> bool {
+    host == Some(true)
+}
+
+fn close(host: Option<bool>, tx: &mut rune::Tx) -> CloseResponse {
+    if !can_hide(host) {
+        tx.quit();
+    }
+    CloseResponse::Close
+}
+
+/// Install on the main thread, before the first window. A missing system tray
+/// is a supported window-only configuration, including for login launches.
+pub fn configure(app: App<Desk>, background: bool) -> App<Desk> {
+    let _ = rune::set_app_icon(APP_ICON);
+    let handle = app.handle();
+    let Ok(mut resident) = Resident::new(handle.clone(), background) else {
+        return app;
+    };
+    let app = if background && resident.available() {
+        app.windowless()
+    } else {
+        app.keep_running()
+    };
+    handle.update(move |desk, _| {
+        resident.set_private(desk.prefs.privacy);
+        desk.tray = Some(resident);
+    });
+    app.on_close_request(|desk, tx| {
+        close(
+            desk.tray
+                .as_ref()
+                .and_then(|resident| resident.tray.host_shown()),
+            tx,
+        )
+    })
+}
+
+fn tray_icon() -> Result<TrayIcon, TrayError> {
+    if cfg!(target_os = "macos") {
+        Ok(TrayIcon::from_png_resized(TRAY_TEMPLATE, 22)?
+            .with_representation(TrayIcon::from_png_resized(TRAY_TEMPLATE, 44)?)
+            .template(true))
+    } else {
+        let mut icon = TrayIcon::from_png(TRAY_COLOR)?;
+        for size in [16, 20, 24, 32, 48] {
+            icon = icon.with_representation(TrayIcon::from_png_resized(TRAY_COLOR, size)?);
+        }
+        Ok(icon)
+    }
+}
+
+fn dispatch(handle: &AppHandle<Desk>, event: TrayEvent) {
+    let (action, token) = match event {
+        TrayEvent::Menu(id) => {
+            let Some(action) = Action::from_id(&id) else {
+                return;
+            };
+            (action, Tray::take_activation_token())
+        }
+        TrayEvent::Activate { token } => (Action::Open, token),
+        TrayEvent::HostChanged(shown) => {
+            if !shown {
+                // Never strand a closed window if Explorer or the panel goes away.
+                handle.show();
+            }
+            // Refresh the close behaviour described in Settings.
+            handle.update(|_, _| {});
+            return;
+        }
+        _ => return,
+    };
+    if action.wakes_window() {
+        match token {
+            Some(token) => handle.activate(token),
+            None => handle.open(),
+        }
+    }
+    handle.update(move |desk, tx| desk.menu(action, tx));
 }
 
 impl Resident {
-    pub fn new(ctx: egui::Context) -> Result<Self, String> {
-        #[cfg(target_os = "linux")]
-        let menu = linux::GtkMenu::new()?;
-        #[cfg(not(target_os = "linux"))]
-        let menu = NativeMenu::new()?;
-
-        let (sender, events) = mpsc::channel();
-        // The native event loop still runs when the root viewport is hidden.
-        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
-            dispatch(&ctx, &sender, &event.id.0);
-        }));
-        Ok(Self {
-            events,
-            menu,
-            last: Default::default(),
-        })
+    fn new(handle: AppHandle<Desk>, background: bool) -> Result<Self, TrayError> {
+        let readout = Readout::default();
+        let spec = TraySpec::new("dev.ballast.desktop", "Ballast", tray_icon()?)
+            .tooltip("Ballast · Connecting…")
+            .menu(readout.menu())
+            .menu_on_primary_click(true);
+        let (ready, resolved) = std::sync::mpsc::sync_channel(1);
+        let tray = Tray::new(spec, move |event| {
+            if matches!(event, TrayEvent::HostChanged(_)) {
+                let _ = ready.try_send(());
+            }
+            dispatch(&handle, event);
+        })?;
+        // Linux resolves the StatusNotifierItem host asynchronously. Only a
+        // background launch waits for the initial probe, never a running UI.
+        if background && tray.host_shown().is_none() {
+            let _ = resolved.recv_timeout(std::time::Duration::from_secs(1));
+        }
+        Ok(Self { tray, readout })
     }
 
-    pub fn poll(&mut self) -> Option<Action> {
-        self.events.try_recv().ok()
+    pub fn available(&self) -> bool {
+        can_hide(self.tray.host_shown())
     }
 
-    /// The caller supplies privacy-filtered text, optionally with a sparkline on line two.
-    pub fn update(&mut self, summary: &str, health: &str) {
-        if self.last.0 != summary || self.last.1 != health {
-            self.menu.update(summary, health);
-            summary.clone_into(&mut self.last.0);
-            health.clone_into(&mut self.last.1);
+    pub fn update(&mut self, summary: &str, health: &str, private: bool) {
+        if self.readout.update(summary, health, private) {
+            self.publish();
         }
     }
 
-    pub fn set_private(&self, private: bool) {
-        self.menu.set_private(private);
-    }
-}
-
-fn dispatch(ctx: &egui::Context, sender: &mpsc::Sender<Action>, id: &str) {
-    let action = match id {
-        "open" => Action::Open,
-        "ask" => Action::Ask,
-        "activity" => Action::Activity,
-        "halt" => Action::Halt,
-        "settings" => Action::Settings,
-        "quit" => Action::Quit,
-        "privacy" => Action::Privacy,
-        _ => return,
-    };
-    if sender.send(action).is_ok() {
-        if !matches!(action, Action::Privacy | Action::Quit) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        }
-        ctx.request_repaint();
-    }
-}
-
-struct NativeMenu {
-    tray: TrayIcon,
-    summary: MenuItem,
-    status: MenuItem,
-    privacy: CheckMenuItem,
-}
-
-impl NativeMenu {
-    fn new() -> Result<Self, String> {
-        let summary = MenuItem::new("Ballast", false, None);
-        let status = MenuItem::new("Paper · Connecting…", false, None);
-        let privacy = CheckMenuItem::with_id("privacy", "Privacy mode", true, false, None);
-        let action = |id: &str, label: &str| MenuItem::with_id(id, label, true, None);
-        let menu = Menu::with_items(&[
-            &summary,
-            &status,
-            &PredefinedMenuItem::separator(),
-            &action("open", "Open Ballast"),
-            &action("ask", "Ask Ballast…"),
-            &action("activity", "Activity"),
-            &PredefinedMenuItem::separator(),
-            &action("halt", "Halt trading…"),
-            &privacy,
-            &action("settings", "Settings…"),
-            &PredefinedMenuItem::separator(),
-            &action("quit", "Quit Ballast Desktop"),
-        ])
-        .map_err(|e| e.to_string())?;
-        #[cfg(target_os = "macos")]
-        let icon = decode(include_bytes!("../../ops/desktop/tray.png"))?;
-        #[cfg(not(target_os = "macos"))]
-        let icon = decode(include_bytes!("../../ops/desktop/tray-color.png"))?;
-        let icon =
-            Icon::from_rgba(icon.rgba, icon.width, icon.height).map_err(|e| e.to_string())?;
-        let tray = TrayIconBuilder::new()
-            .with_icon(icon)
-            .with_icon_as_template(true)
-            .with_menu_on_left_click(true)
-            .with_tooltip("Ballast · Paper")
-            .with_menu(Box::new(menu))
-            .build()
-            .map_err(|e| e.to_string())?;
-        Ok(Self {
-            tray,
-            summary,
-            status,
-            privacy,
-        })
-    }
-
-    fn set_private(&self, private: bool) {
-        if self.privacy.is_checked() != private {
-            self.privacy.set_checked(private);
+    /// Redact immediately, even when no new engine snapshot is due.
+    pub fn set_private(&mut self, private: bool) {
+        if self.readout.private != private {
+            self.readout.private = private;
+            self.publish();
         }
     }
 
-    fn update(&self, summary: &str, health: &str) {
-        let compact = summary.lines().next().unwrap_or_default();
-        self.tray.set_title(Some(compact));
-        let _ = self
-            .tray
-            .set_tooltip(Some(format!("Ballast · {compact}\n{health}")));
-        self.summary
-            .set_text(summary.replace('\n', "   ").replace('&', "&&"));
-        self.status.set_text(health.replace('&', "&&"));
+    fn publish(&self) {
+        let tooltip = self.readout.tooltip();
+        self.tray.set_title(self.readout.title());
+        self.tray.set_accessibility_label(&tooltip);
+        self.tray.set_tooltip(tooltip);
+        self.tray.set_menu(self.readout.menu());
+    }
+}
+
+struct Readout {
+    summary: String,
+    health: String,
+    private: bool,
+}
+
+impl Default for Readout {
+    fn default() -> Self {
+        Self {
+            summary: "Ballast".into(),
+            health: "Connecting…".into(),
+            private: false,
+        }
+    }
+}
+
+impl Readout {
+    fn update(&mut self, summary: &str, health: &str, private: bool) -> bool {
+        if self.summary == summary && self.health == health && self.private == private {
+            return false;
+        }
+        summary.clone_into(&mut self.summary);
+        health.clone_into(&mut self.health);
+        self.private = private;
+        true
+    }
+
+    fn summary(&self) -> &str {
+        if self.private {
+            "Hidden"
+        } else {
+            &self.summary
+        }
+    }
+
+    fn title(&self) -> &str {
+        self.summary().lines().next().unwrap_or_default()
+    }
+
+    fn tooltip(&self) -> String {
+        format!("Ballast · {}\n{}", self.title(), self.health)
+    }
+
+    fn menu(&self) -> Vec<TrayItem> {
+        vec![
+            TrayItem::action("summary", self.summary().replace('\n', "   ")).enabled(false),
+            TrayItem::action("health", &self.health).enabled(false),
+            TrayItem::Separator,
+            TrayItem::action("open", "Open Ballast"),
+            TrayItem::action("ask", "Ask Ballast…"),
+            TrayItem::action("activity", "Activity"),
+            TrayItem::Separator,
+            TrayItem::action("halt", "Halt trading…"),
+            TrayItem::check("privacy", "Privacy mode", self.private),
+            TrayItem::action("settings", "Settings…"),
+            TrayItem::Separator,
+            TrayItem::action("quit", "Quit Ballast Desktop"),
+        ]
     }
 }
 
@@ -186,26 +266,6 @@ pub fn with_chart(mut value: String, points: &[(i64, rust_decimal::Decimal)]) ->
     value
 }
 
-fn decode(bytes: &[u8]) -> Result<egui::IconData, String> {
-    let mut reader = png::Decoder::new(bytes)
-        .read_info()
-        .map_err(|e| e.to_string())?;
-    let mut rgba = vec![0; reader.output_buffer_size()];
-    let info = reader.next_frame(&mut rgba).map_err(|e| e.to_string())?;
-    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
-        return Err("Ballast icons require 8-bit RGBA".into());
-    }
-    Ok(egui::IconData {
-        rgba,
-        width: info.width,
-        height: info.height,
-    })
-}
-
-pub fn icon() -> Result<egui::IconData, String> {
-    decode(include_bytes!("../../ops/desktop/ballast.png"))
-}
-
 /// Called on a worker. Notification permission is optional.
 pub fn notify(title: &str, message: &str) {
     #[cfg(target_os = "macos")]
@@ -224,69 +284,4 @@ pub fn notify(title: &str, message: &str) {
         .summary(title)
         .body(message)
         .show();
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hidden_menu_wakes_the_root_viewport_for_interactive_actions_only() {
-        use egui::{ViewportCommand, ViewportId};
-        let ctx = egui::Context::default();
-        let (tx, rx) = mpsc::channel();
-        for (id, action) in [
-            ("open", Action::Open),
-            ("ask", Action::Ask),
-            ("activity", Action::Activity),
-            ("settings", Action::Settings),
-            ("halt", Action::Halt),
-            ("quit", Action::Quit),
-            ("privacy", Action::Privacy),
-        ] {
-            let _ = ctx.run(Default::default(), |ctx| {
-                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-            });
-            dispatch(&ctx, &tx, id);
-            assert_eq!(rx.try_recv().unwrap(), action);
-            let output = ctx.run(Default::default(), |_| {});
-            let commands = &output.viewport_output[&ViewportId::ROOT].commands;
-            let interactive = !matches!(action, Action::Quit | Action::Privacy);
-            assert_eq!(
-                commands.contains(&ViewportCommand::Visible(true)),
-                interactive
-            );
-            assert_eq!(commands.contains(&ViewportCommand::Focus), interactive);
-        }
-        dispatch(&ctx, &tx, "unknown");
-        assert!(rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn dropdown_sparkline_is_bounded_and_preserves_endpoints() {
-        assert_eq!(with_chart("—".into(), &[]), "—");
-        let points = (0..100).map(|i| (i, i.into())).collect::<Vec<_>>();
-        let text = with_chart("+£7.00".into(), &points);
-        let (title, line) = text.split_once('\n').unwrap();
-        assert_eq!(title, "+£7.00");
-        assert_eq!(line.chars().count(), 16);
-        assert!(line.starts_with('▁') && line.ends_with('█'));
-        assert_eq!(with_chart("£0.00".into(), &[points[0]; 2]), "£0.00\n▄▄");
-    }
-
-    #[test]
-    fn native_icons_are_square_with_alpha() {
-        for image in [
-            icon(),
-            decode(include_bytes!("../../ops/desktop/tray.png")),
-            decode(include_bytes!("../../ops/desktop/tray-color.png")),
-        ] {
-            let image = image.unwrap();
-            assert_eq!(image.width, image.height);
-            assert_eq!(image.rgba.len(), (image.width * image.height * 4) as usize);
-            assert!(image.rgba.as_chunks::<4>().0.iter().any(|p| p[3] == 0));
-            assert!(image.rgba.as_chunks::<4>().0.iter().any(|p| p[3] == 255));
-        }
-    }
 }

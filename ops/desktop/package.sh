@@ -23,7 +23,7 @@ macos() {
     arch=$(uname -m)
     copy_pair "$app/Contents/MacOS"
     mkdir -p "$app/Contents/Resources" "$iconset"
-    cp "$root"/desktop/assets/*-OFL.txt "$app/Contents/Resources/"
+    cp "$root"/desktop/assets/*.txt "$app/Contents/Resources/"
     for size in 16 32 128 256 512; do
         sips -z "$size" "$size" "$assets/ballast.png" --out "$iconset/icon_${size}x${size}.png" >/dev/null
         sips -z $((size * 2)) $((size * 2)) "$assets/ballast.png" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
@@ -64,7 +64,7 @@ linux() {
     [[ $(uname -m) == x86_64 ]] || { echo "Linux packaging requires x86_64" >&2; exit 1; }
     copy_pair "$app/usr/lib/ballast"
     mkdir -p "$app/$icons" "$app/$apps" "$app/usr/bin" "$app/usr/share/doc/ballast-desktop"
-    cp "$root"/desktop/assets/*-OFL.txt "$app/usr/share/doc/ballast-desktop/"
+    cp "$root"/desktop/assets/*.txt "$app/usr/share/doc/ballast-desktop/"
     cp "$assets/ballast.svg" "$app/$icons/"
     cp "$assets/dev.ballast.Desktop.desktop" "$app/$apps/"
     desktop-file-validate "$app/$apps/dev.ballast.Desktop.desktop"
@@ -76,7 +76,7 @@ Package: ballast-desktop
 Version: $version
 Architecture: amd64
 Maintainer: Ballast contributors
-Depends: libc6 (>= 2.39), libgtk-3-0t64 | libgtk-3-0, libdbus-1-3, libvulkan1, libxkbcommon0, libxkbcommon-x11-0, libegl1, libayatana-appindicator3-1 | libappindicator3-1
+Depends: libc6 (>= 2.39), libdbus-1-3, libvulkan1, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libwayland-client0
 Recommends: mesa-vulkan-drivers | vulkan-icd
 Description: Ballast paper trading desktop and local engine
 CONTROL

@@ -2,7 +2,7 @@
 name = "ballast-desktop"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.99"
 publish = false
 license = "UNLICENSED"
 
@@ -12,9 +12,12 @@ ballast-client = { path = "../ballast-client" }
 neap = "0.2.9"
 serde_yaml = "0.9"
 chrono-tz = "0.10"
-eframe = { version = "=0.32.3", default-features = false, features = ["wgpu", "accesskit", "default_fonts", "x11", "wayland", "persistence"] }
-egui = "=0.32.3"
-wgpu = "25.0.2"
+rune = { git = "https://github.com/anomalyco/rune", rev = "3f378893b11f0a789f16515534426b417f2ca0f2", default-features = false, features = [
+    "accessibility", "cpu-boot", "dbus", "desktop-shell", "tooling", "dx12-backend",
+    "embedded-fonts", "icons", "layer-effects", "macos-standard-menus", "metal-backend", "metal-wgsl-compiler",
+    "partial-damage", "png", "retained-paint", "svg", "text-edit", "text-full",
+    "virtual-list", "wayland-csd-frame", "wayland-csd-title", "wgsl-compiler", "x11",
+] }
 serde = {version="1", features=["derive"]}
 serde_json = "1"
 chrono = "0.4"
@@ -25,11 +28,8 @@ directories = "6"
 png = "0.17"
 clap = {version="4",features=["derive"]}
 sha2 = "0.10"
-tray-icon = { version = "0.21.3", default-features = false }
 notify-rust = { version = "=4.11.7", default-features = false, features = ["d"] }
-[target.'cfg(target_os = "linux")'.dependencies]
-gtk = "0.18"
-winit = {version="0.30",default-features=false,features=["x11"]}
+ron = "0.10.1"
 [target.'cfg(target_os = "windows")'.dependencies]
 winreg = "0.55"
 

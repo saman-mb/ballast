@@ -1,0 +1,10 @@
+# Fetch Rune's pinned commit directly, including on clean CI runners.
+[net]
+git-fetch-with-cli = true
+
+# Use rustc's bundled linker for Rune's large native Windows builds.
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"
+
+[target.aarch64-pc-windows-msvc]
+linker = "rust-lld"

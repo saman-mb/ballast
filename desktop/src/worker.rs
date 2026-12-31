@@ -42,6 +42,8 @@ pub struct Prefs {
     pub reviewed: std::collections::BTreeMap<String, i64>,
     pub pair: String,
     pub interval: String,
+    pub chart_layout: crate::charts::Layout,
+    pub window: Option<crate::window::Placement>,
     pub range: usize,
     pub local_time: bool,
     pub filters: Vec<String>,
@@ -69,6 +71,8 @@ impl Default for Prefs {
             reviewed: Default::default(),
             pair: "BTC/GBP".into(),
             interval: "5m".into(),
+            chart_layout: Default::default(),
+            window: None,
             range: 5,
             local_time: false,
             filters: vec![],
@@ -95,10 +99,14 @@ impl Prefs {
             })
             .optional()
             .map_err(|e| e.to_string())?;
-        match raw {
-            Some(s) => serde_json::from_str(&s).map_err(|e| e.to_string()),
-            None => Ok(Self::default()),
+        let data: V =
+            serde_json::from_str(raw.as_deref().unwrap_or("{}")).map_err(|e| e.to_string())?;
+        let migrate = data.get("chart_layout").is_none();
+        let mut prefs = serde_json::from_value(data).map_err(|e| e.to_string())?;
+        if migrate {
+            crate::window::import(root, &mut prefs);
         }
+        Ok(prefs)
     }
     fn save(&self, root: &Path) -> Result<(), String> {
         let mut p = self.clone();
@@ -128,11 +136,11 @@ pub enum Job {
     },
     Launch(String, String),
     ClearStopped(String),
-    Ask(String, String, u16, String),
+    Ask(u64, String, String, u16, String),
     Discover(u16),
     Login(bool, bool),
     Alert(String, String),
-    Image(egui::ColorImage),
+    Image(rune::FramePixels),
     Study(crate::research::Request),
 }
 #[derive(Debug)]
@@ -142,7 +150,8 @@ pub enum Event {
     Disconnected(String),
     Bars(String, String, Result<V, String>),
     Message(String),
-    Reply(String, String, Page),
+    Reply(u64, String, String, Page),
+    ControlResult(String),
     Models(Vec<String>),
     Login(bool, bool),
     Study(String),
@@ -286,38 +295,22 @@ fn legacy(port: u16) -> Result<V, String> {
         serde_json::json!({"mode":"paper","session_id":"legacy","health":health,"telemetry":get("telemetry")?}),
     )
 }
-fn export(root: &Path, image: egui::ColorImage) -> Result<String, String> {
+fn export(root: &Path, image: rune::FramePixels) -> Result<String, String> {
     let path = root.join(format!(
         "Ballast-{}.png",
         chrono::Utc::now().format("%Y%m%d-%H%M%S")
     ));
-    write_png(&path, &image)?;
+    let png = image.to_png().ok_or("Unable to encode screenshot")?;
+    fs::write(&path, png).map_err(|e| e.to_string())?;
     Ok(format!("Saved {}", path.display()))
 }
-pub fn write_png(path: &Path, image: &egui::ColorImage) -> Result<(), String> {
-    let file = fs::File::create(path).map_err(|e| e.to_string())?;
-    let mut enc = png::Encoder::new(file, image.width() as u32, image.height() as u32);
-    enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Eight);
-    let mut writer = enc.write_header().map_err(|e| e.to_string())?;
-    writer
-        .write_image_data(
-            &image
-                .pixels
-                .iter()
-                .flat_map(|p| p.to_srgba_unmultiplied())
-                .collect::<Vec<_>>(),
-        )
-        .map_err(|e| e.to_string())?;
-    writer.finish().map_err(|e| e.to_string())
-}
 type Emit = std::sync::Arc<dyn Fn(Event) + Sync + Send>;
-pub fn run(root: PathBuf, ctx: egui::Context) -> Link {
+pub fn run(root: PathBuf, wake: rune::Waker) -> Link {
     let (tx, requests) = mpsc::channel();
     let (events, rx) = mpsc::channel();
     let emit: Emit = std::sync::Arc::new(move |e| {
         if events.send(e).is_ok() {
-            ctx.request_repaint()
+            wake()
         }
     });
     std::thread::spawn(move || {
@@ -331,7 +324,7 @@ pub fn run(root: PathBuf, ctx: egui::Context) -> Link {
         let mut candles = Instant::now();
         loop {
             let job = requests.recv_timeout(next.saturating_duration_since(Instant::now()));
-            let failed = |err| emit(Event::Message(err));
+            let completed = |message| emit(Event::ControlResult(message));
             match job {
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Ok(Job::Flush(done)) => {
@@ -347,7 +340,7 @@ pub fn run(root: PathBuf, ctx: egui::Context) -> Link {
                 }
                 Ok(Job::Save(p)) => {
                     if let Err(e) = p.save(&root) {
-                        failed(e)
+                        emit(Event::Message(e))
                     }
                 }
                 Ok(Job::Chart(pair, interval)) => {
@@ -357,9 +350,9 @@ pub fn run(root: PathBuf, ctx: egui::Context) -> Link {
                 }
                 Ok(Job::ClearStopped(reason)) => {
                     if source == Source::Managed && client.is_none() && child.is_none() {
-                        failed(stopped_clear(&profile, &reason).unwrap_or_else(|e| e))
+                        completed(stopped_clear(&profile, &reason).unwrap_or_else(|e| e))
                     } else {
-                        failed("Stop the managed paper session first.".into())
+                        completed("Stop the managed paper session first.".into())
                     }
                 }
                 Ok(Job::Launch(venue, pairs)) => {
@@ -371,12 +364,12 @@ pub fn run(root: PathBuf, ctx: egui::Context) -> Link {
                         match launch(&profile, &venue, &pairs) {
                             Ok(h) => {
                                 child = Some(h);
-                                failed("Starting paper engine…".into())
+                                completed("Starting paper engine…".into())
                             }
-                            Err(e) => failed(e),
+                            Err(e) => completed(e),
                         }
                     } else {
-                        failed("A session already exists. No duplicate engine started.".into())
+                        completed("A session already exists. No duplicate engine started.".into())
                     }
                     next = Instant::now();
                 }
@@ -391,10 +384,10 @@ pub fn run(root: PathBuf, ctx: egui::Context) -> Link {
                         .filter(|c| c.session_id() == session && latest["revision"] == revision)
                     {
                         let result = control_command(change, reason).and_then(|cmd| c.command(cmd));
-                        failed(result.unwrap_or_else(|e| e));
+                        completed(result.unwrap_or_else(|e| e));
                         next = Instant::now()
                     } else {
-                        failed("Session changed. Review the action again.".into())
+                        completed("Session changed. Review the action again.".into())
                     }
                 }
                 Ok(other) => {
@@ -406,9 +399,10 @@ pub fn run(root: PathBuf, ctx: egui::Context) -> Link {
                         V::Null
                     };
                     std::thread::spawn(move || match other {
-                        Job::Ask(q, session, port, id) => {
+                        Job::Ask(request, q, session, port, id) => {
                             if evidence["session_id"] != session {
                                 send(Event::Reply(
+                                    request,
                                     session,
                                     "Session changed. Ask again.".into(),
                                     Page::Risk,
@@ -428,7 +422,7 @@ pub fn run(root: PathBuf, ctx: egui::Context) -> Link {
                                     "\nLocal model unavailable or invalid. Used built-in analysis.",
                                 )
                             }
-                            send(Event::Reply(session, text, page))
+                            send(Event::Reply(request, session, text, page))
                         }
                         Job::Study(request) => send(Event::Study(
                             crate::research::run(request).unwrap_or_else(|e| e),
@@ -458,15 +452,16 @@ pub fn run(root: PathBuf, ctx: egui::Context) -> Link {
                 if let Ok(Some(status)) = handle.try_wait() {
                     child = None;
                     if !status.success() {
-                        failed(format!(
+                        emit(Event::Message(format!(
                             "Engine exited. Review {}",
                             profile.join("engine.log").display()
-                        ))
+                        )))
                     }
                 }
             }
             let result = match &source {
                 Source::Welcome => continue,
+                Source::Demo if !latest.is_null() => continue,
                 Source::Demo => Ok(demo()),
                 Source::Legacy(port) => legacy(*port),
                 other => {
@@ -510,6 +505,31 @@ pub fn run(root: PathBuf, ctx: egui::Context) -> Link {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn existing_chart_display_settings_migrate_once_without_touching_the_old_file() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("layout.ron");
+        let legacy = r#"{ "egui": "(data:([(42,(type_id:(12),ron:\"other\",generation:1)),(43,(type_id:(13),ron:\"(plots:((style:Line,enabled:(true,false,false,false,false,false,false,false,false,false),overview:true,events:false,previous:false),(style:Ohlc,enabled:(false,true,false,false,false,false,false,false,false,false),overview:false,events:true,previous:false)),detached:true,window_size:(920.0,610.0),zoom:Some(55))\",generation:1))]))","window":"(inner_size_points:Some((x:857.0,y:608.0)),fullscreen:false)" }"#;
+        fs::write(&path, legacy).unwrap();
+        let conn = store(root.path()).unwrap();
+        conn.execute(
+            "INSERT INTO preferences VALUES('desktop',?1)",
+            [r#"{"theme":"Dark"}"#],
+        )
+        .unwrap();
+        let mut p = Prefs::read(root.path()).unwrap();
+        let chart = serde_json::to_value(&p.chart_layout).unwrap();
+        assert_eq!(chart["zoom"], 55);
+        assert_eq!(chart["plots"][0]["style"], "Line");
+        assert_eq!(chart["detached"], true);
+        assert_eq!(p.theme, "Dark");
+        assert_eq!(p.window.unwrap().points(), (857., 608.));
+        p.chart_layout = Default::default();
+        p.save(root.path()).unwrap();
+        assert!(Prefs::read(root.path()).unwrap().chart_layout == Default::default());
+        assert_eq!(fs::read_to_string(&path).unwrap(), legacy);
+    }
+
     #[test]
     fn history_is_local_and_opt_in() {
         let folder = tempfile::tempdir().unwrap();

@@ -273,7 +273,9 @@ fn hardware() -> (usize, String) {
 pub struct Local {
     hardware: Option<(usize, String)>,
     choice: usize,
-    exe: String,
+    exe: rune::TextEdit,
+    cache_path: Option<PathBuf>,
+    installed: bool,
     notice: String,
     work: Option<Work>,
     server: Option<Server>,
@@ -288,7 +290,7 @@ impl Local {
     }
 
     fn start(&mut self, path: PathBuf) -> Result<(), String> {
-        let exe = Path::new(self.exe.trim());
+        let exe = Path::new(self.exe.text.trim());
         if !exe.is_absolute() || !exe.is_file() {
             return Err("Enter the full path of your installed llama-server executable.".into());
         }
@@ -336,7 +338,10 @@ impl Local {
         };
         self.work = None;
         match result {
-            Done::Download => self.notice = "Verified and saved locally.".into(),
+            Done::Download => {
+                self.installed = true;
+                self.notice = "Verified and saved locally.".into();
+            }
             Done::Verified(path) => self.start(path)?,
             Done::Listening => {
                 if let Some(s) = &mut self.server {
@@ -348,110 +353,159 @@ impl Local {
         Ok(false)
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui) -> Option<(u16, String)> {
-        let connected = self.poll().unwrap_or_else(|err| {
+    pub fn prepare(&mut self) {
+        if self.hardware.is_none() {
+            let hardware = hardware();
+            self.choice = hardware.0;
+            self.hardware = Some(hardware);
+            if let Some(path) = find_server() {
+                self.exe.replace_text(path.to_string_lossy().into_owned());
+            }
+        }
+        self.locate();
+    }
+
+    fn locate(&mut self) {
+        self.cache_path = directories::ProjectDirs::from("dev", "Ballast", "Ballast").map(|dirs| {
+            dirs.data_local_dir()
+                .join("models")
+                .join(MODELS[self.choice].file())
+        });
+        self.installed = self.cache_path.as_ref().is_some_and(|p| p.is_file());
+    }
+
+    pub fn refresh(&mut self, tx: &mut rune::Tx) -> bool {
+        let active = self.work.is_some();
+        if !active && self.server.is_none() {
+            return false;
+        }
+        let failed = if let Err(e) = self.poll() {
             self.server = None;
             self.work = None;
-            self.notice = err;
+            self.notice = e;
+            true
+        } else {
             false
-        });
-        ui.strong("Local topic routing");
-        ui.label(
-            "Optional. A local model classifies questions. Ballast still computes the answers.",
-        );
-        if let Some((port, _)) = self.endpoint() {
-            ui.horizontal(|ui| {
-                ui.label(format!("Running on 127.0.0.1 · port {port}"));
-                if ui.button("Stop server").clicked() {
-                    self.server = None;
-                }
-            });
-            return if connected { self.endpoint() } else { None };
-        }
-        if self.hardware.is_none() {
-            let info = hardware();
-            self.choice = info.0;
-            self.hardware = Some(info);
-            if let Some(path) = find_server() {
-                self.exe = path.to_string_lossy().into_owned();
-            }
-        }
-        let (index, details) = self.hardware.as_ref().unwrap();
-        ui.small(format!("{details} · Recommended {}B", MODELS[*index].size));
-        if let Some(w) = &self.work {
-            ui.ctx().request_repaint_after(Duration::from_millis(200));
-            ui.label(w.label);
-            let bytes = w.progress.bytes.load(Relaxed);
-            if bytes > 0 {
-                ui.add(
-                    egui::ProgressBar::new(bytes as f32 / MODELS[self.choice].bytes as f32)
-                        .show_percentage(),
-                );
-            }
-            if ui.button("Cancel").clicked() {
-                self.work = None;
-                self.server = None;
-                self.notice = "Cancelled".into();
-            }
-            return None;
-        }
-        ui.horizontal_wrapped(|ui| {
-            for (i, m) in MODELS.iter().enumerate() {
-                if ui
-                    .selectable_value(
-                        &mut self.choice,
-                        i,
-                        format!("Qwen 2.5 {}B · {} MB", m.size, m.bytes / 1_000_000),
-                    )
-                    .changed()
-                {
-                    self.notice.clear()
-                }
-            }
-        });
-        let model = MODELS[self.choice];
-        let Some(dirs) = directories::ProjectDirs::from("dev", "Ballast", "Ballast") else {
-            ui.label("Model folder unavailable");
-            return None;
         };
-        let path = dirs.data_local_dir().join("models").join(model.file());
-        ui.small(path.display().to_string());
-        ui.small("Q4_K_M · A separate llama.cpp installation is required. Closing Ballast stops its server.");
-        if path.is_file() {
-            ui.label("Path to your installed llama-server");
-            ui.add(egui::TextEdit::singleline(&mut self.exe).desired_width(f32::INFINITY));
-            if ui
-                .add_enabled(
-                    !self.exe.trim().is_empty(),
-                    egui::Button::new("Verify and start on loopback"),
+        if self.work.is_some() {
+            tx.wake_after(Duration::from_millis(200));
+        } else if self.server.is_some() {
+            tx.wake_after(Duration::from_secs(2));
+        }
+        active || failed
+    }
+
+    pub fn show(&self, k: crate::Ink) -> rune::El {
+        use crate::{style::*, Desk};
+        let mut panel = rune::col().gap(12.);
+        if let Some((port, _)) = self.endpoint() {
+            return panel.child(
+                line()
+                    .child(k.dot(k.up))
+                    .child(k.body(format!("Running on 127.0.0.1 · port {port}")))
+                    .child(
+                        k.button("stop-local", "Stop server", false)
+                            .on_press(|s: &mut Desk| s.local.server = None),
+                    ),
+            );
+        }
+        if let Some((index, details)) = &self.hardware {
+            panel = panel.child(
+                k.label(format!("{details} · Recommended {}B", MODELS[*index].size))
+                    .wrap(),
+            );
+        }
+        if let Some(work) = &self.work {
+            let progress =
+                work.progress.bytes.load(Relaxed) as f32 / MODELS[self.choice].bytes as f32;
+            return panel
+                .child(
+                    line()
+                        .child(k.body(work.label))
+                        .child(k.label(format!("{:.0}%", progress * 100.)))
+                        .child(space())
+                        .child(k.button("cancel-setup", "Cancel", false).on_press(
+                            |s: &mut Desk| {
+                                s.local.work = None;
+                                s.local.server = None;
+                                s.local.notice = "Cancelled".into();
+                                s.local.locate();
+                            },
+                        )),
                 )
-                .clicked()
-            {
-                self.notice.clear();
-                self.work = Some(Work::run("Checking SHA-256", move |p| {
-                    verify(
-                        File::open(&path).map_err(|e| e.to_string())?,
-                        std::io::sink(),
-                        model,
-                        p,
-                    )?;
-                    Ok(Done::Verified(path))
-                }));
-            }
-        } else if ui
-            .button("Download GGUF from Qwen on Hugging Face")
-            .clicked()
-        {
-            self.notice.clear();
-            self.work = Some(Work::run("Downloading and checking SHA-256", move |p| {
-                download(&path, model, p)?;
-                Ok(Done::Download)
-            }));
+                .child(
+                    rune::el().h(4.).fill(k.rule).child(
+                        rune::el()
+                            .h_full()
+                            .w_frac(progress.clamp(0., 1.))
+                            .fill(k.up),
+                    ),
+                );
+        }
+        panel = panel.child(flow().children(MODELS.iter().enumerate().map(|(i, m)| {
+            k.button(
+                format!("local-model-{i}"),
+                format!("Qwen 2.5 {}B · {} MB", m.size, m.bytes / 1_000_000),
+                self.choice == i,
+            )
+            .on_press(move |s: &mut Desk| {
+                s.local.choice = i;
+                s.local.notice.clear();
+                s.local.locate();
+            })
+        })));
+        let Some(path) = self.cache_path.clone() else {
+            return panel.child(k.label("Model folder unavailable."));
+        };
+        let model = MODELS[self.choice];
+        panel=panel.child(k.label(path.display().to_string()).wrap().selectable(true))
+            .child(k.label("Q4_K_M weights require a separate llama.cpp installation. Quitting Ballast stops its local server.").wrap());
+        if self.installed {
+            panel = panel
+                .child(
+                    k.field("model-server", "Full path to llama-server", &self.exe)
+                        .on_edit(|s: &mut Desk| &mut s.local.exe),
+                )
+                .child(
+                    k.button("start-local", "Verify and start on loopback", false)
+                        .self_start()
+                        .disabled(self.exe.text.trim().is_empty())
+                        .on_press(move |s: &mut Desk| {
+                            let path = path.clone();
+                            s.local.notice.clear();
+                            s.local.work = Some(Work::run("Checking SHA-256", move |p| {
+                                verify(
+                                    File::open(&path).map_err(|e| e.to_string())?,
+                                    std::io::sink(),
+                                    model,
+                                    p,
+                                )?;
+                                Ok(Done::Verified(path))
+                            }));
+                        }),
+                );
+        } else {
+            panel = panel.child(
+                k.button(
+                    "download-local",
+                    "Download GGUF from Qwen on Hugging Face",
+                    false,
+                )
+                .self_start()
+                .on_press(move |s: &mut Desk| {
+                    let path = path.clone();
+                    s.local.notice.clear();
+                    s.local.work = Some(Work::run("Downloading and checking SHA-256", move |p| {
+                        download(&path, model, p)?;
+                        Ok(Done::Download)
+                    }));
+                }),
+            );
         }
         if !self.notice.is_empty() {
-            ui.label(&self.notice);
+            panel = panel.child(k.label(&self.notice).wrap().color(k.gold));
         }
-        None
+        panel
     }
 }
 

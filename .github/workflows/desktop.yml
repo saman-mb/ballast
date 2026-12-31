@@ -17,6 +17,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04, macos-15, macos-15-intel, windows-2025]
     env:
+      CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
@@ -25,25 +26,31 @@ jobs:
         with:
           toolchain: 1.89.0
           components: rustfmt, clippy
-      - name: GTK and packaging tools
+      - name: Install the desktop toolchain
+        run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy
+      - name: Linux desktop and packaging tools
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev libayatana-appindicator3-dev libdbus-1-dev libxkbcommon-dev libwayland-dev libx11-dev desktop-file-utils squashfs-tools
+          sudo apt-get install -y libdbus-1-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libx11-6 libvulkan1 desktop-file-utils squashfs-tools
       - name: Format, lint and test
         shell: bash
         run: |
           set -euo pipefail
           for crate in ballast-protocol ballast-client desktop; do
-            cargo fmt --manifest-path "$crate/Cargo.toml" --check
-            cargo clippy --manifest-path "$crate/Cargo.toml" --locked --all-targets -- -D warnings
-            cargo test --manifest-path "$crate/Cargo.toml" --locked --all-targets
+            (
+              cd "$crate"
+              unset RUSTUP_TOOLCHAIN
+              cargo fmt --check
+              cargo clippy --locked --all-targets -- -D warnings
+              cargo test --locked --all-targets
+            )
           done
       - name: Build native binaries
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --manifest-path desktop/Cargo.toml --locked --release --bin ballast-desktop
+          (cd desktop && unset RUSTUP_TOOLCHAIN && cargo build --locked --release --bin ballast-desktop)
           cargo build --manifest-path engine/Cargo.toml --locked --release --bin ballast-engine
       - name: Package native app
         if: runner.os != 'Windows'
@@ -55,12 +62,21 @@ jobs:
           docker run --rm --shm-size=256m -v "$PWD/desktop/target/dist:/packages:ro" ubuntu:24.04 bash -euc '
             export DEBIAN_FRONTEND=noninteractive
             apt-get update -qq
-            apt-get install -y --no-install-recommends /packages/ballast-desktop*.deb xvfb xauth mesa-vulkan-drivers dbus-x11
+            apt-get install -y --no-install-recommends /packages/ballast-desktop*.deb xvfb xauth mesa-vulkan-drivers dbus-x11 xdotool
             /usr/lib/ballast/ballast-engine --help > /dev/null
             export XDG_RUNTIME_DIR=/tmp/ballast-runtime LIBGL_ALWAYS_SOFTWARE=1
             mkdir -m 700 "$XDG_RUNTIME_DIR"
-            timeout 90s xvfb-run -a dbus-run-session -- ballast-desktop --demo --capture /tmp/portfolio.png
-            test -s /tmp/portfolio.png
+            for page in portfolio markets; do
+              timeout 90s ballast-desktop --demo --page "$page" --capture "/tmp/$page.png"
+              test -s "/tmp/$page.png"
+            done
+            timeout 90s xvfb-run -a dbus-run-session -- bash -eu << "SMOKE"
+          ballast-desktop --demo --profile /tmp/preview &
+          pid=$!
+          trap "kill $pid 2>/dev/null || true" EXIT
+          timeout 60s xdotool search --sync --onlyvisible --name "^Ballast$"
+          kill -0 "$pid"
+          SMOKE
           '
       - name: Package per-user Windows installer
         if: runner.os == 'Windows'
