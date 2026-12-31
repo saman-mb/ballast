@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use ballast_engine::{
-    adapter::kraken::clocks::{ClockStatus, ShadowClock},
+    adapter::kraken::clocks::{ClockStatus, ClockStep, ShadowClock},
     config::{load_allowlist_yaml, load_risk_limits_yaml},
     runtime::{validate_env_mode, DaemonConfig},
     transport::PublicHttpClient,
@@ -23,6 +23,16 @@ struct Args {
     /// Additional M5 closes to observe after the initial M5/H1 snapshots.
     #[arg(long, default_value_t = 0)]
     slots: u32,
+}
+
+fn sample_complete(step: &ClockStep, evaluated: chrono::DateTime<Utc>) -> bool {
+    match step.status {
+        ClockStatus::Bootstrap => true,
+        ClockStatus::Partial | ClockStatus::Timely | ClockStatus::Empty => {
+            step.in_time_at(evaluated)
+        }
+        _ => false,
+    }
 }
 
 async fn sample(mut clock: ShadowClock, http: &PublicHttpClient, slots: u32) -> bool {
@@ -47,14 +57,10 @@ async fn sample(mut clock: ShadowClock, http: &PublicHttpClient, slots: u32) -> 
         evidence["checked_utc"] = json!(evaluated);
         evidence["clock_uncertainty_ms"] = json!(null);
         evidence["candle_available"] = json!(step.candidate_at(evaluated).is_some());
+        let passed = sample_complete(&step, evaluated);
+        evidence["observation_complete"] = json!(passed);
         println!("{evidence}");
-        complete &= matches!(
-            step.status,
-            ClockStatus::Bootstrap
-                | ClockStatus::Partial
-                | ClockStatus::Timely
-                | ClockStatus::Empty
-        );
+        complete &= passed;
     }
     complete
 }
@@ -79,4 +85,54 @@ async fn main() -> Result<ExitCode, Box<dyn Error>> {
     } else {
         ExitCode::FAILURE
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ballast_engine::risk::DailyControlsConfig;
+    use chrono::Duration;
+
+    fn initial() -> (ShadowClock, chrono::DateTime<Utc>) {
+        let at = chrono::DateTime::from_timestamp(300, 0).unwrap();
+        let start = at + Duration::seconds(1);
+        let mut clock = ShadowClock::new(Symbol::parse("BTC/GBP").unwrap(), M5, start).unwrap();
+        let boot = clock.observe(at, &body(0), start, start);
+        assert!(sample_complete(&boot, at + Duration::days(1)));
+        (clock, at + Duration::minutes(5))
+    }
+
+    fn body(open: i64) -> String {
+        let row = |t| json!([t, "100", "102", "98", "101", "100", "1", 1]);
+        json!({"error":[],"result":{"XXBTZGBP":[row(open),row(open+300)]}}).to_string()
+    }
+
+    fn deadline() -> Duration {
+        Duration::seconds(DailyControlsConfig::default().stale_feed_halt_seconds)
+    }
+
+    #[test]
+    fn late_partial_is_incomplete_even_when_the_rest_bar_is_exact() {
+        let (mut clock, first) = initial();
+        let late = first + deadline() + Duration::nanoseconds(1);
+        let partial = clock.observe(first, &body(300), first, late);
+        assert_eq!(partial.status, ClockStatus::Partial);
+        assert!(!sample_complete(&partial, late));
+    }
+
+    #[test]
+    fn expiry_between_processing_and_the_final_check_fails_the_sample() {
+        let (mut clock, first) = initial();
+        let partial = clock.observe(first, &body(300), first, first);
+        assert!(sample_complete(&partial, first));
+        let next = first + Duration::minutes(5);
+        let step = clock.observe(next, &body(600), next, next);
+        assert_eq!(step.status, ClockStatus::Timely);
+        assert!(sample_complete(&step, next + deadline()));
+        assert!(!sample_complete(
+            &step,
+            next + deadline() + Duration::nanoseconds(1)
+        ));
+        assert!(!sample_complete(&step, next - Duration::nanoseconds(1)));
+    }
 }

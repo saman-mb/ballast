@@ -431,3 +431,47 @@ fn full_window_excludes_the_trailing_row_and_keeps_its_bound_while_advancing() {
     assert_eq!(excessive.status, ClockStatus::Invalid);
     assert!(excessive.history.is_empty());
 }
+
+#[test]
+fn a_partial_session_can_warm_up_only_from_a_whole_committed_replacement() {
+    let resumed = || {
+        let mut clock = clock(450);
+        clock.observe(at(300), &raw(&[row(0), row(300)]), at(451), at(452));
+        clock
+    };
+    for incomplete in [
+        vec![row(0), row(300)],
+        vec![row(450), row(600)],
+        vec![row(300), row(750)],
+    ] {
+        let mut c = resumed();
+        let step = observe(&mut c, 600, &incomplete);
+        assert_eq!(step.contiguous, 0);
+        assert!(step.history.is_empty());
+        assert!(step.target().is_none());
+        let recovered = observe(&mut c, 900, &[row(300), row(600), row(900)]);
+        assert_eq!(recovered.status, ClockStatus::Recovered);
+        assert!(recovered.candidate_at(at(902)).is_none());
+    }
+    let verified = observe(&mut resumed(), 600, &[row(300), row(600)]);
+    assert_eq!(verified.status, ClockStatus::Partial);
+    assert_eq!(verified.contiguous, 2);
+    assert_eq!(verified.history[0].open_time, at(300));
+    assert_eq!(verified.history[0].close_time, at(600));
+    assert!(verified.candidate_at(at(602)).is_none());
+}
+
+#[test]
+fn bad_processing_time_preserves_the_latest_known_receipt_across_slots() {
+    let mut c = seeded();
+    let broken = c.observe(at(600), &raw(&[row(300), row(600)]), at(930), at(610));
+    assert_eq!(broken.status, ClockStatus::ClockError);
+    let rewound = c.observe(
+        at(900),
+        &raw(&[row(300), row(600), row(900)]),
+        at(920),
+        at(921),
+    );
+    assert_eq!(rewound.status, ClockStatus::ClockError);
+    assert!(rewound.history.is_empty());
+}

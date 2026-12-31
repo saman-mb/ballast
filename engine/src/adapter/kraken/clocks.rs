@@ -71,12 +71,21 @@ impl ClockStep {
             .filter(|bar| bar.close_time == self.scheduled_utc)
     }
 
+    /// Check chronology and the original feed deadline again at the point of use.
+    #[must_use]
+    pub fn in_time_at(&self, now: UtcTimestamp) -> bool {
+        self.received_in_time
+            && self.processed_in_time
+            && now >= self.processed_utc
+            && now - self.scheduled_utc <= max_age()
+    }
+
     /// A candle can still expire in a queue. This says nothing about book or strategy readiness.
     #[must_use]
     pub fn candidate_at(&self, now: UtcTimestamp) -> Option<&ClosedCandle> {
         self.candidate
             .as_ref()
-            .filter(|bar| now >= self.processed_utc && now - bar.close_time <= max_age())
+            .filter(|bar| bar.close_time == self.scheduled_utc && self.in_time_at(now))
     }
 }
 
@@ -133,7 +142,7 @@ pub struct ShadowClock {
     rows: Vec<Verified>,
     sequence: u64,
     last_slot: Option<UtcTimestamp>,
-    last_processed: UtcTimestamp,
+    last_observed: UtcTimestamp,
     recovering: bool,
 }
 
@@ -160,7 +169,7 @@ impl ShadowClock {
             rows: Vec::new(),
             sequence: 0,
             last_slot: None,
-            last_processed: started,
+            last_observed: started,
             recovering: false,
         })
     }
@@ -195,14 +204,17 @@ impl ShadowClock {
             let response = self.receive(Err(ClockStatus::Invalid), Utc::now());
             return self.finish(scheduled, response, Utc::now());
         };
-        self.poll_with(scheduled, Elapsed::from_secs(15), || http.get_text(&url))
-            .await
+        self.poll_with(scheduled, Elapsed::from_secs(15), Utc::now, || {
+            http.get_text(&url)
+        })
+        .await
     }
 
     async fn poll_with<F, Fut>(
         &mut self,
         scheduled: UtcTimestamp,
         timeout: Elapsed,
+        mut now: impl FnMut() -> UtcTimestamp,
         mut get: F,
     ) -> ClockStep
     where
@@ -217,9 +229,15 @@ impl ShadowClock {
                 Ok(Err(_)) => Err(ClockStatus::TransportError),
                 Err(_) => Err(ClockStatus::Timeout),
             };
-            let response = self.receive(body.as_deref().map_err(|status| *status), Utc::now());
-            if retries.len() < 2 && response.observed - scheduled <= max_age() {
+            let response = self.receive(body.as_deref().map_err(|status| *status), now());
+            if retries.len() < 2
+                && response.observed >= scheduled.max(self.last_observed)
+                && response.observed - scheduled <= max_age()
+            {
                 if let Some(reason) = response.retry_reason(scheduled) {
+                    // Preserve the chronology of cached responses and transport
+                    // failures as well as the terminal response.
+                    self.last_observed = response.observed;
                     let delay = Elapsed::from_secs(1 << retries.len());
                     retries.push(Retry {
                         observed_utc: response.observed,
@@ -230,7 +248,7 @@ impl ShadowClock {
                     continue;
                 }
             }
-            let mut step = self.finish(scheduled, response, Utc::now());
+            let mut step = self.finish(scheduled, response, now());
             step.attempts += retries.len() as u32;
             step.retries = retries;
             step.elapsed_ms = Some(started.elapsed().as_millis());
@@ -388,13 +406,16 @@ impl ShadowClock {
                 .rem_euclid(self.interval.seconds())
                 != 0
             || received < scheduled_utc
-            || received < self.last_processed
+            || received < self.last_observed
             || processed_utc < received
         {
+            self.last_observed = self.last_observed.max(received).max(processed_utc);
+            step.received_in_time = false;
+            step.processed_in_time = false;
             self.recovering = true;
             return step;
         }
-        self.last_processed = processed_utc;
+        self.last_observed = processed_utc;
         if self.last_slot.is_some_and(|last| scheduled_utc < last) {
             step.status = OutOfOrder;
             return step;
@@ -481,7 +502,7 @@ mod tests {
     #[tokio::test]
     async fn timeout_never_forges_an_arrival() {
         let (mut clock, due) = old_clock();
-        let future = clock.poll_with(due, Elapsed::from_millis(1), std::future::pending);
+        let future = clock.poll_with(due, Elapsed::from_millis(1), Utc::now, std::future::pending);
         let step = tokio::time::timeout(Elapsed::from_millis(250), future)
             .await
             .expect("must bound transport time");
@@ -496,7 +517,9 @@ mod tests {
     async fn malformed_http_body_and_transport_error_have_distinct_evidence() {
         let (mut clock, due) = old_clock();
         let bad = clock
-            .poll_with(due, Elapsed::from_secs(1), || async { Ok("{}".to_owned()) })
+            .poll_with(due, Elapsed::from_secs(1), Utc::now, || async {
+                Ok("{}".to_owned())
+            })
             .await;
         assert_eq!(bad.status, ClockStatus::Invalid);
         assert!(bad.received_utc.is_some());
@@ -505,6 +528,7 @@ mod tests {
             .poll_with(
                 due + Duration::minutes(5),
                 Elapsed::from_secs(1),
+                Utc::now,
                 || async { Err(AdapterError::Transient("fixture".into())) },
             )
             .await;
@@ -512,5 +536,62 @@ mod tests {
         assert!(down.received_utc.is_none());
         assert!(down.response_sha256.is_none());
         assert!(down.target().is_none());
+    }
+
+    async fn retry_with_observations(times: &[i64]) -> ClockStep {
+        let (mut clock, initial) = old_clock();
+        let due = initial + Duration::minutes(5);
+        let body = |ends_at: i64| {
+            let rows = (0..=ends_at / 300)
+                .map(|n| serde_json::json!([n * 300, "100", "101", "99", "100", "100", "2", 2]))
+                .collect::<Vec<_>>();
+            serde_json::json!({"error":[],"result":{"XXBTZGBP":rows}}).to_string()
+        };
+        let cached = body(300);
+        let fresh = body(600);
+        clock.observe(initial, &cached, initial, initial);
+        let mut times = times.iter().map(|&offset| due + Duration::seconds(offset));
+        let mut replies = [cached, fresh].into_iter();
+        clock
+            .poll_with(
+                due,
+                Elapsed::from_secs(1),
+                || times.next().unwrap(),
+                || std::future::ready(Ok(replies.next().unwrap())),
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn retry_receipt_reversal_is_a_clock_error_even_inside_the_deadline() {
+        let step = retry_with_observations(&[10, 5, 6]).await;
+        assert_eq!(step.attempts, 2);
+        assert_eq!(step.retries[0].reason, ClockStatus::Missing);
+        assert!(step.retries[0].observed_utc > step.received_utc.unwrap());
+        assert_eq!(step.status, ClockStatus::ClockError);
+        assert!(!step.in_time_at(step.processed_utc));
+        assert!(step.candidate_at(step.processed_utc).is_none());
+        assert!(step.history.is_empty());
+        assert_eq!(step.contiguous, 0);
+    }
+
+    #[tokio::test]
+    async fn a_pre_boundary_attempt_stops_before_retry() {
+        let step = retry_with_observations(&[-1, 1, 2]).await;
+        assert_eq!(step.status, ClockStatus::ClockError);
+        assert_eq!(step.attempts, 1);
+        assert!(step.target().is_none());
+    }
+
+    #[tokio::test]
+    async fn ordered_retry_keeps_the_actual_second_receipt() {
+        let step = retry_with_observations(&[5, 10, 11]).await;
+        assert_eq!(step.status, ClockStatus::Timely);
+        assert_eq!(step.attempts, 2);
+        assert_eq!(
+            step.received_utc,
+            Some(step.scheduled_utc + Duration::seconds(10))
+        );
+        assert!(step.candidate_at(step.processed_utc).is_some());
     }
 }
