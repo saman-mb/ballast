@@ -107,7 +107,7 @@ impl Recorder {
                 pending.insert((symbol.to_string(), name.to_owned()));
             }
             for iv in [M5, H1] {
-                let clock = ShadowClock::new(symbol.clone(), iv, floor(started, iv))?;
+                let clock = ShadowClock::new(symbol.clone(), iv, started)?;
                 for (i, close) in clock.scheduled_closes(slots + 1).enumerate() {
                     plan.push(Target {
                         symbol: symbol.clone(),
@@ -532,6 +532,21 @@ mod tests {
         let valid = parse("BTC/GBP", "1").unwrap();
         valid.validate().unwrap();
         assert!(valid.open().is_err());
+    }
+
+    #[test]
+    fn hourly_requests_reach_the_five_minute_horizon_when_starting_between_hours() {
+        // At hh:56 there is one partial M5 and H1 close, then 12 full M5 and one H1.
+        let (r, plan) =
+            Recorder::new(&[Symbol::parse("BTC/GBP").unwrap()], 12, at(363_360)).unwrap();
+        assert_eq!(r.through, at(367_200));
+        assert_eq!(
+            plan.iter()
+                .filter(|x| x.interval == H1)
+                .map(|x| x.close.timestamp())
+                .collect::<Vec<_>>(),
+            [360_000, 363_600, 367_200]
+        );
     }
 
     #[test]

@@ -21,11 +21,47 @@ Add `--slots 2` to observe the next two five-minute boundaries. An hourly reques
 
 The probe sets `observation_complete` for each record and exits nonzero on failed setup or any incomplete observation. Only the historical bootstrap is exempt from the deadline. A late partial remains labelled `partial` but fails the observation. A candle that expires between processing and the final check also fails, even if processing was timely. An expected startup, partial or verified empty row can exit successfully with no available candle. The probe has no synchronized book, spread, strategy decision, order or fill evidence. A timely candle alone cannot establish trade eligibility or performance.
 
+## Record a matched comparison
+
+The finite `record_clocks` example uses only public Kraken data. It does not start the engine or open its ledger. Run it manually from the repository root with a fresh destination. The example below needs Python 3 for the metadata check.
+
+```sh
+set -eu
+umask 077
+export BALLAST_MODE=paper
+DIR=$(mktemp -d)
+printf 'Recording in %s\n' "$DIR"
+SYMBOLS=BTC/GBP,ETH/GBP
+TAPE="$DIR/market.tsv"
+META="$DIR/capture.jsonl"
+BASE="$DIR/received.json"
+DELAYED="$DIR/delayed.json"
+cargo build --locked --release --manifest-path engine/Cargo.toml --example record_clocks
+engine/target/release/examples/record_clocks --symbols "$SYMBOLS" --slots 30 --output "$TAPE" 2>"$META"
+python3 - "$META" "$TAPE" <<'PY' >"$DIR/window"
+import hashlib, json, sys
+with open(sys.argv[1]) as src:
+    meta = json.loads(src.readlines()[-1])
+digest = hashlib.sha256()
+with open(sys.argv[2], 'rb') as src:
+    for block in iter(lambda: src.read(1024 * 1024), b''):
+        digest.update(block)
+if not meta.get('complete') or meta['sha256'] != digest.hexdigest():
+    raise SystemExit('Incomplete capture or digest mismatch')
+print(meta['cutover'], meta['through'])
+PY
+read -r CUTOVER THROUGH <"$DIR/window"
+```
+
+`--slots` counts full five-minute periods after the opening partial period. Hourly targets use the same UTC end time. Start with enough time left in the current five-minute period to get both books, all acknowledgements and both histories per market. The recorder makes one REST request per target after its close. A response may still be cached. The recorder waits beyond the last boundary for delayed events and reports failures on standard error. Keep the metadata with the tape. The recorder never overwrites a file.
+
+The recorder stops on a disconnect, a failed data check, a dropped input, a backwards clock or its byte limit. A missing or late target also makes the capture incomplete, even when subsequent slots succeed. Save incomplete recordings separately to investigate gaps. Never append a later capture or infer a zero-trade period from a gap. A complete capture only describes what the public feeds returned.
+
 ## Compare decisions from the same market observations
 
 The offline `compare_clocks` example measures whether a proposal was possible. It runs each GBP market through the same control strategies, under the same fee schedule, with equal initial paper equity and no inventory. It checks the existing cost gate and then releases each proposal. It cannot submit orders or infer fills, fees paid or returns. A `cost_survivor` still needs signal validation, portfolio checks and an execution test.
 
-Run the following from the repository root. The tape determines the markets and observation window. The cutover follows the last common bootstrap receipt. The end is the final scheduled UTC boundary. Keep input files and outputs outside the repository.
+Continue in the same shell from the repository root. The tape determines the markets and observation window. The cutover follows the last common bootstrap receipt. The end is the final scheduled UTC boundary. Keep input files and outputs outside the repository.
 
 ```sh
 export BALLAST_MODE=paper
