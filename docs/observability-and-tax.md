@@ -47,6 +47,12 @@ The strategy’s `entry_checks` counts only evaluations on UTC boundaries for th
 
 These links follow orders originating at those closes. A fill or rejection can arrive later than the selected close window. Reproduce a historical review from the same frozen snapshot. For the price and coverage caveats see the [paper runbook](paper-soak-runbook.md).
 
+### Replaying an interrupted paper session
+
+The engine checkpoints each observed price time in `paper_price_clock`. A restored price can value inventory provisionally. It cannot establish fresh coverage until the engine observes a newer price. Older ledgers use the last position update as a lower bound where available. The two accounts sharing printed volume also share a per-symbol restart cutoff. Experimental accounts cannot consume a control account's volume.
+
+A late trade can still supply volume to an earlier resting bid if a newer ticker arrived first. Only a current price can trigger a new protective order. Public decisions use processing time, and replay time advances only on accepted events. Old replay candles warm indicators without updating the valuation or creating orders. This protects order chronology. It cannot reconstruct market depth or trading opportunities lost while the program was stopped.
+
 ## Reading the operator display
 
 A healthy feed, an advancing strategy and a profitable account are separate questions. In an instrumented session, `/health` returns `session_id`, `kill_switch_engaged`, `feed_stale`, `journal_fault` and `decision_intervals`. Feed status is unknown until observed. A journal problem can make the overall status stale while the feed remains connected. Each interval reports history depth, history close, last evaluated close, regime and latest control outcome where known. A later recovery can advance history without advancing the evaluation. Outcomes in the display describe the evaluation at that point in time. Use the report to reconcile fills and final order status.

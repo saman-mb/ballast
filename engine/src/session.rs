@@ -82,17 +82,12 @@ impl Market {
     }
 
     pub fn seed(&mut self, candle: ClosedCandle) -> Option<Bar> {
-        let bar = self.seed_history(candle)?;
-        self.mark(&bar.candle.symbol, bar.candle.close_time, bar.candle.close);
-        Some(bar)
-    }
-
-    pub(crate) fn seed_history(&mut self, candle: ClosedCandle) -> Option<Bar> {
         let gap = match self.integrity.seed_candle(&candle) {
             Ok(()) => false,
             Err(AdapterError::Desync(_)) => true,
             Err(_) => return None,
         };
+        self.mark(&candle.symbol, candle.close_time, candle.close);
         if candle.interval == CandleInterval::M5 {
             self.rollup.push_m5(&candle);
         }
@@ -141,7 +136,9 @@ impl Market {
                 Err(AdapterError::Desync(_)) => true,
                 Err(e) => return Err(e),
             };
-            self.mark(&candle.symbol, candle.close_time, candle.close);
+            if clock.is_some() {
+                self.mark(&candle.symbol, candle.close_time, candle.close);
+            }
             let hour = roll_hour.then(|| self.rollup.push_m5(&candle)).flatten();
             let own_spread = spread.filter(|_| candle.open_time >= cutover);
             let mut out = vec![self.close(candle, gap, self.disconnected, own_spread)];
@@ -252,7 +249,6 @@ impl Market {
             self.routers.remove(&key);
             self.history.remove(&key);
         }
-        self.mark(&candle.symbol, candle.close_time, candle.close);
         let bars = self.append_history(&candle);
         let trend = adx(bars, 14).unwrap_or(Decimal::from(20));
         let volatility = atr_bps(bars, 14).unwrap_or_default();
@@ -302,6 +298,34 @@ pub(crate) fn tick(ev: &MarketEvent) -> Option<(&Symbol, UtcTimestamp, Decimal)>
 mod tests {
     use super::*;
     use chrono::Duration;
+
+    #[test]
+    fn replay_history_builds_whole_hours_without_repricing() {
+        let mut m = Market::default();
+        let symbol = Symbol::parse("BTC/GBP").unwrap();
+        let start = UtcTimestamp::from_timestamp(1_800_000_000, 0).unwrap();
+        for step in 0..12 {
+            let open = start + Duration::minutes(5 * step);
+            let event = MarketEvent::Candle {
+                symbol: symbol.clone(),
+                interval: CandleInterval::M5,
+                open_time: open,
+                close_time: open + Duration::minutes(5),
+                open: 100.into(),
+                high: 101.into(),
+                low: 99.into(),
+                close: 100.into(),
+                volume: Decimal::ONE,
+                closed: true,
+            };
+            let bars = m.observe_at(&event, true, None).unwrap();
+            assert_eq!(bars.len(), if step == 11 { 2 } else { 1 });
+            assert!(bars.iter().all(|bar| bar.spread.is_none()));
+        }
+        assert_eq!(m.last_hour(&symbol), Some(start + Duration::hours(1)));
+        assert!(m.prices.is_empty());
+        assert_eq!(m.mark_times().count(), 0);
+    }
 
     #[test]
     fn historical_seeding_does_not_inherit_a_contemporary_spread() {

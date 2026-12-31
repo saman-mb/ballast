@@ -417,6 +417,12 @@ fn warm_bar(pairs: &mut [Pair], bar: &crate::session::Bar) {
     }
 }
 
+fn expired_price(at: chrono::DateTime<Utc>, source: chrono::DateTime<Utc>, max_age: i64) -> bool {
+    source < at
+        && (source.date_naive() != at.date_naive()
+            || at - source > chrono::Duration::seconds(max_age))
+}
+
 fn advance_event_clock(
     incoming: Option<&MarketEvent>,
     live_clock: bool,
@@ -1410,13 +1416,17 @@ async fn run_daemon(
                 let Some((arrived,ev))=event else {break;};
                 received_at=Some(arrived);
                 let Some(ts)=event_timestamp(&ev) else {continue;};
+                let late_replay = !live_clock && expired_price(at, ts, max_age);
+                if late_replay && crate::session::tick(&ev).is_some() {continue;}
                 if let Some(c)=crate::strategy::CandleAggregator::accept(&ev){
                     if !evidence.screen(&ledger,&market,&c,live_clock.then_some(arrived)){continue;}
-                    if !live_clock && at>ts && (at.date_naive()!=ts.date_naive() || at-ts>chrono::Duration::seconds(max_age)) {
-                        // Rebuild indicators from old tape without quoting, marking or trading it.
-                        evidence.checked(&ledger,evidence.missed(&ledger,&c,at,at,"late"));
-                        if let Some(bar)=market.seed_history(c) {
-                            warm_bar(&mut pairs,&bar);
+                    if late_replay {
+                        // A full replay hour can warm both intervals without valuing or trading.
+                        if let Ok(bars) = market.observe_at(&ev,roll,None) {
+                            for bar in bars {
+                                evidence.checked(&ledger,evidence.missed(&ledger,&bar.candle,at,at,"late"));
+                                warm_bar(&mut pairs,&bar);
+                            }
                         }
                         continue;
                     }
@@ -1901,6 +1911,31 @@ async fn run_daemon(
 #[cfg(test)]
 mod safety_tests {
     use super::*;
+
+    #[test]
+    fn replay_clock_rejects_prices_from_yesterday_even_if_another_symbol_advanced_it() {
+        let midnight = Utc::now()
+            .date_naive()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc();
+        let age = crate::risk::DailyControlsConfig::default().stale_feed_halt_seconds;
+        assert!(expired_price(
+            midnight,
+            midnight - chrono::Duration::milliseconds(1),
+            age
+        ));
+        assert!(!expired_price(
+            midnight + chrono::Duration::seconds(1),
+            midnight,
+            age
+        ));
+        assert!(expired_price(
+            midnight + chrono::Duration::seconds(age + 1),
+            midnight,
+            age
+        ));
+    }
 
     #[test]
     fn unclosed_candle_cannot_advance_session() {

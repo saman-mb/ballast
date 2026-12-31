@@ -844,7 +844,9 @@ mod b05_recovery {
         let symbol = Symbol::parse(SYMBOL).unwrap();
         let ledger = fixture(at, true);
         let mut market = Market::default();
-        restart_with_market(&ledger, true, &mut market).unwrap();
+        let (pairs, _) = restart_with_market(&ledger, true, &mut market).unwrap();
+        assert!(pairs[0].settled_before_restart.is_empty());
+        assert_eq!(pairs[1].settled_before_restart.get(SYMBOL), Some(&at));
         // A legacy fill is evidence that its print was already consumed.
         assert!(market.replayed_price(&symbol, at));
         assert!(!market.replayed_price(&symbol, later));
