@@ -1,0 +1,43 @@
+{
+  "purpose": "market-research-only",
+  "venue": "kraken",
+  "as_of": "2026-12-31",
+  "fees_sha256": "f3952188fd6fa4e3885916302c86af2cccc3b16634153621196d34a35b465fa9",
+  "simulation": {
+    "initial_cash_gbp": 1000,
+    "ticket_gbp": 250,
+    "capacity": 2,
+    "liquidity_multiple": 100,
+    "proxy_spread_bps": 10,
+    "max_spread_bps": 50,
+    "correlation_limit": 0.7,
+    "return_periods": 30,
+    "hourly_participation": 0.1
+  },
+  "markets": {
+    "BTC/GBP": { "tier": "original", "rest": "XBTGBP", "qty_min": 0.00006, "cost_min": 0.43, "decimals": 8 },
+    "ETH/GBP": { "tier": "original", "rest": "ETHGBP", "qty_min": 0.002, "cost_min": 0.43, "decimals": 8 },
+    "SOL/GBP": { "tier": "core", "rest": "SOLGBP", "qty_min": 0.05, "cost_min": 0.43, "decimals": 8 },
+    "XRP/GBP": { "tier": "core", "rest": "XRPGBP", "qty_min": 4, "cost_min": 0.43, "decimals": 8 },
+    "ADA/GBP": { "tier": "extended", "rest": "ADAGBP", "qty_min": 20, "cost_min": 0.43, "decimals": 8 },
+    "AVAX/GBP": { "tier": "extended", "unavailable": "No direct Kraken GBP listing at review" },
+    "LINK/GBP": { "tier": "extended", "rest": "LINKGBP", "qty_min": 0.35, "cost_min": 0.43, "decimals": 8 },
+    "DOT/GBP": { "tier": "extended", "rest": "DOTGBP", "qty_min": 3.9, "cost_min": 0.43, "decimals": 8 },
+    "LTC/GBP": { "tier": "extended", "rest": "LTCGBP", "qty_min": 0.08, "cost_min": 0.43, "decimals": 8 },
+    "DOGE/GBP": { "tier": "extended", "rest": "XDGGBP", "qty_min": 50, "cost_min": 0.43, "decimals": 8 },
+    "AAVE/GBP": { "tier": "broad", "rest": "AAVEGBP", "qty_min": 0.03, "cost_min": 0.43, "decimals": 8 },
+    "ALGO/GBP": { "tier": "broad", "rest": "ALGOGBP", "qty_min": 41, "cost_min": 0.43, "decimals": 8 },
+    "ATOM/GBP": { "tier": "broad", "rest": "ATOMGBP", "qty_min": 4, "cost_min": 0.43, "decimals": 8 },
+    "BCH/GBP": { "tier": "broad", "rest": "BCHGBP", "qty_min": 0.018, "cost_min": 0.43, "decimals": 8 },
+    "FIL/GBP": { "tier": "broad", "rest": "FILGBP", "qty_min": 10, "cost_min": 0.43, "decimals": 8 },
+    "GRT/GBP": { "tier": "broad", "rest": "GRTGBP", "qty_min": 300, "cost_min": 0.43, "decimals": 8 },
+    "KSM/GBP": { "tier": "broad", "rest": "KSMGBP", "qty_min": 2, "cost_min": 0.43, "decimals": 8 },
+    "MINA/GBP": { "tier": "broad", "rest": "MINAGBP", "qty_min": 120, "cost_min": 0.43, "decimals": 8 },
+    "PEPE/GBP": { "tier": "broad", "rest": "PEPEGBP", "qty_min": 1100000, "cost_min": 0.43, "decimals": 5 },
+    "POPCAT/GBP": { "tier": "broad", "rest": "POPCATGBP", "qty_min": 180, "cost_min": 0.43, "decimals": 5 },
+    "SAND/GBP": { "tier": "broad", "rest": "SANDGBP", "qty_min": 150, "cost_min": 0.43, "decimals": 8 },
+    "SUI/GBP": { "tier": "broad", "rest": "SUIGBP", "qty_min": 5, "cost_min": 0.43, "decimals": 5 },
+    "WIF/GBP": { "tier": "broad", "rest": "WIFGBP", "qty_min": 35, "cost_min": 0.43, "decimals": 5 },
+    "XLM/GBP": { "tier": "broad", "rest": "XLMGBP", "qty_min": 25, "cost_min": 0.43, "decimals": 8 }
+  }
+}
