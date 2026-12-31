@@ -39,9 +39,14 @@ def wait_for(child, port, route):
         if child.poll() is not None:
             raise RuntimeError("Child exited during startup")
         try:
-            return fetch(port, route)
+            snapshot = fetch(port, route)
+            # HTTP can bind before recovery and journal registration. Health
+            # omits session_id until then. Never poll past a startup fault.
+            if route != "health" or session_id(snapshot) or journal_fault(snapshot):
+                return snapshot
         except OSError:
-            time.sleep(1)
+            pass
+        time.sleep(1)
     raise RuntimeError("Startup timeout")
 
 

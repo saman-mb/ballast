@@ -110,6 +110,20 @@ class PaperValidationTests(unittest.TestCase):
         self.assertEqual(dates(a, b), ("2026-12-31", "2027-01-01"))
         self.assertEqual(dates(a, b + dt.timedelta(microseconds=1)), ("2026-12-31", "2027-01-02"))
 
+    def test_wait_for_health_requires_declared_session_before_measurement(self):
+        wait = runpy.run_path(str(SCRIPT))["wait_for"]
+        child = SimpleNamespace(poll=lambda: None)
+        startup = dict(journal_fault=False, session_id=None, decision_intervals=[])
+        replies = iter([{"status": "ok", "mode": "paper"}, startup, dict(startup, session_id="  "), dict(startup, session_id="ready")])
+        with patch.dict(wait.__globals__, fetch=lambda *_: next(replies), time=SimpleNamespace(sleep=lambda _: None)):
+            self.assertEqual(wait(child, 1, "health")["session_id"], "ready")
+        health = dict(startup, journal_fault=True)
+        with patch.dict(wait.__globals__, fetch=lambda *_: health):
+            self.assertEqual(wait(child, 1, "health"), health)
+        with patch.dict(wait.__globals__, fetch=lambda *_: startup, time=SimpleNamespace(sleep=lambda _: None)):
+            with self.assertRaisesRegex(RuntimeError, "timeout"):
+                wait(child, 1, "health")
+
     def test_fresh_quotes_do_not_imply_advancing_strategy_closes(self):
         cold = interval("history_only", "2026-12-31T04:00:00Z", 3600)
 

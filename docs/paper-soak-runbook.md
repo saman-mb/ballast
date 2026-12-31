@@ -33,7 +33,7 @@
 4. For advancing evaluations, distinguish a warm-up or no setup from a cost refusal, a blocked entry, an open order and a fill. Follow the [decision journal](observability-and-tax.md#decision-journal) into the paper ledger. Keep flat weeks, missing weeks and partial weeks distinct in the [weekly score](paper-reports.md).
 5. Preserve a failed run, including its original errors. Resolve the underlying issue before any restart. Verify the new session ID, ledger path, inventory, switch state, feed and per-interval progress. A chart, shadow heartbeat or successful observation alone cannot confirm those checks.
 
-For a separate disposable validation, `ops/paper_validation.py` records interval states alongside samples, carries forward any observed journal fault to the result and resets its progress comparison across breaks. Read the sample coverage next to the pass flag. This is an operational test. It can finish without a trade and does not demonstrate a weekly return.
+The disposable `ops/paper_validation.py` trial requires the matching engine build. It waits for a registered session before measuring its time window. A startup journal fault remains a fault even if a later poll is healthy. It records interval states alongside samples, carries forward any observed journal fault to the result and resets its progress comparison across breaks. Read the sample coverage next to the pass flag. This is an operational test. It can finish without a trade and does not demonstrate a weekly return.
 
 ### Read the trial after shutdown
 
