@@ -106,17 +106,25 @@ fn a_restarted_limit_waits_for_a_snapshot_then_rejoins_the_queue() {
         filled_quantity: Decimal::ZERO,
         limit_price: Some(99.into()),
         post_only: true,
-        created_at_utc: time(0),
+        created_at_utc: time(4) - chrono::Duration::minutes(5),
         status: OrderStatus::Open,
     };
     brk.rehydrate(1000.into(), Default::default(), vec![resting], 2);
     assert!(brk.on_market_event(&print(1, true, 4)).is_empty());
     brk.on_market_event(&book());
     assert!(brk.on_market_event(&print(2, true, 2)).is_empty());
+    brk.expire_entries(time(3));
     assert_eq!(
         brk.on_market_event(&print(3, true, 2))[0].quantity,
         Decimal::ONE
     );
+
+    // Neither a restart nor the partial fill gives the remainder a new deadline.
+    brk.expire_entries(time(4));
+    assert!(brk.open_orders().unwrap().is_empty());
+    assert_eq!(brk.take_cancelled_orders()[0].client_order_id, "entry");
+    assert!(brk.on_market_event(&print(5, true, 4)).is_empty());
+    assert_eq!(brk.position_qty("BTC/GBP"), Decimal::ONE);
 }
 
 #[test]

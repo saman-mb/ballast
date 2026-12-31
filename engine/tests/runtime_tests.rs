@@ -218,6 +218,18 @@ async fn run_intraday_fixture(fault: Option<&'static str>) {
 
     let dir = tempdir().unwrap();
     let db = dir.path().join("halt.sqlite");
+    let fees =
+        ballast_engine::config::load_fees_yaml(std::path::Path::new("../config/fees.example.yaml"))
+            .unwrap();
+    let kraken = &fees["kraken"];
+    // The socket fixture speaks the mock wire format. Give its venue the
+    // reviewed Kraken schedule so both admission and fills use retail costs.
+    let fees_config_path = dir.path().join("fees.yaml");
+    std::fs::write(
+        &fees_config_path,
+        serde_json::json!({"venues":{"mock":kraken}}).to_string(),
+    )
+    .unwrap();
     // A fresh ledger starts with the kill switch engaged; clear it for the soak.
     cli_clear(&db, "paper soak").unwrap();
     if let Some(stage) = fault {
@@ -374,7 +386,7 @@ async fn run_intraday_fixture(fault: Option<&'static str>) {
     let cfg = DaemonConfig {
         db_path: db.clone(),
         risk_config_path: PathBuf::from("../config/risk.example.yaml"),
-        fees_config_path: PathBuf::from("../config/fees.example.yaml"),
+        fees_config_path,
         agent_config_path: PathBuf::from("../config/agent.example.yaml"),
         venue: "mock".to_owned(),
         ws_url_override: Some(format!("ws://{ws_addr}")),
@@ -447,13 +459,8 @@ async fn run_intraday_fixture(fault: Option<&'static str>) {
         .map(|(_, _, q)| *q)
         .unwrap_or(Decimal::ZERO);
     assert_eq!(pos_a, Decimal::ZERO, "the long must be flattened");
-    let cash_b = rec
-        .accounts
-        .iter()
-        .find(|(a, _)| a == "strategy_b")
-        .unwrap()
-        .1;
-    assert_eq!(cash_b, Decimal::new(1000, 0));
+    let cash = |account: &str| rec.accounts.iter().find(|(a, _)| a == account).unwrap().1;
+    assert_eq!(cash("strategy_b"), Decimal::from(1000));
 
     let conn = rusqlite::Connection::open(&db).unwrap();
     let encoded: String = conn
@@ -503,26 +510,61 @@ async fn run_intraday_fixture(fault: Option<&'static str>) {
         "unexpected trip reason: {reason}"
     );
 
-    // Exactly one protective sell, printed at the crash, never a stacked exit.
-    let sell_count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM fills f JOIN orders o ON o.order_id = f.order_id
-             WHERE o.side = 'sell'",
-            [],
-            |r| r.get(0),
+    // A resting bid earns maker pricing. The protective sale takes the
+    // collapsed bid and pays slippage in its execution price, exactly once.
+    assert_eq!(count("SELECT count(*) FROM fills"), 2);
+    // The mark touched the bid after ten seconds. Only the later seller
+    // supplied executable volume.
+    assert_eq!(
+        count(
+            "SELECT unixepoch(f.filled_at_utc) - unixepoch(o.created_at_utc)
+               FROM fills f JOIN orders o USING(order_id) WHERE o.side = 'buy'"
+        ),
+        30
+    );
+    let fill = |side: &str| {
+        conn.query_row(
+            "SELECT f.price, f.quantity, f.fee_amount, f.is_maker, f.slippage_gbp
+             FROM fills f JOIN orders o USING(order_id) WHERE o.side = ?",
+            [side],
+            |row| {
+                let money = |idx: usize| {
+                    row.get::<_, String>(idx)
+                        .unwrap()
+                        .parse::<Decimal>()
+                        .unwrap()
+                };
+                Ok((
+                    money(0),
+                    money(1),
+                    money(2),
+                    row.get::<_, bool>(3)?,
+                    money(4),
+                ))
+            },
         )
-        .unwrap();
-    assert_eq!(sell_count, 1);
-    let sell_price: String = conn
-        .query_row(
-            "SELECT f.price FROM fills f JOIN orders o ON o.order_id = f.order_id
-             WHERE o.side = 'sell'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    let sell_price = sell_price.parse::<Decimal>().unwrap();
-    assert!(sell_price <= Decimal::new(30_010, 0) && sell_price > Decimal::new(29_000, 0));
+        .unwrap()
+    };
+    let (buy_price, qty, entry_fee, maker, entry_slip) = fill("buy");
+    let (sell_price, sold, exit_fee, maker_exit, exit_slip) = fill("sell");
+    assert!(maker && !maker_exit);
+    assert_eq!(qty, sold);
+    assert_eq!(buy_price, Decimal::from(53_000));
+    assert_eq!(entry_slip, Decimal::ZERO);
+    assert!(sell_price < Decimal::from(30_000) && sell_price > Decimal::from(29_000));
+    assert_eq!(exit_slip, (Decimal::from(30_000) - sell_price) * qty);
+    let debit = buy_price * qty;
+    let credit = sell_price * sold;
+    assert_eq!(
+        entry_fee,
+        (debit * kraken.maker_bps / Decimal::from(10_000)).round_dp(8)
+    );
+    assert_eq!(
+        exit_fee,
+        (credit * kraken.taker_bps / Decimal::from(10_000)).round_dp(8)
+    );
+    let net = credit - debit - entry_fee - exit_fee;
+    assert_eq!(cash("strategy_a"), Decimal::from(1000) + net);
 
     // Shutdown daily stats are written against the day's opening equity, so
     // this crash day is recorded as a loss from the £1,000 open.
@@ -535,7 +577,8 @@ async fn run_intraday_fixture(fault: Option<&'static str>) {
         )
         .unwrap();
     assert_eq!(start_eq.parse::<Decimal>().unwrap(), Decimal::new(1000, 0));
-    assert!(realized.parse::<Decimal>().unwrap() < Decimal::ZERO);
+    assert_eq!(realized.parse::<Decimal>().unwrap(), net);
+    assert!(net < Decimal::ZERO);
 
     // The day baseline is the day's opening equity (funded £1,000), and the
     // halt is visible in risk_state.
@@ -585,15 +628,20 @@ async fn run_intraday_fixture(fault: Option<&'static str>) {
     assert_eq!(version, 1);
     assert!(closed_at.is_some());
     let net_pnl = net_pnl.expect("close join must attach realized PnL");
-    assert!(net_pnl.parse::<Decimal>().unwrap() < Decimal::ZERO);
+    // Setup labels use the ledger's four-place GBP values for each fill.
+    assert_eq!(
+        net_pnl.parse::<Decimal>().unwrap(),
+        credit.round_dp(4) - debit.round_dp(4) - entry_fee - exit_fee
+    );
     let snap: serde_json::Value = serde_json::from_str(&snap_json).unwrap();
     assert_eq!(snap["feature_schema_version"], 1);
     assert_eq!(snap["regime"], "trend");
     assert!(snap["expected_move_bps"].as_i64().unwrap() > 0);
-    assert_eq!(snap["round_trip_cost_bps"], 100);
+    // The estimate budgets two taker legs with slippage and adverse selection.
+    assert_eq!(snap["round_trip_cost_bps"], 180);
     assert!(snap["spread_bps"].is_string());
     assert!(snap["candle_close_utc"].is_string());
-    assert_eq!(snap["fee_tier"], "maker_bps=25;taker_bps=40;slippage_bps=5");
+    assert_eq!(snap["fee_tier"], "maker_bps=40;taker_bps=80;slippage_bps=5");
     let indicators = snap["indicators"]
         .as_object()
         .expect("indicators populated");
