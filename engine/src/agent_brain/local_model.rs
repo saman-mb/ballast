@@ -1,5 +1,6 @@
 //! Keyless loopback context classifier. Only aggregate counts reach the model.
 
+pub use super::legacy_evidence::{Action, ContextFeatures, Kind, ModelStatus};
 use super::Provenance;
 use crate::agent_client::{bounded_text, validate_prompt_no_scaffold_ceilings};
 use crate::config::AgentConfig;
@@ -10,15 +11,6 @@ use serde_json::{json, Value};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Kind {
-    Omlx,
-    LlamaCpp,
-    LmStudio,
-    Openai,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -153,18 +145,6 @@ async fn response_json(request: reqwest::RequestBuilder) -> Result<Value, &'stat
     serde_json::from_str(&text).map_err(|_| "invalid JSON")
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ContextFeatures {
-    pub trend: usize,
-    pub range: usize,
-    pub disrupted: usize,
-    pub bullish: usize,
-    pub bearish: usize,
-    pub fear_greed: Option<u8>,
-    pub macro_window: bool,
-}
-
 fn catalog() -> Result<&'static neap::Compiled, &'static str> {
     static CATALOG: LazyLock<Option<neap::Compiled>> =
         LazyLock::new(|| neap::compile(include_str!("../../../config/context.neap.toml")).ok());
@@ -172,33 +152,12 @@ fn catalog() -> Result<&'static neap::Compiled, &'static str> {
 }
 
 impl ContextFeatures {
-    /// A generated label cannot override disruption, missing or conflicting evidence.
-    pub fn permits(&self, action: Action) -> bool {
-        action != Action::Constructive
-            || (!self.macro_window
-                && self.disrupted == 0
-                && self.trend > self.range
-                && self.bullish > self.bearish
-                && self
-                    .fear_greed
-                    .is_some_and(|score| (56..=100).contains(&score)))
-    }
-
     pub fn prompt(&self) -> Result<String, &'static str> {
         let text = serde_json::to_string(self).map_err(|_| "invalid features")?;
         let packed = neap::pack(catalog()?, &[], "", &[], &text, &mut String::new());
         validate_prompt_no_scaffold_ceilings(&packed.prompt).map_err(|_| "unsupported features")?;
         Ok(packed.prompt)
     }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Action {
-    #[default]
-    Neutral,
-    Defensive,
-    Constructive,
 }
 
 pub fn parse_action(raw: &str) -> Result<Action, &'static str> {
@@ -294,19 +253,6 @@ async fn calibrate(provider: &Provider, timeout_ms: u64) -> BenchmarkResult {
         && report.actions == [Action::Neutral, Action::Defensive, Action::Constructive];
     report
 }
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModelStatus {
-    pub mode: String,
-    pub model: Option<String>,
-    pub provider: Option<Kind>,
-    pub action: Action,
-    pub latency_ms: Option<u64>,
-    pub error: Option<String>,
-    pub observed_at_utc: Option<DateTime<Utc>>,
-    pub completed_at_utc: Option<DateTime<Utc>>,
-    pub expires_at_utc: Option<DateTime<Utc>>,
-}
-
 #[derive(Debug, Clone)]
 struct Job {
     inputs: Vec<Provenance>,

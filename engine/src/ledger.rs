@@ -2043,3 +2043,5 @@ impl LedgerLease {
         Ok(Self { _file: file })
     }
 }
+#[cfg(test)]
+mod legacy_guards;

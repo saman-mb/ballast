@@ -1,6 +1,7 @@
 //! Expiring, independent paper shadow recommendations. No path to primary strategy slots.
 
 mod calendar;
+pub mod legacy_evidence;
 pub mod local_model;
 mod news;
 mod state;
@@ -13,7 +14,8 @@ pub use state::{autonomy_state_path, load_autonomy_enabled, save_autonomy_enable
 use crate::observability::MarketTelemetry;
 use crate::regime::Regime;
 use chrono::{DateTime, Duration, Utc};
-use local_model::{Action, ContextFeatures, ModelStatus, Worker};
+use legacy_evidence::{Action, ContextFeatures, ModelStatus};
+use local_model::Worker;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};

@@ -548,3 +548,244 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod b05_recovery {
+    use super::*;
+    use crate::adapter::mock::FixtureMockAdapter;
+    use crate::broker::{OrderStatus, OrderType, TimeInForce};
+    use crate::paper_broker::VenueFeeSchedule;
+    use crate::risk::RiskLimits;
+    use crate::strategy::SymbolTradeState;
+
+    const SHADOW: &str = STRATEGY_A_SHADOW_ACCOUNT;
+    const SYMBOL: &str = "BTC/GBP";
+    const OWNER: &str = "trend_breakout";
+
+    fn fixture(at: UtcTimestamp, protective: bool) -> PaperLedger {
+        let ledger = PaperLedger::open_in_memory().unwrap();
+        prepare(&ledger).unwrap();
+        let mut audit = MemoryAuditLog::new();
+        ledger
+            .record_kill_switch(
+                &KillSwitch::clear("synthetic restart").unwrap(),
+                "fixture",
+                &mut audit,
+            )
+            .unwrap();
+        ledger.ensure_account(SHADOW, Decimal::from(1000)).unwrap();
+        ledger.set_account_strategy("strategy_a", OWNER).unwrap();
+        ledger
+            .conn
+            .execute(
+                "INSERT INTO execution_checkpoint VALUES (?1, ?2, 0, 0, '{}')",
+                params![SHADOW, OWNER],
+            )
+            .unwrap();
+
+        if protective {
+            ledger.conn.execute(
+                "INSERT INTO paper_positions (account_id,symbol,quantity,avg_entry_price,updated_at_utc)
+                 VALUES (?1,?2,'1','100',?3)",
+                params![SHADOW, SYMBOL, at.to_rfc3339()],
+            ).unwrap();
+        }
+        for side in if protective {
+            &["sell", "buy"][..]
+        } else {
+            &["buy"][..]
+        } {
+            ledger
+                .record_order_accepted_full(
+                    &format!("signal-{side}"),
+                    side,
+                    &format!("client-{side}"),
+                    SHADOW,
+                    SYMBOL,
+                    side,
+                    OrderType::Limit,
+                    TimeInForce::Gtc,
+                    Decimal::ONE,
+                    Some(Decimal::from(if *side == "buy" { 90 } else { 110 })),
+                    false,
+                    at,
+                    &mut audit,
+                )
+                .unwrap();
+        }
+        ledger
+            .save_strategy_state(
+                SHADOW,
+                SYMBOL,
+                &SymbolTradeState {
+                    pending_entry: true,
+                    pending_exit: protective,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        ledger
+    }
+
+    // The mode bit reaches recovery before any client construction. Only
+    // instrument metadata is requested from the inert fixture adapter.
+    fn restart(ledger: &PaperLedger, meta: bool) -> Result<(Vec<Pair>, KillSwitch), String> {
+        let cfg = DaemonConfig {
+            symbols: vec![Symbol::parse(SYMBOL).unwrap()],
+            ..Default::default()
+        };
+        recover_pairs(
+            &cfg,
+            ledger,
+            &FixtureMockAdapter::new(),
+            &GbpFxRates::default(),
+            &VenueFeeSchedule::default(),
+            RiskLimits::scaffold_defaults(),
+            DailyControlsConfig::default(),
+            &mut Market::default(),
+            Decimal::from(1000),
+            meta,
+        )
+    }
+
+    fn flags(states: Vec<(Symbol, SymbolTradeState)>) -> (bool, bool) {
+        let (_, state) = states
+            .into_iter()
+            .find(|(s, _)| s.as_str() == SYMBOL)
+            .unwrap();
+        (state.pending_entry, state.pending_exit)
+    }
+
+    fn persisted(ledger: &PaperLedger, buy_open: bool, protective: bool, pending_exit: bool) {
+        let mut expected = vec![(
+            "buy".to_owned(),
+            "buy".to_owned(),
+            if buy_open { "open" } else { "cancelled" }.to_owned(),
+        )];
+        if protective {
+            expected.push(("sell".to_owned(), "sell".to_owned(), "open".to_owned()));
+        }
+        for sql in [
+            "SELECT order_id,side,status FROM orders ORDER BY order_id",
+            "SELECT order_id,side,status FROM paper_open_orders ORDER BY order_id",
+        ] {
+            let mut stmt = ledger.conn.prepare(sql).unwrap();
+            let rows: Vec<(String, String, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(rows, expected, "{sql}");
+        }
+        assert_eq!(
+            flags(ledger.load_strategy_states(SHADOW).unwrap()),
+            (buy_open, pending_exit)
+        );
+        if protective {
+            let position: (String, String) = ledger.conn.query_row(
+                "SELECT quantity,avg_entry_price FROM paper_positions WHERE account_id=?1 AND symbol=?2",
+                params![SHADOW, SYMBOL], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).unwrap();
+            assert_eq!(position, ("1".to_owned(), "100".to_owned()));
+        }
+    }
+
+    fn compare_modes(protective: bool) {
+        // Use the same fresh timestamp in both databases. Normal expiry stays enabled.
+        let at = Utc::now();
+        for meta in [true, false] {
+            let ledger = fixture(at, protective);
+            persisted(&ledger, true, protective, protective);
+            let (pairs, kill) = restart(&ledger, meta).unwrap();
+            assert!(!kill.is_engaged());
+            let pair = pairs.iter().find(|p| p.name == "meta").unwrap();
+            assert_eq!(pair.enabled, meta);
+            let slot = pair.slots.iter().find(|s| s.id == SHADOW).unwrap();
+            assert!(!slot.local.is_engaged());
+            assert_eq!(slot.active, OWNER);
+            assert_eq!(slot.requested, OWNER);
+            assert_eq!(slot.strategy.id(), "strategy_a_trend_breakout");
+            assert_eq!(
+                crate::strategy::library::normalize_strategy_id(slot.strategy.id()),
+                Some(OWNER)
+            );
+            // Rehydrating a protective Sell cancels the matching Buy before mode handling.
+            let retained_buy = meta && !protective;
+            let retained_sell = protective;
+            let open = slot.broker.open_orders().unwrap();
+            assert_eq!(open.len(), if protective { 1 } else { usize::from(meta) });
+            for (id, side, retained) in [
+                ("buy", Side::Buy, retained_buy),
+                ("sell", Side::Sell, retained_sell),
+            ] {
+                let order = open.iter().find(|o| o.broker_order_id == id);
+                assert_eq!(order.is_some(), retained, "{id}, meta={meta}");
+                if let Some(order) = order {
+                    assert_eq!(order.side, side);
+                    assert_eq!(order.symbol, SYMBOL);
+                    assert_eq!(order.status, OrderStatus::Open);
+                }
+            }
+            assert_eq!(
+                slot.broker.position_qty(SYMBOL),
+                if protective {
+                    Decimal::ONE
+                } else {
+                    Decimal::ZERO
+                }
+            );
+            assert_eq!(
+                flags(slot.strategy.symbol_states()),
+                (retained_buy, retained_sell)
+            );
+            persisted(&ledger, retained_buy, protective, retained_sell);
+        }
+    }
+
+    #[test]
+    fn fresh_shadow_buy_survives_only_in_meta_mode() {
+        compare_modes(false);
+    }
+
+    #[test]
+    fn protective_sell_and_position_survive_both_modes() {
+        compare_modes(true);
+    }
+
+    #[test]
+    fn late_checkpoint_failure_rolls_back_orders_and_pending_flags() {
+        let ledger = fixture(Utc::now(), true);
+        // A stale exit flag makes both flag changes visible inside the transaction.
+        ledger
+            .conn
+            .execute(
+                "UPDATE strategy_state SET pending_exit=0 WHERE account_id=?1 AND symbol=?2",
+                params![SHADOW, SYMBOL],
+            )
+            .unwrap();
+        persisted(&ledger, true, true, false);
+        // Abort the last slot's checkpoint only after observing the shadow
+        // cancellation and reconstructed flags in the same transaction.
+        ledger
+            .conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_last_checkpoint BEFORE INSERT ON execution_checkpoint
+             WHEN NEW.account_id='local_model_b'
+              AND (SELECT status FROM orders WHERE order_id='buy')='cancelled'
+              AND (SELECT status FROM paper_open_orders WHERE order_id='buy')='cancelled'
+              AND (SELECT status FROM orders WHERE order_id='sell')='open'
+              AND (SELECT status FROM paper_open_orders WHERE order_id='sell')='open'
+              AND EXISTS (SELECT 1 FROM strategy_state WHERE account_id='strategy_a_shadow'
+                          AND symbol='BTC/GBP' AND pending_entry=0 AND pending_exit=1)
+             BEGIN SELECT RAISE(ABORT, 'b05 late checkpoint failure'); END;",
+            )
+            .unwrap();
+        let Err(error) = restart(&ledger, false) else {
+            panic!("recovery committed despite the late failure fixture");
+        };
+        assert!(error.contains("b05 late checkpoint failure"), "{error}");
+        assert!(ledger.conn.is_autocommit());
+        // Err returns no slots. Only database rollback is observable here.
+        persisted(&ledger, true, true, false);
+    }
+}

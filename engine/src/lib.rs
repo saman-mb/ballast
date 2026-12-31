@@ -7,6 +7,8 @@
 #![forbid(unsafe_code)]
 
 pub mod adapter;
+pub mod advice_coverage;
+pub mod advice_shadow;
 pub mod agent_brain;
 pub mod agent_client;
 pub mod audit;
@@ -17,7 +19,9 @@ pub mod config;
 pub mod dataset;
 pub mod domain;
 pub mod drift;
+pub mod feature;
 pub mod fx;
+pub mod hermes_advice;
 pub mod indicators;
 pub mod kill_switch;
 pub mod ledger;
@@ -30,6 +34,7 @@ pub mod risk;
 pub mod runtime;
 mod session;
 pub mod signal;
+pub mod signal_spool;
 pub mod strategy;
 pub mod transport;
 

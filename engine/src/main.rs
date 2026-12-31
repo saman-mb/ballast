@@ -102,11 +102,6 @@ enum Command {
         #[arg(long, action = clap::ArgAction::Set)]
         enabled: bool,
     },
-    /// Check constrained classification on resident loopback models using synthetic inputs.
-    BenchmarkContext {
-        #[arg(long, default_value = "config/agent.example.yaml")]
-        config: PathBuf,
-    },
     /// Probe the configured OpenAI-compatible meta-filter endpoint.
     CheckAgent {
         #[arg(long, default_value = "config/agent.example.yaml")]
@@ -192,20 +187,6 @@ enum Command {
 async fn main() {
     let cli = Cli::parse();
     match cli.command.unwrap_or(Command::Scaffold) {
-        Command::BenchmarkContext { config } => {
-            let cfg = load_agent_config_yaml(&config).unwrap_or_else(|e| {
-                eprintln!("{e}");
-                std::process::exit(1)
-            });
-            let reports = ballast_engine::agent_brain::local_model::benchmark(&cfg).await;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&reports).expect("serializable benchmark")
-            );
-            if !reports.iter().any(|r| r.calibrated) {
-                std::process::exit(1);
-            }
-        }
         Command::Scaffold => {
             println!("{}", ballast_engine::run_scaffold());
         }
@@ -490,5 +471,30 @@ fn print_daily_report(db: PathBuf, account: String, days: usize, json: bool) {
         }
     } else {
         println!("no daily_stats recorded yet for {account}");
+    }
+}
+
+#[cfg(test)]
+mod local_disconnect {
+    use super::*;
+
+    #[test]
+    fn benchmark_context_is_not_a_command() {
+        let err = Cli::try_parse_from(["ballast-engine", "benchmark-context"])
+            .err()
+            .expect("obsolete command accepted");
+        assert_eq!(err.kind(), clap::error::ErrorKind::InvalidSubcommand);
+    }
+
+    #[test]
+    fn example_loads_off_without_legacy_providers() {
+        let path = std::path::Path::new("../config/agent.example.yaml");
+        let cfg = load_agent_config_yaml(path).unwrap();
+        assert_eq!(cfg.mode, ballast_engine::config::AgentMode::Off);
+        assert!(!cfg.local_context);
+        assert!(cfg.local_providers.is_empty());
+        assert_eq!(cfg.spool_dir, "agent/spool");
+        assert_eq!(cfg.api_cost_label, "local");
+        assert_eq!(cfg.api_cost_table["hosted_example"], "0.00002");
     }
 }
