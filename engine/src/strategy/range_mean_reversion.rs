@@ -233,8 +233,21 @@ impl Strategy for RangeMeanReversionStrategy {
         position_qty: Decimal,
         account_equity_gbp: Decimal,
     ) -> Option<Intent> {
+        self.evaluate_close(candle, regime, position_qty, account_equity_gbp)
+            .ok()
+    }
+
+    fn evaluate_close(
+        &mut self,
+        candle: &ClosedCandle,
+        regime: Regime,
+        position_qty: Decimal,
+        account_equity_gbp: Decimal,
+    ) -> Result<Intent, super::NoIntent> {
+        use super::NoIntent;
+
         if !matches!(candle.interval, CandleInterval::M5 | CandleInterval::M15) {
-            return None;
+            return Err(NoIntent::OtherInterval);
         }
         let closes = self
             .closes
@@ -266,7 +279,7 @@ impl Strategy for RangeMeanReversionStrategy {
                 state.pending_exit = true;
                 // Protective exits are marketable: a post-only limit priced at
                 // the candle close can strand the position on adverse ticks.
-                return Some(Intent {
+                return Ok(Intent {
                     intent_id: format!("strb-exit-{}", self.seq),
                     symbol: candle.symbol.clone(),
                     kind: IntentKind::ExitLong,
@@ -278,20 +291,26 @@ impl Strategy for RangeMeanReversionStrategy {
                     candle_close_utc: candle.close_time,
                 });
             }
-            return None;
+            return Err(NoIntent::ManagingPosition);
         }
 
-        let bb = bb?;
-        let z = z?;
-        let r = r?;
-        if state.pending_entry || regime != Regime::Range || candle.close <= Decimal::ZERO {
-            return None;
+        let bb = bb.ok_or(NoIntent::WarmingUp)?;
+        let z = z.ok_or(NoIntent::WarmingUp)?;
+        let r = r.ok_or(NoIntent::WarmingUp)?;
+        if state.pending_entry {
+            return Err(NoIntent::PendingEntry);
+        }
+        if regime != Regime::Range {
+            return Err(NoIntent::RegimeExcluded);
+        }
+        if candle.close <= Decimal::ZERO {
+            return Err(NoIntent::NoSetup);
         }
 
         // Conjunction: (close <= lower_bb || z < -2) && rsi < 30.
         let band_or_z = candle.close <= bb.lower || z < self.config.z_entry_max;
         if !(band_or_z && r < self.config.rsi_max) {
-            return None;
+            return Err(NoIntent::NoSetup);
         }
 
         // Reversion target: the distance back to the band mid, in whole bps of
@@ -300,20 +319,23 @@ impl Strategy for RangeMeanReversionStrategy {
         let expected_move_bps = bps_between(candle.close, bb.mid).unwrap_or(0);
 
         // Non-GBP quotes convert to GBP so the notional target is GBP terms.
-        let fx_rate = self.fx.rate(&candle.symbol)?;
+        let fx_rate = self
+            .fx
+            .rate(&candle.symbol)
+            .ok_or(NoIntent::UnavailableFx)?;
         let target_notional =
             (account_equity_gbp * Decimal::new(25, 2)).min(self.config.max_position_gbp);
         let qty = (target_notional / (candle.close * fx_rate))
             .round_dp_with_strategy(6, RoundingStrategy::ToZero);
         if qty <= Decimal::ZERO {
-            return None;
+            return Err(NoIntent::InvalidSize);
         }
 
         self.seq += 1;
         state.pending_entry = true;
 
         // Maker limit entry ONLY (zero taker fallback).
-        Some(Intent {
+        Ok(Intent {
             intent_id: format!("strb-ent-{}", self.seq),
             symbol: candle.symbol.clone(),
             kind: IntentKind::EnterLong,

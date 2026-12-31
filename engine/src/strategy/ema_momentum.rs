@@ -231,8 +231,21 @@ impl Strategy for EmaMomentumStrategy {
         position_qty: Decimal,
         account_equity_gbp: Decimal,
     ) -> Option<Intent> {
+        self.evaluate_close(candle, regime, position_qty, account_equity_gbp)
+            .ok()
+    }
+
+    fn evaluate_close(
+        &mut self,
+        candle: &ClosedCandle,
+        regime: Regime,
+        position_qty: Decimal,
+        account_equity_gbp: Decimal,
+    ) -> Result<Intent, super::NoIntent> {
+        use super::NoIntent;
+
         if !matches!(candle.interval, CandleInterval::M5 | CandleInterval::M15) {
-            return None;
+            return Err(NoIntent::OtherInterval);
         }
         let history = self
             .histories
@@ -284,7 +297,7 @@ impl Strategy for EmaMomentumStrategy {
             {
                 self.seq += 1;
                 state.pending_exit = true;
-                return Some(Intent {
+                return Ok(Intent {
                     intent_id: format!("ema-exit-{}", self.seq),
                     symbol: candle.symbol.clone(),
                     kind: IntentKind::ExitLong,
@@ -296,24 +309,30 @@ impl Strategy for EmaMomentumStrategy {
                     candle_close_utc: candle.close_time,
                 });
             }
-            return None;
+            return Err(NoIntent::ManagingPosition);
         }
 
-        if state.pending_entry || regime != Regime::Trend || candle.close <= Decimal::ZERO {
-            return None;
+        if state.pending_entry {
+            return Err(NoIntent::PendingEntry);
+        }
+        if regime != Regime::Trend {
+            return Err(NoIntent::RegimeExcluded);
+        }
+        if candle.close <= Decimal::ZERO {
+            return Err(NoIntent::NoSetup);
         }
 
         let (Some(pf), Some(ps), Some(cf), Some(cs)) = (prev_fast, prev_slow, cur_fast, cur_slow)
         else {
-            return None;
+            return Err(NoIntent::WarmingUp);
         };
         if !(pf <= ps && cf > cs) {
-            return None;
+            return Err(NoIntent::NoSetup);
         }
 
-        let cur_rsi = rsi(&closes, self.config.rsi_period)?;
+        let cur_rsi = rsi(&closes, self.config.rsi_period).ok_or(NoIntent::WarmingUp)?;
         if cur_rsi < self.config.rsi_min || cur_rsi > self.config.rsi_max {
-            return None;
+            return Err(NoIntent::NoSetup);
         }
 
         let expected_move_bps = cur_atr
@@ -321,25 +340,28 @@ impl Strategy for EmaMomentumStrategy {
             .unwrap_or(80)
             .max(1);
 
-        let fx_rate = self.fx.rate(&candle.symbol)?;
+        let fx_rate = self
+            .fx
+            .rate(&candle.symbol)
+            .ok_or(NoIntent::UnavailableFx)?;
         let risk_budget = crate::risk::entry_budget(account_equity_gbp);
         let raw_qty = match cur_atr {
             Some(a) if a > Decimal::ZERO => {
                 risk_budget / (a.max(candle.close * self.config.hard_stop_pct) * fx_rate)
             }
-            _ => return None,
+            _ => return Err(NoIntent::WarmingUp),
         };
         let max_qty = self.config.max_position_gbp / (candle.close * fx_rate);
         let qty = raw_qty
             .min(max_qty)
             .round_dp_with_strategy(6, rust_decimal::RoundingStrategy::ToZero);
         if qty <= Decimal::ZERO {
-            return None;
+            return Err(NoIntent::InvalidSize);
         }
 
         self.seq += 1;
         state.pending_entry = true;
-        Some(Intent {
+        Ok(Intent {
             intent_id: format!("ema-ent-{}", self.seq),
             symbol: candle.symbol.clone(),
             kind: IntentKind::EnterLong,

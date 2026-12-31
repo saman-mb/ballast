@@ -231,8 +231,21 @@ impl Strategy for VolatilitySqueezeStrategy {
         position_qty: Decimal,
         account_equity_gbp: Decimal,
     ) -> Option<Intent> {
+        self.evaluate_close(candle, regime, position_qty, account_equity_gbp)
+            .ok()
+    }
+
+    fn evaluate_close(
+        &mut self,
+        candle: &ClosedCandle,
+        regime: Regime,
+        position_qty: Decimal,
+        account_equity_gbp: Decimal,
+    ) -> Result<Intent, super::NoIntent> {
+        use super::NoIntent;
+
         if !matches!(candle.interval, CandleInterval::M5 | CandleInterval::M15) {
-            return None;
+            return Err(NoIntent::OtherInterval);
         }
         let history = self
             .histories
@@ -279,7 +292,7 @@ impl Strategy for VolatilitySqueezeStrategy {
             {
                 self.seq += 1;
                 state.pending_exit = true;
-                return Some(Intent {
+                return Ok(Intent {
                     intent_id: format!("sqz-exit-{}", self.seq),
                     symbol: candle.symbol.clone(),
                     kind: IntentKind::ExitLong,
@@ -291,30 +304,33 @@ impl Strategy for VolatilitySqueezeStrategy {
                     candle_close_utc: candle.close_time,
                 });
             }
-            return None;
+            return Err(NoIntent::ManagingPosition);
         }
 
-        if state.pending_entry
-            || !matches!(regime, Regime::Trend | Regime::Range)
-            || candle.close <= Decimal::ZERO
-        {
-            return None;
+        if state.pending_entry {
+            return Err(NoIntent::PendingEntry);
+        }
+        if !matches!(regime, Regime::Trend | Regime::Range) {
+            return Err(NoIntent::RegimeExcluded);
+        }
+        if candle.close <= Decimal::ZERO {
+            return Err(NoIntent::NoSetup);
         }
 
         let (Some(p_bb), Some(c_bb)) = (prev_bb, cur_bb) else {
-            return None;
+            return Err(NoIntent::WarmingUp);
         };
         if p_bb.mid <= Decimal::ZERO {
-            return None;
+            return Err(NoIntent::NoSetup);
         }
         let prev_bw = (p_bb.upper - p_bb.lower) / p_bb.mid;
         if prev_bw > self.config.max_bandwidth_pct || candle.close <= c_bb.upper {
-            return None;
+            return Err(NoIntent::NoSetup);
         }
 
-        let cur_rsi = rsi(&closes, self.config.rsi_period)?;
+        let cur_rsi = rsi(&closes, self.config.rsi_period).ok_or(NoIntent::WarmingUp)?;
         if cur_rsi < self.config.rsi_min {
-            return None;
+            return Err(NoIntent::NoSetup);
         }
 
         let expected_move_bps = cur_atr
@@ -322,25 +338,28 @@ impl Strategy for VolatilitySqueezeStrategy {
             .unwrap_or(90)
             .max(1);
 
-        let fx_rate = self.fx.rate(&candle.symbol)?;
+        let fx_rate = self
+            .fx
+            .rate(&candle.symbol)
+            .ok_or(NoIntent::UnavailableFx)?;
         let risk_budget = crate::risk::entry_budget(account_equity_gbp);
         let raw_qty = match cur_atr {
             Some(a) if a > Decimal::ZERO => {
                 risk_budget / (a.max(candle.close * self.config.hard_stop_pct) * fx_rate)
             }
-            _ => return None,
+            _ => return Err(NoIntent::WarmingUp),
         };
         let max_qty = self.config.max_position_gbp / (candle.close * fx_rate);
         let qty = raw_qty
             .min(max_qty)
             .round_dp_with_strategy(6, rust_decimal::RoundingStrategy::ToZero);
         if qty <= Decimal::ZERO {
-            return None;
+            return Err(NoIntent::InvalidSize);
         }
 
         self.seq += 1;
         state.pending_entry = true;
-        Some(Intent {
+        Ok(Intent {
             intent_id: format!("sqz-ent-{}", self.seq),
             symbol: candle.symbol.clone(),
             kind: IntentKind::EnterLong,

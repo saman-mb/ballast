@@ -86,6 +86,23 @@ pub struct SymbolTradeState {
     pub bars_held: usize,
 }
 
+/// The first condition that stopped a strategy from returning an intent.
+/// Broker, cost and risk outcomes are recorded separately by the engine.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoIntent {
+    OtherInterval,
+    WarmingUp,
+    ManagingPosition,
+    PendingEntry,
+    RegimeExcluded,
+    NoSetup,
+    UnavailableFx,
+    InvalidSize,
+    Paused,
+    Unspecified,
+}
+
 pub trait Strategy: Send + Sync {
     fn id(&self) -> &'static str;
 
@@ -98,6 +115,18 @@ pub trait Strategy: Send + Sync {
         position_qty: Decimal,
         account_equity_gbp: Decimal,
     ) -> Option<Intent>;
+
+    /// Evaluate once. Custom strategies retain their existing callback contract.
+    fn evaluate_close(
+        &mut self,
+        candle: &ClosedCandle,
+        regime: Regime,
+        position_qty: Decimal,
+        account_equity_gbp: Decimal,
+    ) -> Result<Intent, NoIntent> {
+        self.on_closed_candle(candle, regime, position_qty, account_equity_gbp)
+            .ok_or(NoIntent::Unspecified)
+    }
 
     /// Discard indicator history across a hole in the feed. Retain protection.
     fn reset_history(&mut self, _symbol: &Symbol, _interval: CandleInterval) {}

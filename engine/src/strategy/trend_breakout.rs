@@ -245,8 +245,21 @@ impl Strategy for TrendBreakoutStrategy {
         position_qty: Decimal,
         account_equity_gbp: Decimal,
     ) -> Option<Intent> {
+        self.evaluate_close(candle, regime, position_qty, account_equity_gbp)
+            .ok()
+    }
+
+    fn evaluate_close(
+        &mut self,
+        candle: &ClosedCandle,
+        regime: Regime,
+        position_qty: Decimal,
+        account_equity_gbp: Decimal,
+    ) -> Result<Intent, super::NoIntent> {
+        use super::NoIntent;
+
         if !matches!(candle.interval, CandleInterval::H1 | CandleInterval::H4) {
-            return None;
+            return Err(NoIntent::OtherInterval);
         }
         let history = self
             .histories
@@ -300,7 +313,7 @@ impl Strategy for TrendBreakoutStrategy {
             {
                 self.seq += 1;
                 state.pending_exit = true;
-                return Some(Intent {
+                return Ok(Intent {
                     intent_id: format!("stra-exit-{}", self.seq),
                     symbol: candle.symbol.clone(),
                     kind: IntentKind::ExitLong,
@@ -312,20 +325,26 @@ impl Strategy for TrendBreakoutStrategy {
                     candle_close_utc: candle.close_time,
                 });
             }
-            return None;
+            return Err(NoIntent::ManagingPosition);
         }
 
-        let cur_atr = cur_atr?;
-        let cur_adx = adx(history, self.config.adx_period)?;
+        let cur_atr = cur_atr.ok_or(NoIntent::WarmingUp)?;
+        let cur_adx = adx(history, self.config.adx_period).ok_or(NoIntent::WarmingUp)?;
 
         // Entry: Trend regime only, and no pending unfilled entry for this symbol.
-        if state.pending_entry || regime != Regime::Trend || cur_adx < self.config.adx_min {
-            return None;
+        if state.pending_entry {
+            return Err(NoIntent::PendingEntry);
+        }
+        if regime != Regime::Trend {
+            return Err(NoIntent::RegimeExcluded);
+        }
+        if cur_adx < self.config.adx_min {
+            return Err(NoIntent::NoSetup);
         }
         let breakout = prev_dc_fast.is_some_and(|d| candle.close > d.upper)
             || prev_dc_slow.is_some_and(|d| candle.close > d.upper);
         if !breakout || candle.close <= Decimal::ZERO {
-            return None;
+            return Err(NoIntent::NoSetup);
         }
 
         // Measured-move target: how far price has travelled off the base of
@@ -342,7 +361,10 @@ impl Strategy for TrendBreakoutStrategy {
 
         // Volatility-targeted sizing capped by RiskLimits (£500 / 50,000p).
         // Non-GBP quotes convert to GBP so risk budget and cap are GBP terms.
-        let fx_rate = self.fx.rate(&candle.symbol)?;
+        let fx_rate = self
+            .fx
+            .rate(&candle.symbol)
+            .ok_or(NoIntent::UnavailableFx)?;
         let risk_budget = crate::risk::entry_budget(account_equity_gbp); // 1% equity risk
         let raw_qty = if cur_atr > Decimal::ZERO {
             risk_budget / (cur_atr.max(candle.close * self.config.hard_stop_pct) * fx_rate)
@@ -354,7 +376,7 @@ impl Strategy for TrendBreakoutStrategy {
             .min(max_qty)
             .round_dp_with_strategy(6, rust_decimal::RoundingStrategy::ToZero);
         if qty <= Decimal::ZERO {
-            return None;
+            return Err(NoIntent::InvalidSize);
         }
 
         self.seq += 1;
@@ -366,7 +388,7 @@ impl Strategy for TrendBreakoutStrategy {
             (OrderType::Limit, Some(candle.close), true)
         };
 
-        Some(Intent {
+        Ok(Intent {
             intent_id: format!("stra-ent-{}", self.seq),
             symbol: candle.symbol.clone(),
             kind: IntentKind::EnterLong,

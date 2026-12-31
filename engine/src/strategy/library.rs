@@ -58,6 +58,17 @@ impl Strategy for PausedStrategy {
         "entries=off protective_hard_stop=3%".to_owned()
     }
 
+    fn evaluate_close(
+        &mut self,
+        candle: &ClosedCandle,
+        regime: Regime,
+        position_qty: Decimal,
+        account_equity_gbp: Decimal,
+    ) -> Result<Intent, super::NoIntent> {
+        self.on_closed_candle(candle, regime, position_qty, account_equity_gbp)
+            .ok_or(super::NoIntent::Paused)
+    }
+
     fn on_closed_candle(
         &mut self,
         candle: &ClosedCandle,
