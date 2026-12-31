@@ -1,6 +1,7 @@
 //! 24/7 paper-only runtime supervisor, recovery, and graceful shutdown.
 
 mod accounts;
+mod desktop;
 mod trading;
 use crate::adapter::{AdapterRegistry, MarketDataAdapter};
 use crate::agent_brain::{
@@ -451,6 +452,8 @@ fn flush_day_stats(
     } else {
         None
     };
+    // A single instant identifies the marks that belong to this atomic flush.
+    let marked_at = Utc::now().to_rfc3339();
     for slot in accounts {
         let (acct, brk, rm, strat) = (
             slot.id,
@@ -461,7 +464,7 @@ fn flush_day_stats(
         let uptime_seconds = slot.coverage.active.num_seconds() as u64;
         let stale_feed_seconds = slot.coverage.stale.num_seconds() as u64;
         let eq = brk.quote_cash() + open_exposure_gbp(brk, last_prices, fx);
-        l.record_equity_snapshot(acct, eq)
+        l.record_equity_snapshot_at(acct, eq, &marked_at)
             .map_err(|e| e.to_string())?;
         l.save_risk_state(acct, rm).map_err(|e| e.to_string())?;
         for (sym, state) in strat.symbol_states() {
@@ -960,7 +963,27 @@ fn refuse_live_startup(cfg: &DaemonConfig) -> String {
 /// Run the 24/7 supervised paper daemon until `shutdown_rx` becomes `true`.
 pub async fn run_daemon_until_shutdown(
     cfg: DaemonConfig,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), String> {
+    run_daemon(cfg, shutdown_rx, None).await
+}
+
+/// A desktop session is opt-in and owns exactly one paper daemon lifetime.
+pub async fn run_desktop_daemon(
+    cfg: DaemonConfig,
+    dir: &Path,
+    shutdown: watch::Sender<bool>,
+) -> Result<(), String> {
+    if cfg.live {
+        return Err("desktop sessions are paper only".into());
+    }
+    run_daemon(cfg, shutdown.subscribe(), Some((dir, shutdown))).await
+}
+
+async fn run_daemon(
+    cfg: DaemonConfig,
     mut shutdown_rx: watch::Receiver<bool>,
+    desktop_session: Option<(&Path, watch::Sender<bool>)>,
 ) -> Result<(), String> {
     let _ = validate_env_mode().map_err(|e| e.to_string())?;
     if cfg.live {
@@ -1062,6 +1085,10 @@ pub async fn run_daemon_until_shutdown(
         agent_cfg.mode == AgentMode::MetaFilter,
     )?;
     health.set_kill_switch(kill.is_engaged(), kill.reason().to_owned());
+    let _desktop = match desktop_session {
+        Some((dir, tx)) => Some(desktop::start(dir, &cfg.db_path, health.clone(), tx).await?),
+        None => None,
+    };
     let subscribe_frames = adapter
         .subscribe_messages(&cfg.symbols, &cfg.intervals)
         .map_err(|e| e.to_string())?;

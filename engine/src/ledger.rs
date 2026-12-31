@@ -793,13 +793,22 @@ impl PaperLedger {
         account_id: &str,
         equity_gbp: Decimal,
     ) -> Result<(), LedgerError> {
+        self.record_equity_snapshot_at(account_id, equity_gbp, &Utc::now().to_rfc3339())
+    }
+
+    pub(crate) fn record_equity_snapshot_at(
+        &self,
+        account_id: &str,
+        equity_gbp: Decimal,
+        recorded_at_utc: &str,
+    ) -> Result<(), LedgerError> {
         self.conn.execute(
             "INSERT INTO equity_snapshots (snapshot_id, account_id, recorded_at_utc, equity_gbp)
              VALUES (?1, ?2, ?3, ?4)",
             params![
                 uuid::Uuid::new_v4().to_string(),
                 account_id,
-                Utc::now().to_rfc3339(),
+                recorded_at_utc,
                 equity_gbp.to_string(),
             ],
         )?;

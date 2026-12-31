@@ -33,3 +33,7 @@ __pycache__/
 
 # agent orchestration scratch (never committed)
 .superpowers/
+
+# Desktop IPC session files
+session.json
+session.lock

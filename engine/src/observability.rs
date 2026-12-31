@@ -380,7 +380,10 @@ fn parse_candle_interval_label(raw: &str) -> Option<CandleInterval> {
     }
 }
 
-async fn handle_candles_query(health: &HealthState, path: &str) -> (&'static str, String) {
+pub(crate) async fn handle_candles_query(
+    health: &HealthState,
+    path: &str,
+) -> (&'static str, String) {
     let query = path.split_once('?').map_or("", |(_, q)| q);
     let mut symbol_raw: Option<String> = None;
     let mut interval_raw: Option<String> = None;
@@ -415,7 +418,20 @@ async fn handle_candles_query(health: &HealthState, path: &str) -> (&'static str
         );
     };
 
-    let cache_key = (sym.as_str().to_owned(), iv_str.clone());
+    let telemetry = health.snapshot().telemetry;
+    let Some(tel) = telemetry
+        .as_ref()
+        .filter(|t| t.symbols.iter().any(|s| s == sym.as_str()))
+    else {
+        return (
+            "400 Bad Request",
+            r#"{"error":"symbol unavailable"}"#.to_owned(),
+        );
+    };
+    let cache_key = (
+        format!("{}/{}", tel.venue, sym.as_str()),
+        iv.seconds().to_string(),
+    );
     {
         let cache = health.candle_cache.read().await;
         if let Some((fetched_at, candles)) = cache.get(&cache_key) {
@@ -436,7 +452,7 @@ async fn handle_candles_query(health: &HealthState, path: &str) -> (&'static str
         .read()
         .unwrap_or_else(|e| e.into_inner());
     let mut candles: Vec<TelemetryCandle> = Vec::new();
-    if use_rest {
+    if use_rest && tel.venue == "kraken" {
         if let Ok(http) = crate::transport::PublicHttpClient::new(5) {
             let kraken = crate::adapter::kraken::KrakenAdapter::default();
             if let Ok(bars) = kraken.fetch_ohlc_backfill(&http, &sym, iv, 120).await {
@@ -455,14 +471,12 @@ async fn handle_candles_query(health: &HealthState, path: &str) -> (&'static str
         }
     }
     if candles.is_empty() {
-        let snap = health.snapshot();
-        if let Some(tel) = snap.telemetry {
-            if let Some(mkt) = tel.markets.iter().find(|m| m.symbol == sym.as_str()) {
-                candles = match iv {
-                    CandleInterval::H1 => mkt.candles_h1.clone(),
-                    _ => mkt.candles_m5.clone(),
-                };
-            }
+        if let Some(mkt) = tel.markets.iter().find(|m| m.symbol == sym.as_str()) {
+            candles = match iv {
+                CandleInterval::H1 => mkt.candles_h1.clone(),
+                CandleInterval::M5 => mkt.candles_m5.clone(),
+                _ => Vec::new(),
+            };
         }
     } else {
         let mut cache = health.candle_cache.write().await;

@@ -469,7 +469,9 @@ fn phase1_direct_dependencies_match_allowlist() {
         if in_deps && !trimmed.is_empty() && !trimmed.starts_with('#') {
             let crate_name = trimmed.split('=').next().unwrap_or("").trim();
             assert!(
-                approved.contains(&crate_name),
+                approved.contains(&crate_name)
+                    || trimmed
+                        == r#"ballast-protocol = { version = "=0.1.0", path = "../ballast-protocol" }"#,
                 "unapproved direct dependency in Cargo.toml: {crate_name}"
             );
         }

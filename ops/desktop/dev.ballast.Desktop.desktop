@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Ballast
+Comment=Monitor the local paper engine
+Exec=ballast-desktop
+Icon=ballast
+Terminal=false
+Categories=Finance;Office;

@@ -82,3 +82,7 @@ The daemon loads reviewed files under `config/`. Keep `BALLAST_MODE=paper`. Cont
 | `make check` | format check, lint, test, and secret scan |
 
 `AGENTS.md` is the contributor rule set. `docs/roadmap.md` is the phase order from this scaffold through a tiny-cap live account.
+
+## Ballast Desktop
+
+Use `make desktop-demo` for the simulated portfolio or `make desktop-run` for the native paper workstation. [Desktop guide](docs/desktop.md) covers local sessions, monitoring an existing engine, settings, the tray, and platform builds. The TUI remains independent.
