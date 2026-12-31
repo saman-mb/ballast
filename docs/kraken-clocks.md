@@ -37,8 +37,9 @@ META="$DIR/capture.jsonl"
 BASE="$DIR/received.json"
 DELAYED="$DIR/delayed.json"
 cargo build --locked --release --manifest-path engine/Cargo.toml --example record_clocks
-engine/target/release/examples/record_clocks --symbols "$SYMBOLS" --slots 30 --output "$TAPE" 2>"$META"
-python3 - "$META" "$TAPE" <<'PY' >"$DIR/window"
+rc=0
+engine/target/release/examples/record_clocks --symbols "$SYMBOLS" --slots 30 --output "$TAPE" 2>"$META" || rc=$?
+python3 - "$META" "$TAPE" "$rc" <<'PY' >"$DIR/window"
 import hashlib, json, sys
 with open(sys.argv[1]) as src:
     meta = json.loads(src.readlines()[-1])
@@ -46,8 +47,14 @@ digest = hashlib.sha256()
 with open(sys.argv[2], 'rb') as src:
     for block in iter(lambda: src.read(1024 * 1024), b''):
         digest.update(block)
-if not meta.get('complete') or meta['sha256'] != digest.hexdigest():
-    raise SystemExit('Incomplete capture or digest mismatch')
+if (not meta.get('window_captured') or meta.get('error') or meta['remaining']
+        or meta['sha256'] != digest.hexdigest()):
+    raise SystemExit('Interrupted observation or digest mismatch')
+expected = 0 if meta['complete'] else 1
+if int(sys.argv[3]) != expected or bool(meta['unavailable']) != bool(expected):
+    raise SystemExit('Unexpected recorder status')
+if not meta['complete']:
+    print('Incomplete targets. Keep failures in the comparison.', file=sys.stderr)
 print(meta['cutover'], meta['through'])
 PY
 read -r CUTOVER THROUGH <"$DIR/window"
@@ -55,7 +62,10 @@ read -r CUTOVER THROUGH <"$DIR/window"
 
 `--slots` counts full five-minute periods after the opening partial period. Hourly targets use the same UTC end time. Start with enough time left in the current five-minute period to get both books, all acknowledgements and both histories per market. The recorder makes one REST request per target after its close. A response may still be cached. The recorder waits beyond the last boundary for delayed events and reports failures on standard error. Keep the metadata with the tape. The recorder never overwrites a file.
 
-The recorder stops on a disconnect, a failed data check, a dropped input, a backwards clock or its byte limit. A missing or late target also makes the capture incomplete, even when subsequent slots succeed. Save incomplete recordings separately to investigate gaps. Never append a later capture or infer a zero-trade period from a gap. A complete capture only describes what the public feeds returned.
+The recorder stops on a disconnect, a failed data check, a dropped input, a backwards clock or its byte limit. The recorder reports two different outcomes.
+
+* `window_captured` requires the observation to reach its deadline, a response or explicit failure for each scheduled request, and a successful file flush. A false or missing flag leaves the window unverified. Preserve the partial tape for diagnosis. Never append another segment or infer an empty market from a gap.
+* `complete` also requires every target to be usable, including timely delivery of the partial opening rows. The recorder exits unsuccessfully on any missing or late target. Keep observed timeouts and late responses in the comparison when the window was captured and the hash verified. Discarding those windows would select only periods when REST succeeded. Neither flag proves the strategies were ready.
 
 ## Compare decisions from the same market observations
 
@@ -83,11 +93,11 @@ Each UTF-8 line has three fields separated by literal tabs. They are local UTC r
 | `book` | Original Kraken v2 depth-ten snapshot or update, including timestamp and checksum. |
 | `ohlc` | A v2 five-minute OHLC update. Do not use snapshots as decisions. |
 | `trade` | Optional public trade update. Counted for provenance only. |
-| `book_reset`, `ohlc_reset` | A JSON `null` on disconnection and again when observation resumes. A new synchronized snapshot is required before relying on book prices. An interrupted five-minute bucket cannot be evaluated. |
+| `book_reset`, `ohlc_reset` | A JSON `null` on disconnection and again when observation resumes. A new synchronized snapshot is required before relying on book prices. An older exchange timestamp remains invalid across a reconnect. An interrupted five-minute bucket cannot be evaluated. |
 
 ### Read the comparison
 
 * `rollup` publishes an occupied five-minute bucket on the next occupied update. It uses the engine's hourly rollup. Periodic historical hour repair, ticker updates, trading and model activity are outside this controlled experiment.
 * `rest` checks independently observed committed five-minute and hourly buckets. Only verified, fully observed, timely and occupied rows with a fresh book can be evaluated. Checked empty or recovered rows can advance history. They cannot create a past decision.
-* Both paths start with the last 60 verified bars per interval. Partial opening buckets are excluded from the calendar. Each later full slot appears exactly once per path. A missing observation remains unknown. An unreported trade count does not mean zero. Timing, occupancy, quote age, history resets, regime and the strategy result are separate fields.
-* A healthy observation can yield `warming_up`, `regime_excluded` or `no_setup`. Compare those reasons alongside proposals and cost refusals. Check the original capture covers the entire window, including the final receipt deadline. A valid analysis of truncated data cannot establish uninterrupted coverage.
+* Both paths start with the last 60 verified bars per interval. Partial opening buckets are excluded from the calendar. They can warm price history without carrying the opening spread into a later regime decision. A complete five-minute close can still use its own quote when the enclosing hour was partial. Each later full slot appears exactly once per path. A missing observation remains unknown. An unreported trade count does not mean zero. Timing, occupancy, quote age, history resets, regime and the strategy result are separate fields.
+* A healthy observation can yield `warming_up`, `regime_excluded` or `no_setup`. Compare those reasons alongside proposals and cost refusals. A uniform processing delay preserves receipt order and may cause a candidate to expire while queued. Expired REST candidates can warm history only. Check the original capture covers the entire window, including the final receipt deadline. A valid analysis of truncated data cannot establish uninterrupted coverage.

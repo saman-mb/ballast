@@ -200,7 +200,11 @@ impl Recorder {
                         )
                         .into());
                     }
-                    step.status
+                    if step.status == ClockStatus::Partial && !step.in_time_at(at) {
+                        ClockStatus::Late
+                    } else {
+                        step.status
+                    }
                 } else {
                     ClockStatus::Timeout
                 };
@@ -461,10 +465,11 @@ async fn main() -> Result<ExitCode> {
             .and_then(|()| out.get_ref().sync_all())
             .map_err(Into::into),
     );
-    let complete = result.is_ok() && r.finished() && r.unavailable == 0;
+    let captured = result.is_ok() && r.finished();
+    let complete = captured && r.unavailable == 0;
     eprintln!(
         "{}",
-        json!({"phase":if complete {"complete"} else {"incomplete"},"complete":complete,
+        json!({"phase":if complete {"complete"} else {"incomplete"},"complete":complete,"window_captured":captured,
         "symbols":symbols,"slots":args.slots,"cutover":r.cutover,"through":r.through,"observed_until":r.last_ws,
         "remaining":r.remaining,"unavailable":r.unavailable,"bytes":r.bytes,
         "sha256":format!("{:x}",r.sha.finalize()),"error":result.err().map(|e|e.to_string())})
@@ -732,5 +737,37 @@ mod tests {
                 .unwrap()
                 .contains(&format!("\t{kind}\t{raw}\n")));
         }
+    }
+
+    #[test]
+    fn late_partial_response_counts_as_incomplete_even_after_full_success() {
+        let (mut r, plan) = setup();
+        r.pending.clear(); // Already subscribed. This test isolates the REST schedule.
+        let mut out = Vec::new();
+        let mut ws = at(360_001);
+        let late = Duration::seconds(DailyControlsConfig::default().stale_feed_halt_seconds + 1);
+        for (i, t) in plan.into_iter().enumerate() {
+            let receipt = match i {
+                0 | 1 => at(360_002),
+                2 => t.close + late,
+                _ => t.close + Duration::seconds(2),
+            };
+            while ws + Duration::seconds(10) < receipt {
+                ws += Duration::seconds(10);
+                feed(&mut r, ws, r#"{"channel":"heartbeat"}"#).unwrap();
+            }
+            let raw = reply(&t, 60);
+            r.accept(receipt, Input::Rest(t, Some(raw)), &mut out)
+                .unwrap();
+        }
+        while ws < r.until {
+            ws += Duration::seconds(10);
+            feed(&mut r, ws, r#"{"channel":"heartbeat"}"#).unwrap();
+        }
+        assert!(r.finished());
+        assert_eq!(
+            r.unavailable, 1,
+            "late opening target was silently accepted"
+        );
     }
 }

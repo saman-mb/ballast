@@ -154,6 +154,8 @@ fn same_inputs_match_then_a_late_rollover_cannot_issue_an_intent() {
     let delayed = run(&stream, (max_age * 1000) as u32).unwrap();
     assert_eq!(row(&delayed, "rest", 600, 300)["disposition"], "late");
     assert!(row(&delayed, "rest", 600, 300)["outcome"].is_null());
+    assert_eq!(row(&delayed, "rest", 600, 300)["history_bars"], 60);
+    assert_eq!(row(&delayed, "rest", 900, 300)["history_reset"], false);
 }
 
 #[test]
@@ -358,4 +360,171 @@ fn verified_recovery_is_history_and_leaves_the_original_gap_visible() {
     assert_eq!(row(&s, "rest", 900, 300)["disposition"], "recovered");
     assert!(row(&s, "rest", 900, 300)["outcome"].is_null());
     assert_eq!(row(&s, "rest", 1200, 300)["disposition"], "evaluated");
+}
+
+#[test]
+fn excluded_partial_hour_cannot_cost_rollup_the_next_hourly_proposal() {
+    // Share a rising hourly history, then two hours of perfectly matched M5s.
+    // At 00:00:04 cutover, 01:00 is a full M5 close but a partial H1 close.
+    fn matched(wide_at_0100: bool) -> Value {
+        let mut s = String::new();
+        let start = base().timestamp();
+        for period in [300, 3600] {
+            let mut rows = Vec::new();
+            for i in (0..=60).rev() {
+                let px = (98 - (i * period + 3599) / 3600).to_string();
+                let n = period / 300;
+                rows.push(json!([
+                    start - i * period,
+                    px,
+                    px,
+                    px,
+                    px,
+                    px,
+                    n.to_string(),
+                    n
+                ]));
+            }
+            push(
+                &mut s,
+                1,
+                "rest",
+                json!({
+                    "symbol":"BTC/GBP","interval_seconds":period,"close_epoch":start,
+                    "response":{"error":[],"result":{"XXBTZGBP":rows,"last":start-period}}
+                }),
+            );
+        }
+        for open in (0..=7200).step_by(300) {
+            if open == 3600 && wide_at_0100 {
+                push(
+                    &mut s,
+                    open,
+                    "book",
+                    json!({"channel":"book","type":"snapshot","data":[{
+                        "symbol":"BTC/GBP","asks":[{"price":"101","qty":"1"}],"bids":[{"price":"97","qty":"1"}],
+                        "checksum":crc32fast::hash(b"1011971"),"timestamp":(base()+Duration::seconds(open)).to_rfc3339()
+                    }]}),
+                );
+            } else if open > 0 {
+                book(&mut s, open, 0);
+            }
+            let px = if open >= 3600 { "100" } else { "99" };
+            push(
+                &mut s,
+                open + 5,
+                "ohlc",
+                json!({"channel":"ohlc","type":"update","data":[{
+                    "symbol":"BTC/GBP","interval":5,"interval_begin": (base()+Duration::seconds(open)).to_rfc3339(),
+                    "open":px,"high":px,"low":px,"close":px,"volume":"1","trades":1
+                }]}),
+            );
+            let prev = if open > 3600 { "100" } else { "99" };
+            for period in [300, 3600] {
+                if open == 0 || open % period != 0 {
+                    continue;
+                }
+                let end = start + open;
+                let n = period / 300;
+                let rows = [
+                    json!([end - period, prev, prev, prev, prev, prev, n.to_string(), n]),
+                    json!([end, px, px, px, px, px, "1", 1]),
+                ];
+                push(
+                    &mut s,
+                    open + 5,
+                    "rest",
+                    json!({
+                        "symbol":"BTC/GBP","interval_seconds":period,"close_epoch":end,
+                        "response":{"error":[],"result":{"XXBTZGBP":rows,"last":end-period}}
+                    }),
+                );
+            }
+        }
+        run(&s, 0).unwrap()
+    }
+    for wide in [false, true] {
+        let s = matched(wide);
+        let a = row(&s, "rollup", 7200, 3600);
+        let b = row(&s, "rest", 7200, 3600);
+        assert_eq!(b["outcome"], "cost_survivor");
+        assert_eq!(a["outcome"], b["outcome"], "wide partial hour = {wide}");
+        assert_eq!(a["regime"], b["regime"]);
+        assert_eq!(a["quote_age_ms"], b["quote_age_ms"]);
+        if wide {
+            for path in ["rollup", "rest"] {
+                assert_eq!(row(&s, path, 3600, 300)["regime"], "illiquid");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_reconnect_snapshot_cannot_regress_behind_a_known_exchange_update() {
+    fn tape(with_reset: bool) -> String {
+        let mut s = warm();
+        rest(&mut s, 301, 300, 300, true);
+        push(
+            &mut s,
+            595,
+            "book",
+            json!({"channel":"book","type":"snapshot","data":[{
+                "symbol":"BTC/GBP","asks":[{"price":"101","qty":"1"}],"bids":[{"price":"97","qty":"1"}],
+                "checksum":crc32fast::hash(b"1011971"),"timestamp":(base()+Duration::seconds(595)).to_rfc3339()
+            }]}),
+        );
+        if with_reset {
+            push(&mut s, 596, "book_reset", Value::Null);
+            push(&mut s, 599, "book_reset", Value::Null);
+        }
+        // Arrives after reconnect but superseded by the wide update above.
+        book(&mut s, 600, 10);
+        rest(&mut s, 601, 300, 600, true);
+        s
+    }
+    assert!(run(&tape(false), 0).is_err());
+    assert!(run(&tape(true), 0)
+        .unwrap_err()
+        .contains("timestamp moved backwards"));
+}
+
+#[test]
+fn uniform_delay_must_preserve_order_across_a_near_boundary_bootstrap() {
+    let mut s = String::new();
+    rest(&mut s, 298, 3600, 0, true);
+    rest(&mut s, 299, 300, 0, true);
+    rest(&mut s, 302, 300, 300, true);
+    book(&mut s, 600, 0);
+    let end = base().timestamp() + 600;
+    let rows = vec![
+        json!([end - 600, "100", "101", "99", "100", "100", "1", 1]),
+        json!([end - 300, "100", "101", "99", "100", "100", "1", 1]),
+        json!([end, "100", "101", "99", "100", "100", "1", 1]),
+    ];
+    push(
+        &mut s,
+        602,
+        "rest",
+        json!({
+            "symbol":"BTC/GBP","interval_seconds":300,"close_epoch":end,
+            "response":{"error":[],"result":{"XXBTZGBP":rows,"last":end-300}}
+        }),
+    );
+    let fees = load_fees_yaml(Path::new("../config/fees.example.yaml")).unwrap();
+    for delay_ms in [0, 5000] {
+        let report = compare(
+            s.as_bytes(),
+            base() + Duration::seconds(299),
+            base() + Duration::seconds(600),
+            &[Symbol::parse("BTC/GBP").unwrap()],
+            delay_ms,
+            &fees["kraken"],
+        )
+        .unwrap();
+        let report = serde_json::to_value(report).unwrap();
+        let r = row(&report, "rest", 600, 300);
+        assert_eq!(r["received_in_time"], true);
+        assert_eq!(r["processed_in_time"], true);
+        assert_eq!(r["disposition"], "evaluated", "{delay_ms}ms delay");
+    }
 }

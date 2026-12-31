@@ -197,6 +197,7 @@ struct Tape {
     books: KrakenAdapter,
     candles: KrakenAdapter,
     last_ohlc_reset: Option<UtcTimestamp>,
+    last_book_time: BTreeMap<Symbol, UtcTimestamp>,
     clocks: BTreeMap<Slot, ShadowClock>,
     schedule: BTreeMap<Key, Option<Row>>,
     report: Comparison,
@@ -267,7 +268,9 @@ impl Tape {
                 row("rest", &sym, iv, close, received, "unavailable"),
             );
         };
-        let step = clock.observe(close, raw.get(), received, processed);
+        // Consecutive receipts can overlap in the simulated queue. Validate
+        // receipt order here and enforce the delayed deadline at decision time.
+        let step = clock.observe(close, raw.get(), received, received);
         if received <= self.fixed.cutover {
             if step.status != ClockStatus::Bootstrap
                 || step.history.len() < 60
@@ -309,10 +312,13 @@ impl Tape {
         result.occupied = step.target_trades.map(|n| n > 0);
         result.target_trades = step.target_trades;
         let eligible = step.candidate_at(processed).is_some() && self.fixed.timely(close, received);
-        if step.status == ClockStatus::Timely && !eligible {
+        if matches!(step.status, ClockStatus::Timely | ClockStatus::Empty)
+            && !self.fixed.timely(close, received)
+        {
             result.disposition = "late".into();
         }
-        for c in step.history.iter().chain(step.candidate_at(processed)) {
+        // An expired candidate is still valid historical input.
+        for c in step.history.iter().chain(step.candidate_at(received)) {
             let clock = (eligible && c.close_time == close && c.open_time >= self.fixed.cutover)
                 .then_some((processed, self.fixed.max_age));
             let mut bars = arm
@@ -380,11 +386,14 @@ impl Tape {
                 )?;
                 continue;
             }
-            let clock =
-                (c.open_time >= self.fixed.cutover).then_some((processed, self.fixed.max_age));
             let bars = self.arms[0]
                 .market
-                .observe_at(&event, true, clock)
+                .observe_with_cutover(
+                    &event,
+                    true,
+                    Some((processed, self.fixed.max_age)),
+                    self.fixed.cutover,
+                )
                 .map_err(message)?;
             for bar in bars {
                 let iv = bar.candle.interval;
@@ -414,17 +423,26 @@ impl Tape {
             return Err("book frame without verified snapshot".into());
         }
         for event in events {
-            let sym = match &event {
+            let (sym, at) = match &event {
                 MarketEvent::BookSnapshot {
                     symbol, timestamp, ..
                 }
                 | MarketEvent::BookDelta {
                     symbol, timestamp, ..
-                } if *timestamp <= received => symbol,
+                } if *timestamp <= received => (symbol, *timestamp),
                 _ => return Err("unexpected or future book event".into()),
             };
             if !self.clocks.contains_key(&(sym.clone(), M5)) {
                 return Err("undeclared market".into());
+            }
+            // A new snapshot restores book continuity, but it cannot undo
+            // a later exchange timestamp observed before a disconnection.
+            if self
+                .last_book_time
+                .insert(sym.clone(), at)
+                .is_some_and(|last| last > at)
+            {
+                return Err("book timestamp moved backwards".into());
             }
             for arm in &mut self.arms {
                 arm.market
@@ -572,6 +590,7 @@ pub fn compare(
         books: KrakenAdapter::default(),
         candles: KrakenAdapter::default(),
         last_ohlc_reset: None,
+        last_book_time: BTreeMap::new(),
         clocks,
         schedule,
         report: Comparison {

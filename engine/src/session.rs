@@ -81,6 +81,18 @@ impl Market {
         roll_hour: bool,
         clock: Option<(UtcTimestamp, i64)>,
     ) -> Result<Vec<Bar>, AdapterError> {
+        self.observe_with_cutover(ev, roll_hour, clock, UtcTimestamp::MIN_UTC)
+    }
+
+    /// A complete M5 can finish an hour that started before observation.
+    /// Evaluate spread eligibility independently for each interval.
+    pub fn observe_with_cutover(
+        &mut self,
+        ev: &MarketEvent,
+        roll_hour: bool,
+        clock: Option<(UtcTimestamp, i64)>,
+        cutover: UtcTimestamp,
+    ) -> Result<Vec<Bar>, AdapterError> {
         if let Some(candle) = CandleAggregator::accept(ev) {
             let spread = clock
                 .filter(|&(at, ttl)| self.fresh(&candle.symbol, at, ttl))
@@ -91,8 +103,10 @@ impl Market {
                 Err(e) => return Err(e),
             };
             let hour = roll_hour.then(|| self.rollup.push_m5(&candle)).flatten();
-            let mut out = vec![self.close(candle, gap, self.disconnected, spread)];
+            let own_spread = spread.filter(|_| candle.open_time >= cutover);
+            let mut out = vec![self.close(candle, gap, self.disconnected, own_spread)];
             if let Some(h) = hour {
+                let spread = spread.filter(|_| h.open_time >= cutover);
                 match self.integrity.seed_candle(&h) {
                     Ok(()) => out.push(self.close(h, false, self.disconnected, spread)),
                     Err(AdapterError::Desync(_)) => {
