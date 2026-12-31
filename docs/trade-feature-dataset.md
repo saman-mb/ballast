@@ -9,6 +9,12 @@ those closed trades as JSONL for a local model or tabular classifier.
 The snapshot is produced by the deterministic engine. The agent layer does not
 read the ledger and does not import a broker or exchange client.
 
+## Missing spreads
+
+A fresh spread is required for new entries and for version 1 replay features. A quote timestamped after its local receipt cannot become eligible just by waiting in a queue. A fresh, in-sequence update can restore pricing. Unpriced history cannot classify the market as illiquid or clear an existing illiquidity hold.
+
+Replay still processes unpriced exits and records entry rejections. It omits feature rows when the quoted spread is unavailable. Use the order and audit identities to reconcile events. A position in the feature array is not an order identifier.
+
 ## Snapshot schema version 1
 
 Each row in `setup_features` has `feature_schema_version = 1`. Decimal values
