@@ -209,11 +209,28 @@ fn every_scheduled_close_is_visible_even_if_a_strategy_never_warmed() {
     let m = &v["intervals"][0];
     assert_eq!(m["scheduled"], 24);
     assert_eq!(m["missing"], 21);
+    assert_eq!(m["first_missing_close_utc"], "2026-12-07T00:15:00Z");
+    assert_eq!(
+        m["longest_missing_run"],
+        serde_json::json!({
+            "first_close_utc": "2026-12-07T00:15:00Z",
+            "last_close_utc": "2026-12-07T01:55:00Z",
+            "slots": 21
+        })
+    );
     assert_eq!(m["dispositions"]["late"], 1);
     assert_eq!(m["dispositions"]["evaluated"], 2);
     assert_eq!(m["history_resets"], 1);
     assert_eq!(m["stale_quotes"], 1);
     assert_eq!(v["intervals"][1]["missing"], 2);
+    assert_eq!(
+        v["intervals"][1]["longest_missing_run"],
+        serde_json::json!({
+            "first_close_utc": "2026-12-07T01:00:00Z",
+            "last_close_utc": "2026-12-07T02:00:00Z",
+            "slots": 2
+        })
+    );
     assert_eq!(v["strategies"][0]["outcomes"]["warming_up"], 1);
     assert_eq!(v["strategies"][0]["outcomes"]["unreconciled"], 1);
     let bad = std::process::Command::new(env!("CARGO_BIN_EXE_ballast-engine"))
@@ -283,7 +300,10 @@ fn reports_use_the_historical_schedule_and_the_last_actual_evaluation() {
         "UPDATE decision_sessions SET started_at_utc='2026-12-07T00:02:30Z' WHERE session_id='now'",
     )
     .unwrap();
-    assert!(report(&path)["intervals"][0]["scheduled"].is_null());
+    let unknown = report(&path);
+    assert!(unknown["intervals"][0]["scheduled"].is_null());
+    assert!(unknown["intervals"][0]["first_missing_close_utc"].is_null());
+    assert!(unknown["intervals"][0]["longest_missing_run"].is_null());
 }
 
 #[test]
@@ -308,7 +328,7 @@ fn decision_review_distinguishes_priced_checks_and_real_proposals() {
         (40, "exit", Some(true), Some("x")),
         (45, "other_interval", Some(true), None),
         (50, "pending_entry", Some(true), None),
-        (51, "entry", Some(true), Some("off-grid")),
+        (56, "entry", Some(true), Some("off-grid")),
     ] {
         c.execute(
             "INSERT INTO decision_closes(close_id,session_id,venue,symbol,interval_seconds,close_epoch,received_at_utc,disposition,quote_fresh)
@@ -324,6 +344,14 @@ fn decision_review_distinguishes_priced_checks_and_real_proposals() {
         INSERT INTO risk_rejections VALUES ('r','e','2026-12-07T00:20:01Z','cost_gate','expected move does not clear cost gate',NULL);").unwrap();
     let v = report(&path);
     assert_eq!(v["intervals"][0]["off_grid"], 1);
+    assert_eq!(
+        v["intervals"][0]["longest_missing_run"],
+        serde_json::json!({
+            "first_close_utc": "2026-12-07T00:55:00Z",
+            "last_close_utc": "2026-12-07T02:00:00Z",
+            "slots": 14
+        })
+    );
     assert_eq!(v["intervals"][0]["stale_quotes"], 2);
     let path = &v["strategies"][0]["entry_checks"];
     assert_eq!(path["with_fresh_quote"], 3);
@@ -333,4 +361,41 @@ fn decision_review_distinguishes_priced_checks_and_real_proposals() {
     assert_eq!(path["unreconciled"], 2);
     assert_eq!(path["ordered"], 0);
     assert_eq!(path["filled"], 0);
+}
+
+#[test]
+fn distinguish_the_first_missing_close_from_the_longest_interruption() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("interruptions.db");
+    drop(ballast_engine::PaperLedger::open(&path).unwrap());
+    let c = rusqlite::Connection::open(&path).unwrap();
+    c.execute_batch(r#"
+        INSERT INTO decision_sessions(session_id,started_at_utc,venue,manifest)
+        VALUES ('s','2026-12-07T00:00:00Z','kraken','{"symbols":["BTC/GBP"],"interval_seconds":[600]}');
+        WITH RECURSIVE slots(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM slots WHERE n<12)
+        INSERT INTO decision_closes(session_id,venue,symbol,interval_seconds,close_epoch,received_at_utc,disposition)
+        SELECT 's','kraken','BTC/GBP',600,unixepoch('2026-12-07')+n*600,
+               strftime('%Y-%m-%dT%H:%M:%SZ','2026-12-07','+'||(n*10)||' minutes'),'recovered' FROM slots;
+    "#).unwrap();
+    let full = report(&path);
+    let interval = &full["intervals"][0];
+    assert_eq!(interval["missing"], 0);
+    assert!(interval["longest_missing_run"].is_null());
+    assert!(interval["first_missing_close_utc"].is_null());
+
+    // The first two-slot interruption wins a tie with the trailing gap.
+    c.execute_batch("DELETE FROM decision_closes WHERE close_id IN (1, 4, 5, 11, 12)")
+        .unwrap();
+    let partial = report(&path);
+    let interval = &partial["intervals"][0];
+    assert_eq!(interval["missing"], 5);
+    assert_eq!(interval["first_missing_close_utc"], "2026-12-07T00:10:00Z");
+    assert_eq!(
+        interval["longest_missing_run"],
+        serde_json::json!({
+            "slots": 2,
+            "first_close_utc": "2026-12-07T00:40:00Z",
+            "last_close_utc": "2026-12-07T00:50:00Z"
+        })
+    );
 }

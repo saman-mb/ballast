@@ -68,6 +68,10 @@ struct Interval {
     interval_seconds: i64,
     scheduled: Option<u64>,
     missing: Option<u64>,
+    first_missing_close_utc: Option<UtcTimestamp>,
+    longest_missing_run: Option<MissingRun>,
+    #[serde(skip)]
+    next_slot: Option<i64>,
     dispositions: Counts,
     history_resets: u64,
     stale_quotes: u64,
@@ -81,6 +85,49 @@ struct Interval {
     last_queue_ms: Option<i64>,
     last_publication_ms: Option<i64>,
     missing_control_evaluations: u64,
+}
+
+#[derive(Serialize)]
+struct MissingRun {
+    first_close_utc: UtcTimestamp,
+    last_close_utc: UtcTimestamp,
+    slots: u64,
+}
+
+impl Interval {
+    // The query is time-ordered. Count gaps between recorded slots in constant
+    // space, including the unobserved edges of a bounded report.
+    fn observe_slot(&mut self, slot: i64) -> Result<(), LedgerError> {
+        let Some(first) = self.next_slot else {
+            return Ok(());
+        };
+        self.next_slot = Some(slot + 1);
+        if first >= slot {
+            return Ok(());
+        }
+        let slots = (slot - first) as u64;
+        if self
+            .longest_missing_run
+            .as_ref()
+            .is_some_and(|gap| gap.slots >= slots)
+        {
+            return Ok(());
+        }
+        let close = |index: i64| {
+            index
+                .checked_mul(self.interval_seconds)
+                .and_then(|t| UtcTimestamp::from_timestamp(t, 0))
+                .ok_or_else(|| invalid("invalid scheduled close time"))
+        };
+        let first_close_utc = close(first)?;
+        self.first_missing_close_utc.get_or_insert(first_close_utc);
+        self.longest_missing_run = Some(MissingRun {
+            first_close_utc,
+            last_close_utc: close(slot - 1)?,
+            slots,
+        });
+        Ok(())
+    }
 }
 
 #[derive(Default, Serialize)]
@@ -257,6 +304,14 @@ pub fn decision_report(
         report.sessions.push(session);
     }
     report.decision_history_available = !report.sessions.is_empty();
+    // Only slots declared throughout the requested window have a known schedule.
+    if instrumented_start {
+        for (key, record) in &mut intervals {
+            if shared.as_ref().is_some_and(|set| set.contains(key)) {
+                record.next_slot = Some(a.div_euclid(record.interval_seconds) + 1);
+            }
+        }
+    }
     let mut stmt = tx.prepare(
         "SELECT d.venue,symbol,interval_seconds,close_epoch,received_at_utc,
         disposition,history_bars,history_reset,quote_fresh,evaluated_at_utc,
@@ -280,7 +335,11 @@ pub fn decision_report(
         *record.dispositions.entry(r.get(5)?).or_default() += 1;
         record.history_resets += u64::from(r.get::<_, Option<bool>>(7)? == Some(true));
         record.stale_quotes += u64::from(r.get::<_, Option<bool>>(8)? == Some(false));
-        record.off_grid += u64::from(t % record.interval_seconds != 0);
+        if t % record.interval_seconds == 0 {
+            record.observe_slot(t.div_euclid(record.interval_seconds))?;
+        } else {
+            record.off_grid += 1;
+        }
         record.last_close_utc =
             Some(UtcTimestamp::from_timestamp(t, 0).ok_or_else(|| invalid("invalid close time"))?);
         record.last_received_at_utc = r.get(4)?;
@@ -304,10 +363,11 @@ pub fn decision_report(
             record.last_evaluated_at_utc = Some(evaluated.parse().map_err(invalid)?);
         }
     }
-    // No expected denominator can be inferred across a change of schedule.
-    for (key, mut record) in intervals {
-        if instrumented_start && shared.as_ref().is_some_and(|set| set.contains(&key)) {
+    for mut record in intervals.into_values() {
+        if record.next_slot.is_some() {
             let step = record.interval_seconds;
+            // A sentinel just beyond the deadline accounts for every trailing gap.
+            record.observe_slot(b.div_euclid(step) + 1)?;
             let due = (b.div_euclid(step) - a.div_euclid(step)) as u64;
             record.scheduled = Some(due);
             let seen = record.dispositions.values().sum::<u64>() - record.off_grid;
