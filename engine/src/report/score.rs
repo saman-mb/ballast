@@ -71,6 +71,7 @@ struct Week {
     invalid_capital_days: Vec<NaiveDate>,
     invalid_cost_days: Vec<NaiveDate>,
     invalid_mark_days: Vec<NaiveDate>,
+    unchecked_mark_days: Vec<NaiveDate>,
     active_days: usize,
     observed_days: usize,
     observed_opening_after_api_gbp: Option<Decimal>,
@@ -151,8 +152,17 @@ impl Week {
         }
         if rows
             .iter()
-            .any(|r| r.peak_equity_gbp < r.starting_equity_gbp.max(r.ending_equity_gbp))
+            .any(|r| r.accounting.as_ref().is_none_or(|a| a.marks.is_none()))
         {
+            self.unchecked_mark_days.push(date);
+        }
+        if rows.iter().any(|r| {
+            r.peak_equity_gbp < r.starting_equity_gbp.max(r.ending_equity_gbp)
+                || r.accounting
+                    .as_ref()
+                    .and_then(|a| a.marks)
+                    .is_some_and(|m| !m.opening_fresh || !m.closing_fresh)
+        }) {
             self.invalid_mark_days.push(date);
         }
     }

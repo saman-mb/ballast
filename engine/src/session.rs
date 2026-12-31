@@ -41,6 +41,17 @@ impl Market {
                 .is_some_and(|ts| ts <= at && at - ts <= chrono::Duration::seconds(max_age))
     }
 
+    /// Reporting only. A fresh order book does not timestamp a valuation price.
+    pub(crate) fn fresh_mark(&self, sym: &Symbol, at: UtcTimestamp, max_age: i64) -> bool {
+        self.prices
+            .get(sym.as_str())
+            .is_some_and(|p| *p > Decimal::ZERO)
+            && self
+                .marked
+                .get(sym)
+                .is_some_and(|&ts| ts <= at && at - ts <= chrono::Duration::seconds(max_age))
+    }
+
     fn mark(&mut self, sym: &Symbol, at: UtcTimestamp, px: Decimal) {
         if self.marked.get(sym).is_none_or(|prev| *prev <= at) {
             self.prices.insert(sym.as_str().to_owned(), px);

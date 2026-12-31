@@ -86,6 +86,7 @@ pub(super) fn accrue(pairs: &mut [Pair], delta: Coverage) {
 
 pub(super) struct Slot {
     pub coverage: Coverage,
+    pub opening_marks_fresh: bool,
     pub id: &'static str,
     pub active: String,
     pub requested: String,
@@ -202,6 +203,20 @@ impl Slot {
             self.save(l)?;
         }
         Ok(())
+    }
+
+    pub fn held_marks_fresh(&self, m: &Market, symbols: &[Symbol], at: UtcTimestamp) -> bool {
+        symbols.iter().all(|sym| {
+            self.broker.position_qty(sym.as_str()).is_zero()
+                || m.fresh_mark(sym, at, self.risk.controls.stale_feed_halt_seconds)
+        })
+    }
+
+    pub fn roll_coverage(&mut self, m: &Market, symbols: &[Symbol], day: chrono::NaiveDate) {
+        self.coverage = Coverage::default();
+        // Capture the carried position before the first event can update or close it.
+        self.opening_marks_fresh =
+            self.held_marks_fresh(m, symbols, day.and_time(chrono::NaiveTime::MIN).and_utc());
     }
 
     pub fn equity(&self, m: &Market, fx: &GbpFxRates) -> Decimal {
@@ -488,20 +503,29 @@ pub(super) fn recover_pairs(
             } else {
                 KillSwitch::clear("paper comparison").map_err(db)?
             };
-            let prior = l.load_daily_stats(id, 1).map_err(db)?;
-            let coverage =
-                prior
-                    .last()
-                    .filter(|d| d.utc_date == today)
-                    .map_or_else(Coverage::default, |d| Coverage {
-                        active: chrono::Duration::seconds(d.uptime_seconds.min(86400) as i64),
-                        stale: chrono::Duration::seconds(d.stale_feed_seconds.min(86400) as i64),
-                    });
+            let prior = l.load_daily_records(id, 1).map_err(db)?;
+            let saved = prior.last().filter(|r| r.day.utc_date == today);
+            let coverage = saved.map_or_else(Coverage::default, |r| Coverage {
+                active: chrono::Duration::seconds(r.day.uptime_seconds.min(86400) as i64),
+                stale: chrono::Duration::seconds(r.day.stale_feed_seconds.min(86400) as i64),
+            });
+            // A recovered price or entry basis has no trustworthy timestamp.
+            let opening_marks_fresh = saved
+                .and_then(|r| r.accounting.as_ref()?.marks)
+                .map_or_else(
+                    || {
+                        cfg.symbols
+                            .iter()
+                            .all(|s| broker.position_qty(s.as_str()).is_zero())
+                    },
+                    |marks| marks.opening_fresh,
+                );
             if cfg.ws_url_override.is_none() {
                 broker.expire_entries(Utc::now());
             }
             let mut slot = Slot {
                 coverage,
+                opening_marks_fresh,
                 id,
                 active: active.into(),
                 requested: requested.into(),
@@ -765,18 +789,23 @@ mod b05_recovery {
             active: chrono::Duration::seconds(42),
             stale: chrono::Duration::milliseconds(1),
         };
+        // The position was closed after an unverified open. Current cash alone
+        // cannot establish opening freshness when restoring a checkpoint.
+        pairs[0].slots[0].opening_marks_fresh = false;
         for elapsed in [42, 43] {
             flush_day_stats(
                 &ledger,
                 None,
                 &[&pairs[0].slots[0]],
-                &HashMap::new(),
+                &Market::default(),
+                &DaemonConfig::default().symbols,
                 &GbpFxRates::default(),
                 now.date_naive(),
                 Decimal::from(1000),
             )
             .unwrap();
             (pairs, _) = restart(&ledger, true).unwrap();
+            assert!(!pairs[0].slots[0].opening_marks_fresh);
             let saved = &mut pairs[0].slots[0].coverage;
             assert_eq!(saved.active, chrono::Duration::seconds(elapsed));
             assert_eq!(saved.stale, chrono::Duration::seconds(1));
@@ -925,3 +954,6 @@ mod b05_recovery {
         persisted(&ledger, true, true, false);
     }
 }
+
+#[cfg(test)]
+mod held_valuation;

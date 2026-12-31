@@ -542,6 +542,14 @@ fn score_keeps_missing_first_and_last_weeks_in_the_calendar() {
         7
     );
     assert_eq!(report["weeks"][1]["status"], "complete");
+    // Existing accounting records predate the held-mark check.
+    assert_eq!(
+        report["weeks"][1]["unchecked_mark_days"]
+            .as_array()
+            .unwrap()
+            .len(),
+        7
+    );
     assert_eq!(report["weeks"][2]["missing_days"][6], "2025-01-26");
     assert_eq!(report["weeks"][2]["status"], "missing");
     assert_eq!(report["flat_weeks"], 1);

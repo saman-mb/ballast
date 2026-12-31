@@ -43,8 +43,16 @@ impl ModelCoverage {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkCoverage {
+    pub opening_fresh: bool,
+    pub closing_fresh: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DayAccounting {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marks: Option<MarkCoverage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelCoverage>,
     pub legacy: bool,

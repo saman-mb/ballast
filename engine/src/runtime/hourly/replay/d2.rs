@@ -291,6 +291,7 @@ impl World {
                 let active = default_strategy_for_account(PAIRS[0].1[j]).to_owned();
                 let slot = Slot {
                     coverage: Coverage::default(),
+                    opening_marks_fresh: true,
                     id,
                     requested: active.clone(),
                     active,

@@ -451,14 +451,15 @@ fn flush_day_stats(
     l: &PaperLedger,
     report_dir: Option<&Path>,
     accounts: &[&Slot],
-    last_prices: &HashMap<String, Decimal>,
+    market: &Market,
+    symbols: &[Symbol],
     fx: &GbpFxRates,
     day: chrono::NaiveDate,
     starting_equity: Decimal,
 ) -> Result<(), String> {
     let tx = l.transaction().map_err(|e| e.to_string())?;
+    let next = day.succ_opt().ok_or("date overflow")?;
     let model = if accounts.iter().any(|s| s.id == "local_model_a") {
-        let next = day.succ_opt().ok_or("date overflow")?;
         let counts = l.conn.query_row(
             "SELECT COUNT(*),COUNT(CASE WHEN json_extract(evidence,'$.local_model.mode')='local'
                 AND json_extract(evidence,'$.local_model.error') IS NULL THEN 1 END)
@@ -474,7 +475,9 @@ fn flush_day_stats(
         None
     };
     // A single instant identifies the marks that belong to this atomic flush.
-    let marked_at = Utc::now().to_rfc3339();
+    let now = Utc::now();
+    let marked_at = now.to_rfc3339();
+    let as_of = now.min(next.and_time(chrono::NaiveTime::MIN).and_utc());
     for slot in accounts {
         let (acct, brk, rm, strat) = (
             slot.id,
@@ -486,7 +489,7 @@ fn flush_day_stats(
         // Whole observed seconds only, but any stale fraction disqualifies a full day.
         let stale = slot.coverage.stale;
         let stale_feed_seconds = stale.num_seconds() as u64 + u64::from(stale.subsec_nanos() != 0);
-        let eq = brk.quote_cash() + open_exposure_gbp(brk, last_prices, fx);
+        let eq = brk.quote_cash() + open_exposure_gbp(brk, &market.prices, fx);
         l.record_equity_snapshot_at(acct, eq, &marked_at)
             .map_err(|e| e.to_string())?;
         l.save_risk_state(acct, rm).map_err(|e| e.to_string())?;
@@ -500,6 +503,10 @@ fn flush_day_stats(
             starting_equity
         };
         let mut accounting = l.day_accounting(acct, day).map_err(|e| e.to_string())?;
+        accounting.marks = Some(crate::report::MarkCoverage {
+            opening_fresh: slot.opening_marks_fresh,
+            closing_fresh: slot.held_marks_fresh(market, symbols, as_of),
+        });
         if matches!(acct, "local_model_a" | "local_model_b") {
             accounting.model = model.clone();
         }
@@ -1330,7 +1337,8 @@ async fn run_daemon(
                 &ledger,
                 $dir,
                 &accounts,
-                &market.prices,
+                &market,
+                &cfg.symbols,
                 &fx,
                 day,
                 starting_equity,
@@ -1428,7 +1436,7 @@ async fn run_daemon(
             flush!(cfg.report_dir.as_deref());
             day = date;
             for slot in pairs.iter_mut().flat_map(|p| &mut p.slots) {
-                slot.coverage = Coverage::default();
+                slot.roll_coverage(&market, &cfg.symbols, day);
                 if !slot.risk.manual_or_error_halted && slot.risk.daily_loss_halted {
                     slot.local = KillSwitch::clear("shadow daily rollover").map_err(db)?;
                 }
