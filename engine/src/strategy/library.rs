@@ -208,7 +208,7 @@ pub fn strategy_catalog() -> Vec<StrategySpec> {
             how_it_works: "Waits patiently on hourly candles for price to break above its 20-bar or 40-bar Donchian high while ADX >= 25 confirms trend strength. Sizes positions by ATR volatility (1% equity risk, capped at £500).".to_owned(),
             entry_rules: "Buys when regime is Trend, ADX(14) >= 25, and an H1/H4 candle closes above the prior 20-bar or 40-bar high.".to_owned(),
             exit_rules: "Market exit on 2x ATR trailing stop, 3% hard stop (also watched intra-bar on ticks), or 24-bar time stop.".to_owned(),
-            warmup_bars: "41 hourly bars".to_owned(),
+            warmup_bars: "21 H1/H4 bars for the fast channel, 41 for both".to_owned(),
             parameters_summary: TrendBreakoutStrategy::default().parameters_summary(),
         },
         StrategySpec {
