@@ -1,8 +1,10 @@
 //! 24/7 paper-only runtime supervisor, recovery, and graceful shutdown.
 
 mod accounts;
-mod hourly;
 mod trading;
+
+// Keep historical backfill separate from the live candle decision path.
+mod hourly;
 use crate::adapter::{AdapterRegistry, MarketDataAdapter};
 use crate::agent_brain::{
     fetch_public_market_intel, load_autonomy_enabled, save_autonomy_enabled, AgentBrain,
