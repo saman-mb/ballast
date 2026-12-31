@@ -35,7 +35,7 @@ impl Market {
             && self
                 .integrity
                 .quote_time(sym)
-                .is_some_and(|ts| (0..=max_age).contains(&(at - ts).num_seconds()))
+                .is_some_and(|ts| ts <= at && at - ts <= chrono::Duration::seconds(max_age))
     }
 
     fn mark(&mut self, sym: &Symbol, at: UtcTimestamp, px: Decimal) {
@@ -195,5 +195,36 @@ pub(crate) fn tick(ev: &MarketEvent) -> Option<(&Symbol, UtcTimestamp, Decimal)>
             ..
         } => Some((symbol, *timestamp, *price)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration;
+
+    #[test]
+    fn quote_freshness_uses_the_exact_signed_duration() {
+        let mut market = Market::default();
+        let symbol = Symbol::parse("BTC/GBP").unwrap();
+        let now = UtcTimestamp::from_timestamp(1_800_000_000, 0).unwrap();
+        let ttl = crate::risk::DailyControlsConfig::default().stale_feed_halt_seconds;
+        let deadline = now + Duration::seconds(ttl);
+        market
+            .observe(
+                &MarketEvent::Tick {
+                    symbol: symbol.clone(),
+                    timestamp: now,
+                    bid: 99.into(),
+                    ask: 101.into(),
+                    last: 100.into(),
+                },
+                false,
+            )
+            .unwrap();
+        assert!(market.fresh(&symbol, now, ttl));
+        assert!(market.fresh(&symbol, deadline, ttl));
+        assert!(!market.fresh(&symbol, now - Duration::nanoseconds(1), ttl));
+        assert!(!market.fresh(&symbol, deadline + Duration::nanoseconds(1), ttl));
     }
 }
