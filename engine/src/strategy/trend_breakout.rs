@@ -40,7 +40,10 @@ impl Default for TrendBreakoutConfig {
             hard_stop_pct: Decimal::new(3, 2), // 3%
             max_hold_bars: 24,
             taker_fallback_allowed: false,
-            max_position_gbp: Decimal::new(500, 0),
+            max_position_gbp: Decimal::new(
+                crate::risk::RiskLimits::scaffold_defaults().max_position_notional_gbp_pence,
+                2,
+            ),
         }
     }
 }
@@ -48,7 +51,7 @@ impl Default for TrendBreakoutConfig {
 #[derive(Debug, Clone)]
 pub struct TrendBreakoutStrategy {
     pub config: TrendBreakoutConfig,
-    /// GBP-per-quote-unit rates for sizing non-GBP symbols (identity default).
+    /// GBP-per-quote-unit rates for sizing non-GBP symbols.
     pub fx: GbpFxRates,
     histories: HashMap<(Symbol, CandleInterval), Vec<OhlcBar>>,
     /// Trade state keyed per symbol so BTC's entry/exit bookkeeping never
@@ -109,6 +112,15 @@ impl Strategy for TrendBreakoutStrategy {
         )
     }
 
+    fn reset_history(&mut self, symbol: &Symbol, interval: CandleInterval) {
+        self.histories.remove(&(symbol.clone(), interval));
+    }
+    fn trailing_stop(&self, symbol: &Symbol) -> Option<Decimal> {
+        self.trailing_stops.get(symbol).copied()
+    }
+    fn restore_trailing_stop(&mut self, symbol: Symbol, stop: Decimal) {
+        self.trailing_stops.insert(symbol, stop);
+    }
     fn on_fill(&mut self, symbol: &Symbol, side: Side, fill_price: Decimal, position_qty: Decimal) {
         let state = self.states.entry(symbol.clone()).or_default();
         match side {
@@ -174,6 +186,16 @@ impl Strategy for TrendBreakoutStrategy {
 
     fn seed_seq(&mut self, next_seq: u64) {
         self.seq = self.seq.max(next_seq);
+    }
+
+    fn warmup_candle(&mut self, candle: &ClosedCandle) {
+        if matches!(candle.interval, CandleInterval::H1 | CandleInterval::H4) {
+            let history = self
+                .histories
+                .entry((candle.symbol.clone(), candle.interval))
+                .or_default();
+            push_capped(history, candle.as_bar());
+        }
     }
 
     /// Intra-bar protection: evaluate the hard stop and the cached trailing
@@ -257,6 +279,11 @@ impl Strategy for TrendBreakoutStrategy {
 
             let trailing_stop = if let Some(atr_v) = cur_atr {
                 let stop = peak - (self.config.atr_trail_mult * atr_v);
+                let stop = self
+                    .trailing_stops
+                    .get(&candle.symbol)
+                    .copied()
+                    .map_or(stop, |old| old.max(stop));
                 self.trailing_stops.insert(candle.symbol.clone(), stop);
                 Some(stop)
             } else {
@@ -315,10 +342,10 @@ impl Strategy for TrendBreakoutStrategy {
 
         // Volatility-targeted sizing capped by RiskLimits (£500 / 50,000p).
         // Non-GBP quotes convert to GBP so risk budget and cap are GBP terms.
-        let fx_rate = self.fx.gbp_per_quote_unit(&candle.symbol);
-        let risk_budget = account_equity_gbp * Decimal::new(1, 2); // 1% equity risk
+        let fx_rate = self.fx.rate(&candle.symbol)?;
+        let risk_budget = crate::risk::entry_budget(account_equity_gbp); // 1% equity risk
         let raw_qty = if cur_atr > Decimal::ZERO {
-            risk_budget / (cur_atr * fx_rate)
+            risk_budget / (cur_atr.max(candle.close * self.config.hard_stop_pct) * fx_rate)
         } else {
             Decimal::ZERO
         };

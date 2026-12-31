@@ -1,0 +1,27 @@
+[persona]
+text = "Classify paper market context. Prefer neutral for mixed or missing evidence."
+
+[pipeline]
+contract = "Return exactly one JSON object with only the action field. Choose neutral, defensive or constructive."
+
+[budget]
+max_output_tokens = 32
+
+[fallback]
+text = "neutral"
+
+[[action]]
+name = "neutral"
+description = "Evidence is missing or mixed"
+reply = "handler"
+fallback = true
+
+[[action]]
+name = "defensive"
+description = "Elevated disruption"
+reply = "handler"
+
+[[action]]
+name = "constructive"
+description = "Coherent positive conditions"
+reply = "handler"

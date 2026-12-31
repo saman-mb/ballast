@@ -1,14 +1,18 @@
 //! Application loop, terminal lifecycle, and event handling.
 
-use crate::health::HealthUrl;
+use crate::chart::IndicatorKind;
+use crate::health::{HealthReport, HealthUrl, TelemetryCandleView, TelemetryReport};
 use crate::ledger::ReadOnlyLedger;
-use crate::operator::{OperatorPrompt, OperatorRequest, OperatorRunner};
-use crate::render::render_ui;
-use crate::state::{PollOutcome, ViewState};
+use crate::operator::{OperatorPrompt, OperatorRequest, OperatorRunner, SetStrategyRequest};
+use crate::render::{render_ui_with_layout, ClickAction, LayoutMap};
+use crate::state::{ActiveView, ChartTimeframe, PollOutcome, ViewState};
 use crate::theme::Theme;
 use futures_util::StreamExt;
 use ratatui::backend::CrosstermBackend;
-use ratatui::crossterm::event::{Event, EventStream, KeyCode, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyEventKind,
+    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -27,6 +31,18 @@ pub fn poll_once(db: &Path, url: &HealthUrl) -> PollOutcome {
         .and_then(|ledger| ledger.load_snapshot())
         .map_err(|e| e.to_string());
     PollOutcome { ledger, health }
+}
+
+/// Poll `/telemetry` only when `/health` advertises `"telemetry": true`.
+#[must_use]
+pub fn poll_telemetry(
+    url: &HealthUrl,
+    health: &Result<HealthReport, String>,
+) -> Option<TelemetryReport> {
+    match health {
+        Ok(report) if report.telemetry => url.fetch_telemetry().ok(),
+        _ => None,
+    }
 }
 
 /// Choose the plain-text dump when requested, when stdout is not a TTY, or
@@ -48,7 +64,7 @@ pub fn use_plain_mode(force_plain: bool, stdout_is_tty: bool, term: Option<&str>
 /// Restore the terminal after leaving raw mode / the alternate screen.
 pub fn restore_terminal() {
     let _ = disable_raw_mode();
-    let _ = execute!(stdout(), LeaveAlternateScreen);
+    let _ = execute!(stdout(), DisableMouseCapture, LeaveAlternateScreen);
 }
 
 /// Run `restore` exactly once on explicit restore or drop (normal exit, error,
@@ -92,6 +108,7 @@ pub struct App {
     pub state: ViewState,
     pub should_quit: bool,
     pub poll_interval: Duration,
+    pub layout: LayoutMap,
     operator: Option<Box<dyn OperatorRunner>>,
 }
 
@@ -102,6 +119,7 @@ impl App {
             state,
             should_quit: false,
             poll_interval,
+            layout: LayoutMap::default(),
             operator: None,
         }
     }
@@ -117,10 +135,133 @@ impl App {
             Event::Key(key) if key.kind == KeyEventKind::Press => {
                 self.handle_key(key.code, key.modifiers);
             }
+            Event::Mouse(mouse) => {
+                self.handle_mouse(mouse);
+            }
             Event::Resize(width, height) => {
                 self.state.viewport = (width, height);
             }
             _ => {}
+        }
+    }
+
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+        let col = mouse.column;
+        let row = mouse.row;
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(action) = self.layout.hit_test(col, row).cloned() {
+                    self.dispatch_click(action, col);
+                }
+            }
+            MouseEventKind::Moved => {
+                if self.state.active_view == ActiveView::FullscreenChart {
+                    if let Some(inner) = self.layout.chart_plot_area {
+                        if col >= inner.x
+                            && col < inner.x.saturating_add(inner.width)
+                            && row >= inner.y
+                            && row < inner.y.saturating_add(inner.height)
+                        {
+                            self.state.chart_cursor_col = Some(usize::from(col - inner.x));
+                        }
+                    }
+                }
+            }
+            MouseEventKind::ScrollUp => match self.state.active_view {
+                ActiveView::FullscreenChart => self.state.zoom_chart(-10),
+                ActiveView::StrategyLibrary => self.state.cycle_strategy(false),
+                ActiveView::AgentBrain => {
+                    if self
+                        .layout
+                        .decisions_area
+                        .is_some_and(|r| row >= r.y && col >= r.x)
+                    {
+                        self.state.cycle_decision(false);
+                    } else {
+                        self.state.scroll_news(-1);
+                    }
+                }
+                ActiveView::Dashboard => self.state.cycle_symbol(false),
+            },
+            MouseEventKind::ScrollDown => match self.state.active_view {
+                ActiveView::FullscreenChart => self.state.zoom_chart(10),
+                ActiveView::StrategyLibrary => self.state.cycle_strategy(true),
+                ActiveView::AgentBrain => {
+                    if self
+                        .layout
+                        .decisions_area
+                        .is_some_and(|r| row >= r.y && col >= r.x)
+                    {
+                        self.state.cycle_decision(true);
+                    } else {
+                        self.state.scroll_news(1);
+                    }
+                }
+                ActiveView::Dashboard => self.state.cycle_symbol(true),
+            },
+            _ => {}
+        }
+    }
+
+    fn dispatch_click(&mut self, action: ClickAction, col: u16) {
+        match action {
+            ClickAction::ConfirmPrompt => self.confirm_active_prompt(),
+            ClickAction::CancelPrompt => self.state.operator.cancel(),
+            _ if self.state.operator.is_prompting() => {}
+            ClickAction::SwitchView(view) => {
+                self.state.active_view = view;
+                self.state.chart_cursor_col = None;
+            }
+            ClickAction::SelectSymbol(idx) => {
+                self.state.selected_symbol_idx = idx;
+                self.state.chart_cursor_col = None;
+            }
+            ClickAction::SetTimeframe(tf) => self.state.set_timeframe(tf),
+            ClickAction::ToggleIndicator(kind) => self.state.chart_indicators.toggle(kind),
+            ClickAction::ChartPlotArea { inner } => {
+                if col >= inner.x {
+                    self.state.chart_cursor_col = Some(usize::from(col - inner.x));
+                }
+            }
+            ClickAction::SelectStrategy(idx) => {
+                self.state.selected_strategy_idx = idx;
+            }
+            ClickAction::ArmAssignStrategy(acct) => {
+                if let Some(spec) = self.state.selected_strategy() {
+                    self.state
+                        .operator
+                        .arm_set_strategy(acct, &spec.id, &spec.name);
+                }
+            }
+            ClickAction::SelectDecision(idx) => {
+                self.state.selected_decision_idx = idx;
+            }
+            ClickAction::ArmToggleAutonomy(enabled) => {
+                self.state.operator.arm_set_autonomy(enabled);
+            }
+            ClickAction::ArmHalt => self.state.operator.arm_halt(),
+            ClickAction::ArmClear => self.state.operator.arm_clear(),
+        }
+    }
+
+    fn confirm_active_prompt(&mut self) {
+        match self.state.operator.prompt.clone() {
+            OperatorPrompt::ConfirmHalt { .. } | OperatorPrompt::ConfirmClear { .. } => {
+                if let Some(request) = self.state.operator.confirm() {
+                    self.execute_operator(request);
+                }
+            }
+            OperatorPrompt::ConfirmSetStrategy { .. } => {
+                if let Some(request) = self.state.operator.confirm_set_strategy() {
+                    self.execute_set_strategy(request);
+                }
+            }
+            OperatorPrompt::ConfirmSetAutonomy { .. } => {
+                if let Some(enabled) = self.state.operator.confirm_set_autonomy() {
+                    self.execute_set_autonomy(enabled);
+                }
+            }
+            OperatorPrompt::Idle | OperatorPrompt::ClearReason { .. } => {}
         }
     }
 
@@ -139,29 +280,120 @@ impl App {
                     KeyCode::Char(ch) => self.state.operator.type_char(ch),
                     _ => {}
                 },
-                OperatorPrompt::ConfirmHalt { .. } | OperatorPrompt::ConfirmClear { .. } => {
-                    match code {
-                        KeyCode::Char('y') | KeyCode::Char('Y') => {
-                            if let Some(request) = self.state.operator.confirm() {
-                                self.execute_operator(request);
-                            }
-                        }
-                        KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                            self.state.operator.cancel();
-                        }
-                        _ => {}
+                OperatorPrompt::ConfirmHalt { .. }
+                | OperatorPrompt::ConfirmClear { .. }
+                | OperatorPrompt::ConfirmSetStrategy { .. }
+                | OperatorPrompt::ConfirmSetAutonomy { .. } => match code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') => self.confirm_active_prompt(),
+                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                        self.state.operator.cancel();
                     }
-                }
+                    _ => {}
+                },
             }
             return;
         }
-        match code {
-            KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
-            KeyCode::Char('h') => self.state.operator.arm_halt(),
-            KeyCode::Char('c') => self.state.operator.arm_clear(),
-            KeyCode::Left => self.state.cycle_account(false),
-            KeyCode::Right => self.state.cycle_account(true),
-            _ => {}
+        match self.state.active_view {
+            ActiveView::FullscreenChart => match code {
+                KeyCode::Char('q') => self.should_quit = true,
+                KeyCode::Esc | KeyCode::Char('f') => {
+                    self.state.active_view = ActiveView::Dashboard;
+                }
+                KeyCode::Char('1') => self.state.chart_indicators.toggle(IndicatorKind::Ema),
+                KeyCode::Char('2') => self.state.chart_indicators.toggle(IndicatorKind::Sma),
+                KeyCode::Char('3') => self.state.chart_indicators.toggle(IndicatorKind::Bollinger),
+                KeyCode::Char('4') => self.state.chart_indicators.toggle(IndicatorKind::Donchian),
+                KeyCode::Char('5') => self.state.chart_indicators.toggle(IndicatorKind::Volume),
+                KeyCode::Char('6') => self.state.chart_indicators.toggle(IndicatorKind::Rsi),
+                KeyCode::Char('7') => self.state.chart_indicators.toggle(IndicatorKind::Macd),
+                KeyCode::Char('t') => self.state.toggle_timeframe(),
+                KeyCode::Up | KeyCode::Char('k') => self.state.cycle_symbol(false),
+                KeyCode::Down | KeyCode::Char('j') => self.state.cycle_symbol(true),
+                KeyCode::Left | KeyCode::Char('[') => {
+                    let count = self
+                        .state
+                        .active_candles()
+                        .len()
+                        .min(self.state.chart_zoom_bars);
+                    self.state.move_chart_cursor(-1, count, 0);
+                }
+                KeyCode::Right | KeyCode::Char(']') => {
+                    let count = self
+                        .state
+                        .active_candles()
+                        .len()
+                        .min(self.state.chart_zoom_bars);
+                    self.state.move_chart_cursor(1, count, 0);
+                }
+                KeyCode::Char('+') | KeyCode::Char('=') => self.state.zoom_chart(-10),
+                KeyCode::Char('-') => self.state.zoom_chart(10),
+                KeyCode::Char('s') => self.state.active_view = ActiveView::StrategyLibrary,
+                KeyCode::Char('g') => self.state.active_view = ActiveView::AgentBrain,
+                KeyCode::Char('h') => self.state.operator.arm_halt(),
+                KeyCode::Char('c') => self.state.operator.arm_clear(),
+                _ => {}
+            },
+            ActiveView::StrategyLibrary => match code {
+                KeyCode::Char('q') => self.should_quit = true,
+                KeyCode::Esc | KeyCode::Char('s') => self.state.close_strategy_library(),
+                KeyCode::Up | KeyCode::Char('k') => self.state.cycle_strategy(false),
+                KeyCode::Down | KeyCode::Char('j') => self.state.cycle_strategy(true),
+                KeyCode::Char('a') => {
+                    if let Some(spec) = self.state.selected_strategy() {
+                        self.state
+                            .operator
+                            .arm_set_strategy("strategy_a", &spec.id, &spec.name);
+                    }
+                }
+                KeyCode::Char('b') => {
+                    if let Some(spec) = self.state.selected_strategy() {
+                        self.state
+                            .operator
+                            .arm_set_strategy("strategy_b", &spec.id, &spec.name);
+                    }
+                }
+                KeyCode::Char('f') => self.state.active_view = ActiveView::FullscreenChart,
+                KeyCode::Char('g') => self.state.active_view = ActiveView::AgentBrain,
+                KeyCode::Char('h') => self.state.operator.arm_halt(),
+                KeyCode::Char('c') => self.state.operator.arm_clear(),
+                _ => {}
+            },
+            ActiveView::AgentBrain => match code {
+                KeyCode::Char('q') => self.should_quit = true,
+                KeyCode::Esc | KeyCode::Char('g') => {
+                    self.state.active_view = ActiveView::Dashboard;
+                }
+                KeyCode::Up | KeyCode::Char('k') => self.state.cycle_decision(false),
+                KeyCode::Down | KeyCode::Char('j') => self.state.cycle_decision(true),
+                KeyCode::Char('n') => self.state.scroll_news(1),
+                KeyCode::Char('p') => self.state.scroll_news(-1),
+                KeyCode::Char('e') => {
+                    let enabled = self
+                        .state
+                        .agent_brain()
+                        .is_some_and(|b| b.auto_steer_enabled);
+                    self.state.operator.arm_set_autonomy(!enabled);
+                }
+                KeyCode::Char('f') => self.state.active_view = ActiveView::FullscreenChart,
+                KeyCode::Char('s') => self.state.active_view = ActiveView::StrategyLibrary,
+                KeyCode::Char('h') => self.state.operator.arm_halt(),
+                KeyCode::Char('c') => self.state.operator.arm_clear(),
+                _ => {}
+            },
+            ActiveView::Dashboard => match code {
+                KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
+                KeyCode::Char('h') => self.state.operator.arm_halt(),
+                KeyCode::Char('c') => self.state.operator.arm_clear(),
+                KeyCode::Char('f') => self.state.active_view = ActiveView::FullscreenChart,
+                KeyCode::Char('s') => self.state.toggle_strategy_library(),
+                KeyCode::Char('g') => self.state.active_view = ActiveView::AgentBrain,
+                KeyCode::Left => self.state.cycle_account(false),
+                KeyCode::Right => self.state.cycle_account(true),
+                KeyCode::Up | KeyCode::Char('k') => self.state.cycle_symbol(false),
+                KeyCode::Down | KeyCode::Char('j') => self.state.cycle_symbol(true),
+                KeyCode::Char('t') => self.state.toggle_timeframe(),
+                _ => {}
+            },
         }
     }
 
@@ -173,6 +405,26 @@ impl App {
         self.state
             .operator
             .record_result(request.action, &request.reason, &result);
+    }
+
+    fn execute_set_strategy(&mut self, request: SetStrategyRequest) {
+        let result = match &self.operator {
+            Some(runner) => runner.set_strategy(&request.account, &request.strategy_id),
+            None => Err("operator command runner not configured".to_owned()),
+        };
+        self.state.operator.record_strategy_result(
+            &request.account,
+            &request.strategy_name,
+            &result,
+        );
+    }
+
+    fn execute_set_autonomy(&mut self, enabled: bool) {
+        let result = match &self.operator {
+            Some(runner) => runner.set_autonomy(enabled),
+            None => Err("operator command runner not configured".to_owned()),
+        };
+        self.state.operator.record_autonomy_result(enabled, &result);
     }
 }
 
@@ -219,7 +471,7 @@ pub async fn run_tui(mut app: App, db_path: PathBuf, health_url: HealthUrl) -> R
         spawn_shutdown_listener(shutdown_tx);
         install_panic_hook();
         enable_raw_mode().map_err(|e| format!("enable raw mode failed: {e}"))?;
-        execute!(stdout(), EnterAlternateScreen)
+        execute!(stdout(), EnterAlternateScreen, EnableMouseCapture)
             .map_err(|e| format!("enter alternate screen failed: {e}"))?;
         let backend = CrosstermBackend::new(stdout());
         let mut terminal =
@@ -231,12 +483,18 @@ pub async fn run_tui(mut app: App, db_path: PathBuf, health_url: HealthUrl) -> R
         let start = tokio::time::Instant::now() + interval;
         let mut tick = tokio::time::interval_at(start, interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let (poll_tx, mut poll_rx) = mpsc::channel::<PollOutcome>(4);
+        let (poll_tx, mut poll_rx) = mpsc::channel::<(
+            PollOutcome,
+            Option<TelemetryReport>,
+            Option<(String, ChartTimeframe, Vec<TelemetryCandleView>)>,
+        )>(4);
         let mut poll_in_flight = false;
 
         loop {
             terminal
-                .draw(|frame| render_ui(frame, &app.state, &theme))
+                .draw(|frame| {
+                    app.layout = render_ui_with_layout(frame, &app.state, &theme);
+                })
                 .map_err(|e| format!("draw failed: {e}"))?;
             if app.should_quit {
                 break;
@@ -248,20 +506,46 @@ pub async fn run_tui(mut app: App, db_path: PathBuf, health_url: HealthUrl) -> R
                         let db = db_path.clone();
                         let url = health_url.clone();
                         let tx = poll_tx.clone();
+                        let wanted_candles = if app.state.active_view == ActiveView::FullscreenChart
+                            || !matches!(app.state.chart_timeframe, ChartTimeframe::M5 | ChartTimeframe::H1)
+                        {
+                            app.state
+                                .selected_market()
+                                .map(|m| (m.symbol.clone(), app.state.chart_timeframe))
+                        } else {
+                            None
+                        };
                         tokio::spawn(async move {
-                            let outcome = tokio::task::spawn_blocking(move || poll_once(&db, &url))
-                                .await
-                                .unwrap_or_else(|e| PollOutcome {
-                                    ledger: Err(format!("ledger poll task failed: {e}")),
-                                    health: Err(format!("health poll task failed: {e}")),
+                            let res = tokio::task::spawn_blocking(move || {
+                                let outcome = poll_once(&db, &url);
+                                let telemetry = poll_telemetry(&url, &outcome.health);
+                                let candles = wanted_candles.and_then(|(sym, tf)| {
+                                    url.fetch_candles(&sym, tf.label())
+                                        .ok()
+                                        .map(|c| (sym, tf, c))
                                 });
-                            let _ = tx.send(outcome).await;
+                                (outcome, telemetry, candles)
+                            })
+                                .await
+                                .unwrap_or_else(|e| (
+                                    PollOutcome {
+                                        ledger: Err(format!("ledger poll task failed: {e}")),
+                                        health: Err(format!("health poll task failed: {e}")),
+                                    },
+                                    None,
+                                    None,
+                                ));
+                            let _ = tx.send(res).await;
                         });
                     }
                 }
-                Some(outcome) = poll_rx.recv() => {
+                Some((outcome, telemetry, candles)) = poll_rx.recv() => {
                     poll_in_flight = false;
                     app.state.apply_poll(&outcome);
+                    app.state.apply_telemetry(telemetry);
+                    if let Some((sym, tf, c)) = candles {
+                        app.state.apply_candles(sym, tf, c);
+                    }
                 }
                 maybe_event = events.next() => {
                     match maybe_event {

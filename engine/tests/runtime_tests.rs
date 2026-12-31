@@ -136,6 +136,10 @@ fn real_sigterm_subprocess_flushes_and_recovers_cleanly() {
     let mut child = Command::new(bin)
         .args([
             "run",
+            "--health-bind",
+            "127.0.0.1:0",
+            "--fx-config",
+            "../config/fx.example.yaml",
             "--db",
             db.to_str().unwrap(),
             "--risk-config",
@@ -167,7 +171,11 @@ fn real_sigterm_subprocess_flushes_and_recovers_cleanly() {
 
     let ledger = PaperLedger::open(&db).unwrap();
     let rec = ledger.recover().unwrap();
-    assert_eq!(rec.accounts.len(), 4);
+    assert_eq!(rec.accounts.len(), 12);
+    assert!(rec
+        .accounts
+        .iter()
+        .all(|(_, cash)| *cash == rust_decimal::Decimal::from(1000)));
 }
 
 #[tokio::test]
@@ -211,7 +219,7 @@ async fn daemon_trips_intraday_halt_on_intra_bar_tick_flattens_and_records_the_t
                     "interval": "h1",
                     "open_time": t_open.to_rfc3339(),
                     "close_time": t_close.to_rfc3339(),
-                    "open": (close - 50).to_string(),
+                    "open": (close - 30).to_string(),
                     "high": (close + 40).to_string(),
                     "low": (close - 40).to_string(),
                     "close": close.to_string(),
@@ -238,7 +246,7 @@ async fn daemon_trips_intraday_halt_on_intra_bar_tick_flattens_and_records_the_t
                     serde_json::json!({
                         "event_type": "book_snapshot",
                         "symbol": "BTC/GBP",
-                        "timestamp": (t_close + ChronoDur::seconds(20)).to_rfc3339(),
+                        "timestamp": (t_close + ChronoDur::seconds(3599)).to_rfc3339(),
                         "bids": [{"price": (close - 50).to_string(), "quantity": "5"}],
                         "asks": [{"price": (close + 205).to_string(), "quantity": "5"}],
                         "sequence": 1
@@ -256,7 +264,7 @@ async fn daemon_trips_intraday_halt_on_intra_bar_tick_flattens_and_records_the_t
                         "timestamp": (t_close + ChronoDur::seconds(30)).to_rfc3339(),
                         "price": close.to_string(),
                         "quantity": "10",
-                        "is_buyer_maker": false
+                        "is_buyer_maker": true
                     })
                     .to_string(),
                 );
@@ -589,7 +597,14 @@ async fn daemon_trips_error_streak_on_repeated_disconnects_and_persists_event() 
     };
     let daemon = tokio::spawn(async move { run_daemon_until_shutdown(cfg, rx).await });
 
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // A socket with no market data does not reset reconnect backoff.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    while tokio::time::Instant::now() < deadline {
+        if cli_status(&db).is_ok_and(|s| s.contains("kill_switch_engaged=true")) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let _ = tx.send(true);
     daemon.await.unwrap().unwrap();
 
@@ -750,6 +765,19 @@ async fn daemon_calls_on_cancel_on_zero_fill_ioc_exit_and_retries_after_cancel()
         // Dip candle emits a post-only entry at 48,000.
         let t_open = base + ChronoDur::minutes(125);
         let t_close = t_open + ChronoDur::minutes(5);
+        sink.send(Message::Text(
+            serde_json::json!({
+                "event_type": "book_snapshot","symbol":"BTC/GBP",
+                "timestamp": (t_close - ChronoDur::seconds(1)).to_rfc3339(),
+                "bids": [{"price":"49990","quantity":"5"}],
+                "asks": [{"price":"50000","quantity":"5"}],
+                "sequence": 2
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
         let _ = sink
             .send(Message::Text(
                 serde_json::json!({
@@ -794,7 +822,7 @@ async fn daemon_calls_on_cancel_on_zero_fill_ioc_exit_and_retries_after_cancel()
                     "timestamp": t_empty.to_rfc3339(),
                     "bids": [],
                     "asks": [{"price": "46010", "quantity": "5"}],
-                    "sequence": 2
+                    "sequence": 3
                 })
                 .to_string()
                 .into(),
@@ -840,7 +868,7 @@ async fn daemon_calls_on_cancel_on_zero_fill_ioc_exit_and_retries_after_cancel()
                     "timestamp": (t_empty + ChronoDur::seconds(3)).to_rfc3339(),
                     "bids": [{"price": "46000", "quantity": "5"}],
                     "asks": [{"price": "46010", "quantity": "5"}],
-                    "sequence": 3
+                    "sequence": 4
                 })
                 .to_string()
                 .into(),
@@ -1165,9 +1193,18 @@ async fn daemon_health_and_webhook_reflect_stale_feed_and_kill_switch_fail_open(
             })
             .to_string()
         };
+        let quote = || {
+            serde_json::json!({
+                "event_type":"tick", "symbol":"BTC/GBP", "timestamp":Utc::now().to_rfc3339(),
+                "bid":"50000", "ask":"50001", "last":"50000.5"
+            })
+            .to_string()
+        };
         let sequence = [
+            quote(),
             status(FeedStatus::Stale),
             status(FeedStatus::Connected),
+            quote(),
             status(FeedStatus::Disconnected),
             status(FeedStatus::Disconnected),
             status(FeedStatus::Disconnected),
@@ -1260,6 +1297,8 @@ async fn daemon_reseeds_binance_depth_after_failed_seed_and_inner_reconnect() {
 
     let dir = tempdir().unwrap();
     let db = dir.path().join("binance_seed.sqlite");
+    let fx_config_path = dir.path().join("fx.yaml");
+    std::fs::write(&fx_config_path, "gbp_fx:\n  BTC/USDT: '0.78'\n").unwrap();
     cli_clear(&db, "paper soak").unwrap();
 
     // Local REST /depth server: first request fails, later requests succeed.
@@ -1313,7 +1352,7 @@ async fn daemon_reseeds_binance_depth_after_failed_seed_and_inner_reconnect() {
                     "stream": "btcusdt@depth@100ms",
                     "data": {
                         "e": "depthUpdate",
-                        "E": 1_700_000_001_000i64,
+                        "E": chrono::Utc::now().timestamp_millis(),
                         "s": "BTCUSDT",
                         "U": 101,
                         "u": 102,
@@ -1336,6 +1375,7 @@ async fn daemon_reseeds_binance_depth_after_failed_seed_and_inner_reconnect() {
         fees_config_path: PathBuf::from("../config/fees.example.yaml"),
         agent_config_path: PathBuf::from("../config/agent.example.yaml"),
         venue: "binance".to_owned(),
+        fx_config_path,
         ws_url_override: Some(format!("ws://{ws_addr}")),
         rest_base_override: Some(format!("http://{rest_addr}")),
         health_bind: "127.0.0.1:0".parse().unwrap(),
@@ -1432,13 +1472,15 @@ async fn daemon_restart_rehydrates_persisted_strategy_order_and_risk_state_mid_p
         let (mut sink, mut read) = ws.split();
         let reader = tokio::spawn(async move { while let Some(Ok(_)) = read.next().await {} });
 
+        // Align the dip and the last H1 close. A working bid now expires after five minutes.
+        let eth_base = base + ChronoDur::minutes(1130);
         let _ = sink
             .send(Message::Text(
-                book_frame("ETH/GBP", base, "49950", "50050", "5", 1).into(),
+                book_frame("ETH/GBP", eth_base, "49950", "50050", "5", 1).into(),
             ))
             .await;
         for i in 0..25i64 {
-            let t_open = base + ChronoDur::minutes(i * 5);
+            let t_open = eth_base + ChronoDur::minutes(i * 5);
             let _ = sink
                 .send(Message::Text(
                     candle_frame(
@@ -1456,7 +1498,20 @@ async fn daemon_restart_rehydrates_persisted_strategy_order_and_risk_state_mid_p
                 .await;
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        let t_dip = base + ChronoDur::minutes(125);
+        let t_dip = eth_base + ChronoDur::minutes(125);
+        sink.send(Message::Text(
+            book_frame(
+                "ETH/GBP",
+                t_dip + ChronoDur::seconds(299),
+                "49950",
+                "50050",
+                "5",
+                2,
+            )
+            .into(),
+        ))
+        .await
+        .unwrap();
         let _ = sink
             .send(Message::Text(
                 candle_frame(
@@ -1485,7 +1540,7 @@ async fn daemon_restart_rehydrates_persisted_strategy_order_and_risk_state_mid_p
                         "h1",
                         t_open,
                         t_close,
-                        close - 50,
+                        close - 30,
                         close + 40,
                         close - 40,
                         close,
@@ -1512,7 +1567,7 @@ async fn daemon_restart_rehydrates_persisted_strategy_order_and_risk_state_mid_p
                     .send(Message::Text(
                         book_frame(
                             "BTC/GBP",
-                            t_close + ChronoDur::seconds(20),
+                            t_close + ChronoDur::seconds(3599),
                             &(close - 50).to_string(),
                             &(close + 205).to_string(),
                             "5",
@@ -1531,7 +1586,7 @@ async fn daemon_restart_rehydrates_persisted_strategy_order_and_risk_state_mid_p
                             "timestamp": (t_close + ChronoDur::seconds(30)).to_rfc3339(),
                             "price": close.to_string(),
                             "quantity": "10",
-                            "is_buyer_maker": false
+                            "is_buyer_maker": true
                         })
                         .to_string()
                         .into(),
@@ -1636,7 +1691,9 @@ async fn daemon_restart_rehydrates_persisted_strategy_order_and_risk_state_mid_p
         let (mut sink, mut read) = ws.split();
         let reader = tokio::spawn(async move { while let Some(Ok(_)) = read.next().await {} });
 
-        let t_base = base + ChronoDur::hours(3);
+        // Replay the same recent M5 history during recovery. The print arrives
+        // 70 seconds after the original submission, within the bid lifetime.
+        let t_base = base + ChronoDur::minutes(1131);
         let _ = sink
             .send(Message::Text(
                 book_frame("ETH/GBP", t_base, "49950", "50050", "100", 3).into(),
@@ -1664,6 +1721,19 @@ async fn daemon_restart_rehydrates_persisted_strategy_order_and_risk_state_mid_p
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         let t_dip = t_base + ChronoDur::minutes(125);
+        sink.send(Message::Text(
+            book_frame(
+                "ETH/GBP",
+                t_dip + ChronoDur::seconds(299),
+                "49950",
+                "50050",
+                "100",
+                4,
+            )
+            .into(),
+        ))
+        .await
+        .unwrap();
         let _ = sink
             .send(Message::Text(
                 candle_frame(
@@ -1681,7 +1751,7 @@ async fn daemon_restart_rehydrates_persisted_strategy_order_and_risk_state_mid_p
             .await;
         tokio::time::sleep(Duration::from_millis(30)).await;
 
-        // Fill the rehydrated resting B order at 48,000.
+        // Trade through the 100 units ahead after the restart, then fill B.
         let t_fill = t_dip + ChronoDur::minutes(5) + ChronoDur::seconds(10);
         let _ = sink
             .send(Message::Text(
@@ -1690,7 +1760,7 @@ async fn daemon_restart_rehydrates_persisted_strategy_order_and_risk_state_mid_p
                     "symbol": "ETH/GBP",
                     "timestamp": t_fill.to_rfc3339(),
                     "price": "48000",
-                    "quantity": "100",
+                    "quantity": "110",
                     "is_buyer_maker": true
                 })
                 .to_string()
@@ -1825,7 +1895,7 @@ async fn daemon_restart_rehydrates_persisted_strategy_order_and_risk_state_mid_p
         )
         .unwrap();
     assert!(
-        a_sell_client_id.starts_with("stra-tick-exit-"),
+        a_sell_client_id.starts_with("strategy_a-stra-tick-exit-"),
         "A's stop must come from the rehydrated strategy entry_price, got {a_sell_client_id}"
     );
     let b_order_rows: i64 = conn
@@ -1872,7 +1942,7 @@ async fn daemon_restart_rehydrates_persisted_strategy_order_and_risk_state_mid_p
     assert_eq!(a_pending_exit, 0);
 
     let risk_rows: Vec<(String, i64, String)> = conn
-        .prepare("SELECT account_id, orders_today, day_open_equity_gbp FROM risk_state ORDER BY account_id")
+        .prepare("SELECT account_id, orders_today, day_open_equity_gbp FROM risk_state WHERE account_id IN ('strategy_a','strategy_b') ORDER BY account_id")
         .unwrap()
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .unwrap()
@@ -2015,9 +2085,10 @@ async fn stale_feed_recovers_on_connected_status_and_cli_clear_resets_error_halt
             tokio::spawn(async move {
                 let mut ws = accept_async(stream).await.unwrap();
                 let _ = ws.next().await;
-                // Keep socket silent for >200ms? No, we test via ws_cfg? Default stale_timeout is 120s,
-                // so just send a valid tick to trigger Connected after a brief pause.
-                let tick = r#"{"type":"tick","symbol":"BTC/GBP","bid":"50000","ask":"50001","last":"50000.5"}"#;
+                let tick = serde_json::json!({
+                    "event_type":"tick", "symbol":"BTC/GBP", "timestamp":chrono::Utc::now().to_rfc3339(),
+                    "bid":"50000", "ask":"50001", "last":"50000.5"
+                }).to_string();
                 let _ = ws
                     .send(tokio_tungstenite::tungstenite::Message::Text(tick.into()))
                     .await;
@@ -2293,4 +2364,24 @@ fn force_flatten_cancels_resting_buy_bids_and_control_shadow_exits_never_collide
         )
         .unwrap();
     assert_eq!(count, 2);
+}
+
+#[test]
+fn run_accepts_isolated_health_listener_and_explicit_fx_configuration() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ballast-engine"))
+        .args([
+            "run",
+            "--health-bind",
+            "127.0.0.1:0",
+            "--fx-config",
+            "../config/fx.example.yaml",
+            "--help",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

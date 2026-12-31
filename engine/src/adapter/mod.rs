@@ -5,6 +5,8 @@
 
 pub mod binance;
 pub mod coinbase;
+pub(crate) mod integrity;
+pub use integrity::MarketIntegrity;
 pub mod kraken;
 pub mod mock;
 
@@ -91,6 +93,9 @@ pub trait MarketDataAdapter: Send + Sync {
         symbols: &[Symbol],
         intervals: &[CandleInterval],
     ) -> Result<Vec<String>, AdapterError>;
+
+    /// Clear per-connection state before reseeding and subscribing.
+    fn reset_session(&self) {}
 
     fn parse_ws_message(&self, raw: &str) -> Result<Vec<MarketEvent>, AdapterError>;
 

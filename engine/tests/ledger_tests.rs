@@ -12,7 +12,7 @@ fn fresh_db_starts_with_engaged_kill_switch_and_current_schema() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("ballast.sqlite");
     let ledger = PaperLedger::open(&db_path).unwrap();
-    assert_eq!(ledger.schema_version().unwrap(), 7);
+    assert_eq!(ledger.schema_version().unwrap(), 8);
 
     let recovered = ledger.recover().unwrap();
     assert!(recovered.kill_switch.is_engaged());
@@ -34,7 +34,7 @@ fn v1_database_migrates_to_current_schema_and_future_version_fails_closed() {
         .unwrap();
     }
     let migrated = PaperLedger::open(&v1_path).unwrap();
-    assert_eq!(migrated.schema_version().unwrap(), 7);
+    assert_eq!(migrated.schema_version().unwrap(), 8);
 
     let future_path = dir.path().join("future.sqlite");
     {
@@ -99,7 +99,7 @@ fn v2_database_migrates_to_current_schema_and_day_open_equity_roundtrips() {
         .unwrap();
     }
     let ledger = PaperLedger::open(&v2_path).unwrap();
-    assert_eq!(ledger.schema_version().unwrap(), 7);
+    assert_eq!(ledger.schema_version().unwrap(), 8);
     ledger
         .ensure_account("strategy_a", Decimal::new(1000, 0))
         .unwrap();
@@ -168,6 +168,7 @@ fn kill_mid_order_restart_recovery_and_idempotent_fill() {
         price: Decimal::new(50_000, 0),
         fee_amount: Decimal::new(125, 2),
         fee_asset: "GBP".to_owned(),
+        slippage_gbp: Decimal::ZERO,
         is_maker: true,
         filled_at_utc: Utc::now(),
         economics: FillEconomics {
@@ -283,6 +284,7 @@ fn ledger_partial_fills_tables_and_dual_account_partitioning() {
         price: Decimal::new(50_000, 0),
         fee_amount: Decimal::new(125, 2),
         fee_asset: "GBP".to_owned(),
+        slippage_gbp: Decimal::ZERO,
         is_maker: true,
         filled_at_utc: t0,
         economics: FillEconomics {
@@ -298,8 +300,33 @@ fn ledger_partial_fills_tables_and_dual_account_partitioning() {
         },
     };
     assert!(ledger
+        .record_fill_idempotent("strategy_b", &pf1, &mut audit)
+        .is_err());
+    let wrong_side = PaperFill {
+        side: Side::Sell,
+        ..pf1.clone()
+    };
+    assert!(ledger
+        .record_fill_idempotent("strategy_a", &wrong_side, &mut audit)
+        .is_err());
+    let too_large = PaperFill {
+        quantity: Decimal::ONE,
+        ..pf1.clone()
+    };
+    assert!(ledger
+        .record_fill_idempotent("strategy_a", &too_large, &mut audit)
+        .is_err());
+    assert_eq!(ledger.recover().unwrap().fill_count, 0);
+    assert!(ledger
         .record_fill_idempotent("strategy_a", &pf1, &mut audit)
         .unwrap());
+    let collision = PaperFill {
+        price: Decimal::ONE,
+        ..pf1.clone()
+    };
+    assert!(ledger
+        .record_fill_idempotent("strategy_a", &collision, &mut audit)
+        .is_err());
 
     let rec = ledger.recover().unwrap();
     assert_eq!(rec.open_orders.len(), 2);
@@ -341,7 +368,22 @@ fn ledger_partial_fills_tables_and_dual_account_partitioning() {
         .record_equity_snapshot("strategy_a", Decimal::new(1010, 0))
         .unwrap();
     ledger
-        .record_risk_rejection("sig-rej-1", "cost_gate", "below 2.5x")
+        .record_intent_rejection(
+            "strategy_a",
+            &ballast_engine::strategy::Intent {
+                intent_id: "sig-rej-1".to_owned(),
+                symbol: "BTC/GBP".parse().unwrap(),
+                kind: ballast_engine::strategy::IntentKind::EnterLong,
+                order_type: OrderType::Limit,
+                limit_price: Some(Decimal::new(50_000, 0)),
+                post_only: true,
+                quantity: Decimal::new(1, 2),
+                expected_move_bps: 0,
+                candle_close_utc: t0,
+            },
+            "cost_gate",
+            "below cost gate",
+        )
         .unwrap();
     ledger
         .record_setup_feature("feat-1", "sig-a-1", "strategy_a", 1, "{}", None)
@@ -376,7 +418,7 @@ fn ledger_partial_fills_tables_and_dual_account_partitioning() {
     let hist = ledger.load_daily_stats("strategy_a", 30).unwrap();
     assert_eq!(hist.len(), 1);
     let rep = compute_report(&day, &hist);
-    assert_eq!(rep.net_pnl_gbp, Decimal::new(8, 0));
+    assert_eq!(rep.net_pnl_gbp, Decimal::new(10, 0));
 
     // Read back the persisted columns directly instead of trusting the writer.
     let conn = Connection::open(&db).unwrap();
@@ -463,7 +505,7 @@ fn strategy_state_roundtrips_per_account_and_migrates_v3_to_v4() {
         .unwrap();
     }
     let ledger = PaperLedger::open(&v3_path).unwrap();
-    assert_eq!(ledger.schema_version().unwrap(), 7);
+    assert_eq!(ledger.schema_version().unwrap(), 8);
 
     let btc = Symbol::parse("BTC/GBP").unwrap();
     let state_a = SymbolTradeState {
@@ -551,6 +593,7 @@ fn ledger_cash_gbp_converts_non_gbp_fill_at_recorded_fx_rate() {
         price: Decimal::new(2000, 0),
         fee_amount: Decimal::new(8, 2),
         fee_asset: "USD".to_owned(),
+        slippage_gbp: Decimal::ZERO,
         is_maker: false,
         filled_at_utc: t0,
         economics: FillEconomics {
@@ -689,7 +732,7 @@ fn v4_database_migrates_to_v5_with_close_join_columns() {
         .unwrap();
     }
     let ledger = PaperLedger::open(&v4_path).unwrap();
-    assert_eq!(ledger.schema_version().unwrap(), 7);
+    assert_eq!(ledger.schema_version().unwrap(), 8);
     let conn = Connection::open(&v4_path).unwrap();
     let mut stmt = conn.prepare("PRAGMA table_info(setup_features)").unwrap();
     let cols: Vec<String> = stmt
@@ -796,6 +839,7 @@ fn entry_snapshot_is_written_with_order_and_close_joins_realized_net_pnl() {
         price: Decimal::new(50_000, 0),
         fee_amount: Decimal::new(125, 2),
         fee_asset: "GBP".to_owned(),
+        slippage_gbp: Decimal::ZERO,
         is_maker: true,
         filled_at_utc: t0 + chrono::Duration::seconds(1),
         economics: FillEconomics {
@@ -855,6 +899,7 @@ fn entry_snapshot_is_written_with_order_and_close_joins_realized_net_pnl() {
         price: Decimal::new(51_000, 0),
         fee_amount: Decimal::new(1275, 3),
         fee_asset: "GBP".to_owned(),
+        slippage_gbp: Decimal::ZERO,
         is_maker: false,
         filled_at_utc: sell_at,
         economics: FillEconomics {
@@ -959,7 +1004,7 @@ fn v5_database_migrates_to_v6_with_api_costs_and_daily_stats_cost_column() {
         .unwrap();
     }
     let ledger = PaperLedger::open(&v5_path).unwrap();
-    assert_eq!(ledger.schema_version().unwrap(), 7);
+    assert_eq!(ledger.schema_version().unwrap(), 8);
     let conn = Connection::open(&v5_path).unwrap();
     let api_table: i64 = conn
         .query_row(
@@ -1072,11 +1117,11 @@ fn api_cost_accumulates_decimal_text_per_account_day_and_label() {
     assert_eq!(tokens_c, 600);
     assert_eq!(cost_text, "0.021");
     assert_eq!(cost_text.parse::<Decimal>().unwrap(), Decimal::new(21, 3));
-    assert_eq!(CURRENT_SCHEMA_VERSION, 7);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 8);
 }
 
 #[test]
-fn v6_database_migrates_to_v7_with_drift_samples() {
+fn v6_database_migrates_to_current_with_drift_samples() {
     let dir = tempdir().unwrap();
     let db = dir.path().join("v6.sqlite");
     {
@@ -1128,7 +1173,7 @@ fn v6_database_migrates_to_v7_with_drift_samples() {
         .unwrap();
     }
     let ledger = PaperLedger::open(&db).unwrap();
-    assert_eq!(ledger.schema_version().unwrap(), 7);
+    assert_eq!(ledger.schema_version().unwrap(), 8);
     assert!(ledger
         .load_drift_samples("kraken", None)
         .unwrap()
@@ -1202,4 +1247,99 @@ fn duplicate_client_order_id_for_different_order_or_account_returns_conflict_err
         err.to_string().contains("shared-cid-1"),
         "expected conflict error, got {err}"
     );
+}
+
+#[test]
+fn failed_outer_batch_rolls_back_accepted_order() {
+    let ledger = PaperLedger::open_in_memory().unwrap();
+    let mut audit = ballast_engine::MemoryAuditLog::new();
+    ledger.ensure_account("control", 100.into()).unwrap();
+    {
+        let _transaction = ledger.transaction().unwrap();
+        ledger
+            .record_signal_and_order_accepted(
+                "s",
+                "o",
+                "c",
+                "control",
+                "ETH/GBP",
+                "buy",
+                Decimal::ONE,
+                &mut audit,
+            )
+            .unwrap();
+        assert_eq!(ledger.recover().unwrap().open_orders.len(), 1);
+    }
+    assert!(ledger.recover().unwrap().open_orders.is_empty());
+}
+
+#[test]
+fn reject_conflicting_order_and_signal_replays_without_partial_rows() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("conflict.sqlite");
+    let ledger = PaperLedger::open(&path).unwrap();
+    let mut audit = MemoryAuditLog::new();
+    let mut accept = |s, o, c, account, side| {
+        ledger.record_signal_and_order_accepted(
+            s,
+            o,
+            c,
+            account,
+            "ETH/GBP",
+            side,
+            Decimal::ONE,
+            &mut audit,
+        )
+    };
+    accept("s1", "o1", "c1", "a", "buy").unwrap();
+    assert!(accept("s2", "o1", "c2", "b", "buy").is_err());
+    assert!(accept("s1", "o2", "c2", "b", "buy").is_err());
+    assert!(accept("s1", "o1", "c1", "a", "sell").is_err());
+    let count: i64 = Connection::open(&path)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM signals", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(ledger.recover().unwrap().open_orders.len(), 1);
+}
+
+#[test]
+fn recovery_refuses_corrupt_orders_instead_of_inventing_defaults() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("invalid.sqlite");
+    let ledger = PaperLedger::open(&path).unwrap();
+    ledger.ensure_account("a", 100.into()).unwrap();
+    ledger
+        .record_signal_and_order_accepted(
+            "s",
+            "o",
+            "c",
+            "a",
+            "ETH/GBP",
+            "sell",
+            Decimal::ONE,
+            &mut MemoryAuditLog::new(),
+        )
+        .unwrap();
+    let db = Connection::open(path).unwrap();
+    for update in [
+        "side='invalid'",
+        "time_in_force='invalid'",
+        "order_type='invalid'",
+        "created_at_utc='yesterday'",
+        "status='invalid'",
+        "quantity='0'",
+        "filled_quantity='2'",
+        "limit_price='-1'",
+        "post_only=2",
+        "symbol='bad'",
+    ] {
+        db.execute(&format!("UPDATE paper_open_orders SET {update}"), [])
+            .unwrap();
+        assert!(ledger.recover().is_err(), "accepted {update}");
+        db.execute("UPDATE paper_open_orders SET side='sell', time_in_force='ioc', order_type='market',
+                   created_at_utc='2025-01-01T00:00:00Z', status='open', quantity='1', filled_quantity='0',
+                   limit_price=NULL, post_only=0, symbol='ETH/GBP'",[]).unwrap();
+        assert_eq!(ledger.recover().unwrap().open_orders.len(), 1);
+    }
 }

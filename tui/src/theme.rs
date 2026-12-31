@@ -85,17 +85,91 @@ impl Theme {
     pub fn bold(&self, tone: Tone) -> Style {
         self.style(tone).add_modifier(Modifier::BOLD)
     }
+
+    #[must_use]
+    pub fn canvas(&self) -> Style {
+        match self.depth {
+            ColorDepth::TrueColor => Style::default()
+                .bg(Color::Rgb(17, 29, 41))
+                .fg(self.color(Tone::Text)),
+            ColorDepth::Ansi256 => Style::default().fg(self.color(Tone::Text)),
+            ColorDepth::Mono => Style::default(),
+        }
+    }
+
+    #[must_use]
+    pub fn border_style(&self) -> Style {
+        match self.depth {
+            ColorDepth::TrueColor => Style::default().fg(Color::Rgb(61, 82, 99)),
+            _ => self.style(Tone::Muted),
+        }
+    }
+
+    #[must_use]
+    pub fn surface_highlight(&self) -> Style {
+        match self.depth {
+            ColorDepth::Mono => Style::default().add_modifier(Modifier::REVERSED),
+            ColorDepth::Ansi256 => Style::default()
+                .bg(Color::Indexed(236))
+                .fg(self.color(Tone::Text)),
+            ColorDepth::TrueColor => Style::default()
+                .bg(Color::Rgb(27, 42, 56))
+                .fg(self.color(Tone::Text)),
+        }
+    }
+
+    #[must_use]
+    pub fn pill(&self, tone: Tone) -> Style {
+        match self.depth {
+            ColorDepth::Mono => Style::default().add_modifier(Modifier::BOLD),
+            ColorDepth::Ansi256 => Style::default()
+                .bg(Color::Indexed(236))
+                .fg(self.color(tone))
+                .add_modifier(Modifier::BOLD),
+            ColorDepth::TrueColor => Style::default()
+                .bg(Color::Rgb(27, 42, 56))
+                .fg(self.color(tone))
+                .add_modifier(Modifier::BOLD),
+        }
+    }
+
+    #[must_use]
+    pub fn pixel_color(&self, px: char) -> Color {
+        match self.depth {
+            ColorDepth::Mono => Color::Reset,
+            ColorDepth::Ansi256 => match px {
+                '.' => Color::Reset,
+                'S' => Color::Indexed(222),
+                'B' => Color::Indexed(179),
+                'H' => Color::Indexed(137),
+                'K' => Color::Indexed(95),
+                'W' => Color::Indexed(66),
+                'w' => Color::Indexed(24),
+                _ => Color::Reset,
+            },
+            ColorDepth::TrueColor => match px {
+                '.' => Color::Rgb(17, 29, 41),
+                'S' => Color::Rgb(232, 201, 127),
+                'B' => Color::Rgb(201, 164, 92),
+                'H' => Color::Rgb(181, 142, 72),
+                'K' => Color::Rgb(140, 111, 58),
+                'W' => Color::Rgb(74, 98, 116),
+                'w' => Color::Rgb(37, 55, 70),
+                _ => Color::Rgb(17, 29, 41),
+            },
+        }
+    }
 }
 
 #[must_use]
 pub fn rgb(tone: Tone) -> (u8, u8, u8) {
     match tone {
-        Tone::Text => (226, 232, 240),
-        Tone::Muted => (139, 152, 170),
-        Tone::Accent => (96, 165, 230),
-        Tone::Ok => (74, 190, 128),
-        Tone::Warn => (224, 178, 74),
-        Tone::Danger => (226, 96, 96),
+        Tone::Text => (232, 236, 238),
+        Tone::Muted => (111, 133, 150),
+        Tone::Accent => (201, 164, 92),
+        Tone::Ok => (79, 168, 139),
+        Tone::Warn => (226, 193, 122),
+        Tone::Danger => (209, 102, 90),
     }
 }
 
@@ -103,10 +177,10 @@ pub fn rgb(tone: Tone) -> (u8, u8, u8) {
 pub fn ansi_256(tone: Tone) -> u8 {
     match tone {
         Tone::Text => 255,
-        Tone::Muted => 245,
-        Tone::Accent => 75,
-        Tone::Ok => 78,
-        Tone::Warn => 179,
+        Tone::Muted => 66,
+        Tone::Accent => 179,
+        Tone::Ok => 72,
+        Tone::Warn => 222,
         Tone::Danger => 167,
     }
 }

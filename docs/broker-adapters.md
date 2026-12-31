@@ -1,29 +1,20 @@
 # Broker adapters
 
-The engine talks to venues through `Broker` in `engine/src/broker.rs`. One implementation exists: `PaperBroker`. It returns `BrokerError::NotImplemented` from `submit` and does not record a fill.
+The engine routes validated paper orders through `Broker` in `engine/src/broker.rs`. Its operations are `submit`, `cancel`, `open_orders` and `name`. The engine owns signal validation, risk assessment and audit persistence. The broker contract excludes withdrawals, transfers and key export. The agent has no broker access.
 
-```rust
-pub trait Broker {
-    fn name(&self) -> &'static str;
-    fn submit(&self, order: &OrderRequest) -> Result<OrderAck, BrokerError>;
-}
-```
+## Paper fills
 
-`OrderRequest` carries a canonical symbol, a side, and a decimal quantity string. `OrderAck` is reserved for a later adapter that can return a venue order id.
+`PaperFillBroker` maintains independent cash, inventory and executable depth for each paper account. Execution requires a later event after the configured latency. A tick or trade can trigger a market order. Only fresh displayed depth can fill it. An IOC cancels the unfilled balance. A FOK consumes nothing unless the full size can execute. The fill records fees and the GBP cost of slippage beyond the walked volume-weighted price.
 
-## Contract
+A resting limit joins behind displayed size at its price or better. Only an opposing aggressor can trade through that queue. Eligible orders share the print's participation allowance in price and time order. The simulator conservatively ignores an identical repeated print for the same symbol, since normalized trades carry no exchange trade ID. After restart a resting order waits for a new snapshot and rejoins at the back of the visible queue.
 
-- Adapters receive an order only after `validate_signal` and `assess` have accepted the idea. The scaffold never reaches that call with a successful submit.
-- Canonical symbols are `BASE/QUOTE`, matching the allowlist. Adapters translate them into venue-native names.
-- The trait must not gain `withdraw`, internal transfer, or key-export methods.
-- Credentials come from the macOS Keychain inside the engine. Adapters do not read `agent/` files for secrets.
-- Every accepted submit, fill, and rejection is an audit event. The paper stub emits none, because it does not submit.
+Accepted exits cancel outstanding buys for the same symbol and reserve sell quantity against long inventory. Only an exact paper market close of the available balance may sell a residual below venue lot or minimum size. It still needs executable bids. Feed loss removes cached depth and cancels working entries. The runtime drains broker cancellations into the strategy and ledger.
 
-Later methods that fit this contract: cancel, open orders, balances, and positions. They are out of scope for the scaffold.
+## Public feed integrity
 
-## Paper broker
+`MarketIntegrity` applies deltas by price to a per-symbol snapshot. A zero size removes a level. A crossed book or sequence gap invalidates depth until resynchronization. Kraken uses book checksums, Coinbase checks the level2 channel sequence, and Binance checks each update range against the previous update ID. WebSocket heartbeats and ping responses indicate transport activity. Only valid quotes or trades renew market freshness.
 
-`PaperBroker` is the first adapter and the only one this tree builds. A later paper phase can record a simulated acknowledgement in the audit log without opening a socket. Until that phase, callers get `NotImplemented`.
+Closed candles use an exclusive interval end. The [Kraken WebSocket candle](https://docs.kraken.com/exchange/api-reference/spot-websocket-v2/ohlc) starts at `interval_begin` and closes at the next boundary. The parser drops the uncommitted final row from [Kraken REST history](https://docs.kraken.com/api-reference/market-data/get-ohlc-data). Duplicate and older closes do not advance indicators. A missing interval starts a new warmup.
 
 ## Kraken and Coinbase Advanced
 

@@ -17,3 +17,14 @@ api_cost_label: "local"
 api_cost_table:
   local: "0"
   hosted_example: "0.00002"
+
+# Independent shadow context. Only an explicit benchmark checks providers when off.
+# Discovery requires proof that a model is already loaded. No credentials are sent.
+local_context: false
+local_providers:
+  - kind: omlx
+    base_url: "http://127.0.0.1:8000/v1"
+  - kind: llama_cpp
+    base_url: "http://127.0.0.1:9931/v1"
+  - kind: lm_studio
+    base_url: "http://127.0.0.1:1235/v1"

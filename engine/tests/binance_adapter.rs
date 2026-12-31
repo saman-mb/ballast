@@ -258,7 +258,7 @@ async fn binance_session_duration_cap_reconnects_transport() {
 }
 
 #[tokio::test]
-async fn binance_ping_pong_keepalive_stays_connected_on_interval() {
+async fn binance_pings_continue_but_pongs_alone_cannot_mask_a_stale_market() {
     use ballast_engine::adapter::binance::{BinanceAdapter, BINANCE_MAX_SESSION_HOURS};
     use ballast_engine::adapter::MarketDataAdapter;
     use ballast_engine::transport::{run_public_ws_loop, BackoffPolicy, WsTransportConfig};
@@ -317,8 +317,7 @@ async fn binance_ping_pong_keepalive_stays_connected_on_interval() {
             max: Duration::from_millis(30),
             max_jitter_ms: 0,
         },
-        // 20s production cadence scaled down; stale_timeout is longer than
-        // several ping intervals so only a recorded pong can keep it alive.
+        // Several successful keepalive exchanges precede the market timeout.
         ping_interval: Duration::from_millis(20),
         stale_timeout: Duration::from_millis(150),
         require_book_resync: false,
@@ -347,10 +346,28 @@ async fn binance_ping_pong_keepalive_stays_connected_on_interval() {
         pings.load(Ordering::SeqCst) >= 2,
         "expected multiple keepalive pings"
     );
-    assert_eq!(
-        connections.load(Ordering::SeqCst),
-        1,
-        "pongs must keep the socket alive past stale_timeout"
+    assert!(
+        connections.load(Ordering::SeqCst) >= 2,
+        "stale data must force a resubscription"
     );
-    assert!(!saw_stale);
+    assert!(saw_stale);
+}
+
+#[test]
+fn batched_depth_update_preserves_continuity_and_kline_end_is_exclusive() {
+    let adapter = BinanceAdapter::new();
+    let symbol = Symbol::parse("BTC/USDT").unwrap();
+    let mut state = ballast_engine::adapter::MarketIntegrity::default();
+    let snapshot = adapter.apply_depth_snapshot(&symbol, 100, vec![], vec![]);
+    state.observe(&snapshot).unwrap();
+    let event_ms = chrono::Utc::now().timestamp_millis() + 5;
+    let delta = serde_json::json!({"stream":"btcusdt@depth","data":{"e":"depthUpdate","E":event_ms,"s":"BTCUSDT","U":101,"u":104,"b":[["99","1"]],"a":[["101","1"]]}}).to_string();
+    state
+        .observe(&adapter.parse_ws_message(&delta).unwrap()[0])
+        .unwrap();
+    assert_eq!(state.best_quote(&symbol), Some((99.into(), 101.into())));
+    let kline = r#"{"stream":"btcusdt@kline_5m","data":{"e":"kline","s":"BTCUSDT","k":{"t":1765562400000,"T":1765562699999,"s":"BTCUSDT","i":"5m","o":"100","c":"100","h":"101","l":"99","v":"10","x":true}}}"#;
+    state
+        .observe(&adapter.parse_ws_message(kline).unwrap()[0])
+        .unwrap();
 }

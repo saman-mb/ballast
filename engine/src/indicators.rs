@@ -222,6 +222,23 @@ pub fn rsi(closes: &[Decimal], period: usize) -> Option<Decimal> {
     Some(hundred - (hundred / (Decimal::ONE + rs)))
 }
 
+/// Exponential moving average over `values`, seeded from the SMA of the first
+/// `period` elements, using pure `Decimal` arithmetic.
+#[must_use]
+pub fn ema(values: &[Decimal], period: usize) -> Option<Decimal> {
+    if period == 0 || values.len() < period {
+        return None;
+    }
+    let p_dec = Decimal::from(period as u64);
+    let mut current: Decimal = values[..period].iter().copied().sum::<Decimal>() / p_dec;
+    let k = Decimal::TWO / Decimal::from((period + 1) as u64);
+    let one_minus_k = Decimal::ONE - k;
+    for &val in &values[period..] {
+        current = val * k + current * one_minus_k;
+    }
+    Some(current)
+}
+
 /// ATR of `bars` expressed in basis points of the latest close, so the
 /// regime router can classify volatility without hardcoded inputs.
 #[must_use]
@@ -347,4 +364,25 @@ pub fn feature_indicators_map(bars: &[OhlcBar]) -> BTreeMap<String, String> {
         decimal_text(z_score(&closes, FEATURE_ZSCORE_PERIOD).unwrap_or(Decimal::ZERO)),
     );
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ema_handles_edge_cases_constant_and_rising_series() {
+        assert_eq!(ema(&[], 5), None);
+        assert_eq!(ema(&[Decimal::ONE, Decimal::TWO], 0), None);
+        assert_eq!(ema(&[Decimal::ONE, Decimal::TWO], 3), None);
+
+        let constant = vec![Decimal::new(100, 0); 10];
+        assert_eq!(ema(&constant, 5), Some(Decimal::new(100, 0)));
+
+        let rising: Vec<Decimal> = (1..=12).map(|n| Decimal::new(n * 10, 0)).collect();
+        let e_fast = ema(&rising, 4).unwrap();
+        let e_slow = ema(&rising, 9).unwrap();
+        assert!(e_fast > e_slow);
+        assert!(e_fast < *rising.last().unwrap());
+    }
 }

@@ -1,0 +1,23 @@
+name: ballast_context
+models:
+  pilot:
+    base_model: Qwen/Qwen3-0.6B
+    preset: lora_0.6b_bf16
+    chat_template_args:
+      enable_thinking: false
+    train_overrides:
+      num_layers: -1
+      iters: 1400
+      batch_size: 8
+      max_seq_length: 256
+      steps_per_eval: 100
+      val_batches: 8
+      steps_per_report: 10
+      save_every: 200
+dataset:
+  schema_path: action.schema.json
+  require_json: true
+  valid_ratio: 0.15
+eval:
+  leakage_paths: [held_out.jsonl]
+  leakage_jaccard_threshold: 0.8

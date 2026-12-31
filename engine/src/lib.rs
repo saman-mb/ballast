@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod adapter;
+pub mod agent_brain;
 pub mod agent_client;
 pub mod audit;
 pub mod backtest;
@@ -27,6 +28,7 @@ pub mod regime;
 pub mod report;
 pub mod risk;
 pub mod runtime;
+mod session;
 pub mod signal;
 pub mod strategy;
 pub mod transport;

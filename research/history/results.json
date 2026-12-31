@@ -1,0 +1,4195 @@
+{
+  "fee_schedule": {
+    "default_slippage_bps": "5",
+    "maker_bps": "40",
+    "taker_bps": "80"
+  },
+  "fees_sha256": "f3952188fd6fa4e3885916302c86af2cccc3b16634153621196d34a35b465fa9",
+  "member_sha256": {
+    "ETHGBP_5.csv": "2bd2e5322c9b736ba3b242292437e34e2dbe2a4d23224dfe7c3662906163de39",
+    "ETHGBP_60.csv": "c793bc67afc31caabbd9a7d63883e67ba5d6a074f6e421ba9c55a76d37c00a9f",
+    "XBTGBP_5.csv": "aa2df8c2c7a6f72e43aeb01c6071e21b929ff31edbf9a6d01555155e7de24252",
+    "XBTGBP_60.csv": "aefb367a356493a0e78928e09a5429fd67ec3451bd4f60e9b3c3919441a02062"
+  },
+  "results": [
+    {
+      "bar_minutes": 5,
+      "bars": 100740,
+      "first_full_week": "2023-10-02T00:00:00Z",
+      "full_utc_weeks": 52,
+      "horizon_bars": 12,
+      "internal_gaps": 3602,
+      "longest_internal_gap_bars": 81,
+      "missing": 4668,
+      "pair": "BTC/GBP",
+      "runs": 3603,
+      "split": "train",
+      "start": "2023-10-01T00:00:00Z",
+      "strategies": [
+        {
+          "scenarios": [
+            {
+              "all": {
+                "high_exceeded_cost": 10,
+                "labels": 573,
+                "mean_net_bps": "-179.60",
+                "median_net_bps": "-181.23",
+                "positive_net": 8
+              },
+              "cost_bps": 180,
+              "gate_pass": 0,
+              "non_overlapping": {
+                "selected": 0,
+                "stats": {
+                  "high_exceeded_cost": 0,
+                  "labels": 0,
+                  "mean_net_bps": null,
+                  "median_net_bps": null,
+                  "positive_net": 0
+                },
+                "weekly": {}
+              },
+              "passed": {
+                "high_exceeded_cost": 0,
+                "labels": 0,
+                "mean_net_bps": null,
+                "median_net_bps": null,
+                "positive_net": 0
+              },
+              "scenario": "base"
+            },
+            {
+              "all": {
+                "high_exceeded_cost": 3,
+                "labels": 573,
+                "mean_net_bps": "-269.60",
+                "median_net_bps": "-271.23",
+                "positive_net": 2
+              },
+              "cost_bps": 270,
+              "gate_pass": 0,
+              "non_overlapping": {
+                "selected": 0,
+                "stats": {
+                  "high_exceeded_cost": 0,
+                  "labels": 0,
+                  "mean_net_bps": null,
+                  "median_net_bps": null,
+                  "positive_net": 0
+                },
+                "weekly": {}
+              },
+              "passed": {
+                "high_exceeded_cost": 0,
+                "labels": 0,
+                "mean_net_bps": null,
+                "median_net_bps": null,
+                "positive_net": 0
+              },
+              "scenario": "stress"
+            }
+          ],
+          "signals": 629,
+          "strategy": "ema_momentum",
+          "unlabelled": 56
+        },
+        {
+          "scenarios": [
+            {
+              "all": {
+                "high_exceeded_cost": 7,
+                "labels": 347,
+                "mean_net_bps": "-179.03",
+                "median_net_bps": "-168.15",
+                "positive_net": 3
+              },
+              "cost_bps": 180,
+              "gate_pass": 0,
+              "non_overlapping": {
+                "selected": 0,
+                "stats": {
+                  "high_exceeded_cost": 0,
+                  "labels": 0,
+                  "mean_net_bps": null,
+                  "median_net_bps": null,
+                  "positive_net": 0
+                },
+                "weekly": {}
+              },
+              "passed": {
+                "high_exceeded_cost": 0,
+                "labels": 0,
+                "mean_net_bps": null,
+                "median_net_bps": null,
+                "positive_net": 0
+              },
+              "scenario": "base"
+            },
+            {
+              "all": {
+                "high_exceeded_cost": 3,
+                "labels": 347,
+                "mean_net_bps": "-269.03",
+                "median_net_bps": "-258.15",
+                "positive_net": 1
+              },
+              "cost_bps": 270,
+              "gate_pass": 0,
+              "non_overlapping": {
+                "selected": 0,
+                "stats": {
+                  "high_exceeded_cost": 0,
+                  "labels": 0,
+                  "mean_net_bps": null,
+                  "median_net_bps": null,
+                  "positive_net": 0
+                },
+                "weekly": {}
+              },
+              "passed": {
+                "high_exceeded_cost": 0,
+                "labels": 0,
+                "mean_net_bps": null,
+                "median_net_bps": null,
+                "positive_net": 0
+              },
+              "scenario": "stress"
+            }
+          ],
+          "signals": 376,
+          "strategy": "range_mean_reversion",
+          "unlabelled": 29
+        },
+        {
+          "scenarios": [
+            {
+              "all": {
+                "high_exceeded_cost": 107,
+                "labels": 3363,
+                "mean_net_bps": "-178.26",
+                "median_net_bps": "-184.27",
+                "positive_net": 50
+              },
+              "cost_bps": 180,
+              "gate_pass": 0,
+              "non_overlapping": {
+                "selected": 0,
+                "stats": {
+                  "high_exceeded_cost": 0,
+                  "labels": 0,
+                  "mean_net_bps": null,
+                  "median_net_bps": null,
+                  "positive_net": 0
+                },
+                "weekly": {}
+              },
+              "passed": {
+                "high_exceeded_cost": 0,
+                "labels": 0,
+                "mean_net_bps": null,
+                "median_net_bps": null,
+                "positive_net": 0
+              },
+              "scenario": "base"
+            },
+            {
+              "all": {
+                "high_exceeded_cost": 20,
+                "labels": 3363,
+                "mean_net_bps": "-268.26",
+                "median_net_bps": "-274.27",
+                "positive_net": 8
+              },
+              "cost_bps": 270,
+              "gate_pass": 0,
+              "non_overlapping": {
+                "selected": 0,
+                "stats": {
+                  "high_exceeded_cost": 0,
+                  "labels": 0,
+                  "mean_net_bps": null,
+                  "median_net_bps": null,
+                  "positive_net": 0
+                },
+                "weekly": {}
+              },
+              "passed": {
+                "high_exceeded_cost": 0,
+                "labels": 0,
+                "mean_net_bps": null,
+                "median_net_bps": null,
+                "positive_net": 0
+              },
+              "scenario": "stress"
+            }
+          ],
+          "signals": 3636,
+          "strategy": "volatility_squeeze",
+          "unlabelled": 273
+        }
+      ],
+      "until": "2024-10-01T00:00:00Z"
+    },
+    {
+      "bar_minutes": 5,
+      "bars": 102550,
+      "first_full_week": "2024-10-07T00:00:00Z",
+      "full_utc_weeks": 51,
+      "horizon_bars": 12,
+      "internal_gaps": 2157,
+      "longest_internal_gap_bars": 41,
+      "missing": 2570,
+      "pair": "BTC/GBP",
+      "runs": 2158,
+      "split": "validation",
+      "start": "2024-10-01T00:00:00Z",
+      "strategies": [
+        {
+          "scenarios": [
+            {
+              "all": {
+                "high_exceeded_cost": 8,
+                "labels": 722,
+                "mean_net_bps": "-181.41",
+                "median_net_bps": "-179.77",
+                "positive_net": 4
+              },
+              "cost_bps": 180,
+              "gate_pass": 0,
+              "non_overlapping": {
+                "selected": 0,
+                "stats": {
+                  "high_exceeded_cost": 0,
+                  "labels": 0,
+                  "mean_net_bps": null,
+                  "median_net_bps": null,
+                  "positive_net": 0
+                },
+                "weekly": {}
+              },
+              "passed": {
+                "high_exceeded_cost": 0,
+                "labels": 0,
+                "mean_net_bps": null,
+                "median_net_bps": null,
+                "positive_net": 0
+              },
+              "scenario": "base"
+            },
+            {
+              "all": {
+                "high_exceeded_cost": 1,
+                "labels": 722,
+                "mean_net_bps": "-271.41",
+                "median_net_bps": "-269.77",
+                "positive_net": 1
+              },
+              "cost_bps": 270,
+              "gate_pass": 0,
+              "non_overlapping": {
+                "selected": 0,
+                "stats": {
+                  "high_exceeded_cost": 0,
+                  "labels": 0,
+                  "mean_net_bps": null,
+                  "median_net_bps": null,
+                  "positive_net": 0
+                },
+                "weekly": {}
+              },
+              "passed": {
+                "high_exceeded_cost": 0,
+                "labels": 0,
+                "mean_net_bps": null,
+                "median_net_bps": null,
+                "positive_net": 0
+              },
+              "scenario": "stress"
+            }
+          ],
+          "signals": 770,
+          "strategy": "ema_momentum",
+          "unlabelled": 48
+        },
+        {
+          "scenarios": [
+            {
+              "all": {
+                "high_exceeded_cost": 4,
+                "labels": 496,
+                "mean_net_bps": "-178.07",
+                "median_net_bps": "-179.23",
+                "positive_net": 2
+              },
+              "cost_bps": 180,
+              "gate_pass": 0,
+              "non_overlapping": {
+                "selected": 0,
+                "stats": {
+                  "high_exceeded_cost": 0,
+                  "labels": 0,
+                  "mean_net_bps": null,
+                  "median_net_bps": null,
+                  "positive_net": 0
+                },
+                "weekly": {}
+              },
+              "passed": {
+                "high_exceeded_cost": 0,
+                "labels": 0,
+                "mean_net_bps": null,
+                "median_net_bps": null,
+                "positive_net": 0
+              },
+              "scenario": "base"
+            },
+            {
+              "all": {
+                "high_exceeded_cost": 3,
+                "labels": 496,
+                "mean_net_bps": "-268.07",
+                "median_net_bps": "-269.23",
+                "positive_net": 0
+              },
+              "cost_bps": 270,
+              "gate_pass": 0,
+              "non_overlapping": {
+                "selected": 0,
+                "stats": {
+                  "high_exceeded_cost": 0,
+                  "labels": 0,
+                  "mean_net_bps": null,
+                  "median_net_bps": null,
+                  "positive_net": 0
+                },
+                "weekly": {}
+              },
+              "passed": {
+                "high_exceeded_cost": 0,
+                "labels": 0,
+                "mean_net_bps": null,
+                "median_net_bps": null,
+                "positive_net": 0
+              },
+              "scenario": "stress"
+            }
+          ],
+          "signals": 535,
+          "strategy": "range_mean_reversion",
+          "unlabelled": 39
+        },
+        {
+          "scenarios": [
+            {
+              "all": {
+                "high_exceeded_cost": 40,
+                "labels": 3768,
+                "mean_net_bps": "-178.70",
+                "median_net_bps": "-180.40",
+                "positive_net": 22
+              },
+              "cost_bps": 180,
+              "gate_pass": 0,
+              "non_overlapping": {
+                "selected": 0,
+                "stats": {
+                  "high_exceeded_cost": 0,
+                  "labels": 0,
+                  "mean_net_bps": null,
+                  "median_net_bps": null,
+                  "positive_net": 0
+                },
+                "weekly": {}
+              },
+              "passed": {
+                "high_exceeded_cost": 0,
+                "labels": 0,
+                "mean_net_bps": null,
+                "median_net_bps": null,
+                "positive_net": 0
+              },
+              "scenario": "base"
+            },
+            {
+              "all": {
+                "high_exceeded_cost": 16,
+                "labels": 3768,
+                "mean_net_bps": "-268.70",
+                "median_net_bps": "-270.40",
+                "positive_net": 10
+              },
+              "cost_bps": 270,
+              "gate_pass": 0,
+              "non_overlapping": {
+                "selected": 0,
+                "stats": {
+                  "high_exceeded_cost": 0,
+                  "labels": 0,
+                  "mean_net_bps": null,
+                  "median_net_bps": null,
+                  "positive_net": 0
+                },
+                "weekly": {}
+              },
+              "passed": {
+                "high_exceeded_cost": 0,
+                "labels": 0,
+                "mean_net_bps": null,
+                "median_net_bps": null,
+                "positive_net": 0
+              },
+              "scenario": "stress"
+            }
+          ],
+          "signals": 4045,
+          "strategy": "volatility_squeeze",
+          "unlabelled": 277
+        }
+      ],
+      "until": "2025-10-01T00:00:00Z"
+    },
+    {
+      "bar_minutes": 5,
+      "bars": 102728,
+      "first_full_week": "2025-10-06T00:00:00Z",
+      "full_utc_weeks": 51,
+      "horizon_bars": 12,
+      "internal_gaps": 1885,
+      "longest_internal_gap_bars": 80,
+      "missing": 2392,
+      "pair": "BTC/GBP",
+      "runs": 1886,
+      "split": "held_out",
+      "start": "2025-10-01T00:00:00Z",
+      "strategies": [
+        {
+          "scenarios": [
+            {
+              "all": {
+                "high_exceeded_cost": 10,
+                "labels": 656,
+                "mean_net_bps": "-177.22",
+                "median_net_bps": "-178.57",
+                "positive_net": 7
+              },
+              "cost_bps": 180,
+              "gate_pass": 0,
+              "non_overlapping": {
+                "selected": 0,
+                "stats": {
+                  "high_exceeded_cost": 0,
+                  "labels": 0,
+                  "mean_net_bps": null,
+                  "median_net_bps": null,
+                  "positive_net": 0
+                },
+                "weekly": {}
+              },
+              "passed": {
+                "high_exceeded_cost": 0,
+                "labels": 0,
+                "mean_net_bps": null,
+                "median_net_bps": null,
+                "positive_net": 0
+              },
+              "scenario": "base"
+            },
+            {
+              "all": {
+                "high_exceeded_cost": 3,
+                "labels": 656,
+                "mean_net_bps": "-267.22",
+                "median_net_bps": "-268.57",
+                "positive_net": 2
+              },
+              "cost_bps": 270,
+              "gate_pass": 0,
+              "non_overlapping": {
+                "selected": 0,
+                "stats": {
+                  "high_exceeded_cost": 0,
+                  "labels": 0,
+                  "mean_net_bps": null,
+                  "median_net_bps": null,
+                  "positive_net": 0
+                },
+                "weekly": {}
+              },
+              "passed": {
+                "high_exceeded_cost": 0,
+                "labels": 0,
+                "mean_net_bps": null,
+                "median_net_bps": null,
+                "positive_net": 0
+              },
+              "scenario": "stress"
+            }
+          ],
+          "signals": 701,
+          "strategy": "ema_momentum",
+          "unlabelled": 45
+        },
+        {
+          "scenarios": [
+            {
+              "all": {
+                "high_exceeded_cost": 6,
+                "labels": 479,
+                "mean_net_bps": "-181.58",
+                "median_net_bps": "-175.16",
+                "positive_net": 2
+              },
+              "cost_bps": 180,
+              "gate_pass": 0,
+              "non_overlapping": {
+                "selected": 0,
+                "stats": {
+                  "high_exceeded_cost": 0,
+                  "labels": 0,
+                  "mean_net_bps": null,
+                  "median_net_bps": null,
+                  "positive_net": 0
+                },
+                "weekly": {}
+              },
+              "passed": {
+                "high_exceeded_cost": 0,
+                "labels": 0,
+                "mean_net_bps": null,
+                "median_net_bps": null,
+                "positive_net": 0
+              },
+              "scenario": "base"
+            },
+            {
+              "all": {
+                "high_exceeded_cost": 2,
+                "labels": 479,
+                "mean_net_bps": "-271.58",
+                "median_net_bps": "-265.16",
+                "positive_net": 2
+              },
+              "cost_bps": 270,
+              "gate_pass": 0,
+              "non_overlapping": {
+                "selected": 0,
+                "stats": {
+                  "high_exceeded_cost": 0,
+                  "labels": 0,
+                  "mean_net_bps": null,
+                  "median_net_bps": null,
+                  "positive_net": 0
+                },
+                "weekly": {}
+              },
+              "passed": {
+                "high_exceeded_cost": 0,
+                "labels": 0,
+                "mean_net_bps": null,
+                "median_net_bps": null,
+                "positive_net": 0
+              },
+              "scenario": "stress"
+            }
+          ],
+          "signals": 500,
+          "strategy": "range_mean_reversion",
+          "unlabelled": 21
+        },
+        {
+          "scenarios": [
+            {
+              "all": {
+                "high_exceeded_cost": 34,
+                "labels": 3834,
+                "mean_net_bps": "-180.54",
+                "median_net_bps": "-182.39",
+                "positive_net": 23
+              },
+              "cost_bps": 180,
+              "gate_pass": 0,
+              "non_overlapping": {
+                "selected": 0,
+                "stats": {
+                  "high_exceeded_cost": 0,
+                  "labels": 0,
+                  "mean_net_bps": null,
+                  "median_net_bps": null,
+                  "positive_net": 0
+                },
+                "weekly": {}
+              },
+              "passed": {
+                "high_exceeded_cost": 0,
+                "labels": 0,
+                "mean_net_bps": null,
+                "median_net_bps": null,
+                "positive_net": 0
+              },
+              "scenario": "base"
+            },
+            {
+              "all": {
+                "high_exceeded_cost": 11,
+                "labels": 3834,
+                "mean_net_bps": "-270.54",
+                "median_net_bps": "-272.39",
+                "positive_net": 2
+              },
+              "cost_bps": 270,
+              "gate_pass": 0,
+              "non_overlapping": {
+                "selected": 0,
+                "stats": {
+                  "high_exceeded_cost": 0,
+                  "labels": 0,
+                  "mean_net_bps": null,
+                  "median_net_bps": null,
+                  "positive_net": 0
+                },
+                "weekly": {}
+              },
+              "passed": {
+                "high_exceeded_cost": 0,
+                "labels": 0,
+                "mean_net_bps": null,
+                "median_net_bps": null,
+                "positive_net": 0
+              },
+              "scenario": "stress"
+            }
+          ],
+          "signals": 4031,
+          "strategy": "volatility_squeeze",
+          "unlabelled": 197
+        }
+      ],
+      "until": "2026-10-01T00:00:00Z"
+    },
+    {
+      "bar_minutes": 60,
+      "bars": 8773,
+      "first_full_week": "2023-10-02T00:00:00Z",
+      "full_utc_weeks": 52,
+      "horizon_bars": 24,
+      "internal_gaps": 3,
+      "longest_internal_gap_bars": 5,
+      "missing": 11,
+      "pair": "BTC/GBP",
+      "runs": 4,
+      "split": "train",
+      "start": "2023-10-01T00:00:00Z",
+      "strategies": [
+        {
+          "scenarios": [
+            {
+              "all": {
+                "high_exceeded_cost": 120,
+                "labels": 275,
+                "mean_net_bps": "-178.34",
+                "median_net_bps": "-210.52",
+                "positive_net": 55
+              },
+              "cost_bps": 180,
+              "gate_pass": 165,
+              "non_overlapping": {
+                "selected": 62,
+                "stats": {
+                  "high_exceeded_cost": 26,
+                  "labels": 62,
+                  "mean_net_bps": "-155.19",
+                  "median_net_bps": "-210.06",
+                  "positive_net": 15
+                },
+                "weekly": {
+                  "2023-10-02": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-364.15",
+                    "median_net_bps": "-364.15",
+                    "positive_net": 0
+                  },
+                  "2023-10-16": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-232.46",
+                    "median_net_bps": "-232.46",
+                    "positive_net": 0
+                  },
+                  "2023-10-23": {
+                    "high_exceeded_cost": 1,
+                    "labels": 2,
+                    "mean_net_bps": "178.85",
+                    "median_net_bps": "178.85",
+                    "positive_net": 1
+                  },
+                  "2023-10-30": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-492.16",
+                    "median_net_bps": "-492.16",
+                    "positive_net": 0
+                  },
+                  "2023-11-06": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "7.74",
+                    "median_net_bps": "7.74",
+                    "positive_net": 1
+                  },
+                  "2023-11-13": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "-229.57",
+                    "median_net_bps": "-229.57",
+                    "positive_net": 0
+                  },
+                  "2023-11-20": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-215.92",
+                    "median_net_bps": "-215.92",
+                    "positive_net": 0
+                  },
+                  "2023-12-04": {
+                    "high_exceeded_cost": 2,
+                    "labels": 2,
+                    "mean_net_bps": "63.70",
+                    "median_net_bps": "63.70",
+                    "positive_net": 1
+                  },
+                  "2023-12-11": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-204.46",
+                    "median_net_bps": "-204.46",
+                    "positive_net": 0
+                  },
+                  "2023-12-18": {
+                    "high_exceeded_cost": 1,
+                    "labels": 2,
+                    "mean_net_bps": "-191.94",
+                    "median_net_bps": "-191.94",
+                    "positive_net": 0
+                  },
+                  "2024-01-01": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "74.37",
+                    "median_net_bps": "74.37",
+                    "positive_net": 1
+                  },
+                  "2024-01-08": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "-171.68",
+                    "median_net_bps": "-171.68",
+                    "positive_net": 0
+                  },
+                  "2024-01-22": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-188.91",
+                    "median_net_bps": "-188.91",
+                    "positive_net": 0
+                  },
+                  "2024-01-29": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-347.50",
+                    "median_net_bps": "-347.50",
+                    "positive_net": 0
+                  },
+                  "2024-02-05": {
+                    "high_exceeded_cost": 2,
+                    "labels": 2,
+                    "mean_net_bps": "51.48",
+                    "median_net_bps": "51.48",
+                    "positive_net": 1
+                  },
+                  "2024-02-12": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-61.38",
+                    "median_net_bps": "-61.38",
+                    "positive_net": 0
+                  },
+                  "2024-02-19": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-480.31",
+                    "median_net_bps": "-480.31",
+                    "positive_net": 0
+                  },
+                  "2024-02-26": {
+                    "high_exceeded_cost": 2,
+                    "labels": 2,
+                    "mean_net_bps": "542.22",
+                    "median_net_bps": "542.22",
+                    "positive_net": 2
+                  },
+                  "2024-03-04": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "64.67",
+                    "median_net_bps": "64.67",
+                    "positive_net": 1
+                  },
+                  "2024-03-11": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "19.53",
+                    "median_net_bps": "19.53",
+                    "positive_net": 1
+                  },
+                  "2024-03-25": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "-30.86",
+                    "median_net_bps": "-30.86",
+                    "positive_net": 0
+                  },
+                  "2024-04-01": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-368.43",
+                    "median_net_bps": "-368.43",
+                    "positive_net": 0
+                  },
+                  "2024-04-08": {
+                    "high_exceeded_cost": 0,
+                    "labels": 3,
+                    "mean_net_bps": "-419.14",
+                    "median_net_bps": "-411.22",
+                    "positive_net": 0
+                  },
+                  "2024-04-15": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "205.65",
+                    "median_net_bps": "205.65",
+                    "positive_net": 1
+                  },
+                  "2024-04-22": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-376.02",
+                    "median_net_bps": "-376.02",
+                    "positive_net": 0
+                  },
+                  "2024-04-29": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "-27.61",
+                    "median_net_bps": "-27.61",
+                    "positive_net": 0
+                  },
+                  "2024-05-13": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "133.43",
+                    "median_net_bps": "133.43",
+                    "positive_net": 1
+                  },
+                  "2024-05-20": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-359.85",
+                    "median_net_bps": "-359.85",
+                    "positive_net": 0
+                  },
+                  "2024-06-03": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-232.00",
+                    "median_net_bps": "-232.00",
+                    "positive_net": 0
+                  },
+                  "2024-06-24": {
+                    "high_exceeded_cost": 0,
+                    "labels": 2,
+                    "mean_net_bps": "-201.37",
+                    "median_net_bps": "-201.37",
+                    "positive_net": 0
+                  },
+                  "2024-07-01": {
+                    "high_exceeded_cost": 0,
+                    "labels": 2,
+                    "mean_net_bps": "-432.00",
+                    "median_net_bps": "-432.00",
+                    "positive_net": 0
+                  },
+                  "2024-07-08": {
+                    "high_exceeded_cost": 1,
+                    "labels": 2,
+                    "mean_net_bps": "-68.30",
+                    "median_net_bps": "-68.30",
+                    "positive_net": 1
+                  },
+                  "2024-07-15": {
+                    "high_exceeded_cost": 1,
+                    "labels": 3,
+                    "mean_net_bps": "-18.32",
+                    "median_net_bps": "-176.20",
+                    "positive_net": 1
+                  },
+                  "2024-07-22": {
+                    "high_exceeded_cost": 1,
+                    "labels": 2,
+                    "mean_net_bps": "-97.11",
+                    "median_net_bps": "-97.11",
+                    "positive_net": 1
+                  },
+                  "2024-07-29": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-627.03",
+                    "median_net_bps": "-627.03",
+                    "positive_net": 0
+                  },
+                  "2024-08-05": {
+                    "high_exceeded_cost": 2,
+                    "labels": 2,
+                    "mean_net_bps": "88.86",
+                    "median_net_bps": "88.86",
+                    "positive_net": 1
+                  },
+                  "2024-08-12": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-500.95",
+                    "median_net_bps": "-500.95",
+                    "positive_net": 0
+                  },
+                  "2024-08-19": {
+                    "high_exceeded_cost": 1,
+                    "labels": 2,
+                    "mean_net_bps": "-247.18",
+                    "median_net_bps": "-247.18",
+                    "positive_net": 0
+                  },
+                  "2024-08-26": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-552.37",
+                    "median_net_bps": "-552.37",
+                    "positive_net": 0
+                  },
+                  "2024-09-02": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-548.62",
+                    "median_net_bps": "-548.62",
+                    "positive_net": 0
+                  },
+                  "2024-09-09": {
+                    "high_exceeded_cost": 1,
+                    "labels": 2,
+                    "mean_net_bps": "-155.95",
+                    "median_net_bps": "-155.95",
+                    "positive_net": 0
+                  },
+                  "2024-09-16": {
+                    "high_exceeded_cost": 1,
+                    "labels": 2,
+                    "mean_net_bps": "-244.13",
+                    "median_net_bps": "-244.13",
+                    "positive_net": 0
+                  },
+                  "2024-09-23": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-220.45",
+                    "median_net_bps": "-220.45",
+                    "positive_net": 0
+                  }
+                }
+              },
+              "passed": {
+                "high_exceeded_cost": 76,
+                "labels": 165,
+                "mean_net_bps": "-169.78",
+                "median_net_bps": "-201.54",
+                "positive_net": 40
+              },
+              "scenario": "base"
+            },
+            {
+              "all": {
+                "high_exceeded_cost": 87,
+                "labels": 275,
+                "mean_net_bps": "-268.34",
+                "median_net_bps": "-300.52",
+                "positive_net": 37
+              },
+              "cost_bps": 270,
+              "gate_pass": 74,
+              "non_overlapping": {
+                "selected": 27,
+                "stats": {
+                  "high_exceeded_cost": 10,
+                  "labels": 27,
+                  "mean_net_bps": "-193.09",
+                  "median_net_bps": "-151.38",
+                  "positive_net": 5
+                },
+                "weekly": {
+                  "2023-10-23": {
+                    "high_exceeded_cost": 1,
+                    "labels": 2,
+                    "mean_net_bps": "-218.63",
+                    "median_net_bps": "-218.63",
+                    "positive_net": 1
+                  },
+                  "2023-11-06": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-426.95",
+                    "median_net_bps": "-426.95",
+                    "positive_net": 0
+                  },
+                  "2023-11-13": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-583.70",
+                    "median_net_bps": "-583.70",
+                    "positive_net": 0
+                  },
+                  "2023-12-04": {
+                    "high_exceeded_cost": 0,
+                    "labels": 2,
+                    "mean_net_bps": "-125.83",
+                    "median_net_bps": "-125.83",
+                    "positive_net": 0
+                  },
+                  "2023-12-18": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-550.61",
+                    "median_net_bps": "-550.61",
+                    "positive_net": 0
+                  },
+                  "2024-01-01": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-184.26",
+                    "median_net_bps": "-184.26",
+                    "positive_net": 0
+                  },
+                  "2024-01-08": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "-261.68",
+                    "median_net_bps": "-261.68",
+                    "positive_net": 0
+                  },
+                  "2024-02-05": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "-39.46",
+                    "median_net_bps": "-39.46",
+                    "positive_net": 0
+                  },
+                  "2024-02-12": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-151.38",
+                    "median_net_bps": "-151.38",
+                    "positive_net": 0
+                  },
+                  "2024-02-26": {
+                    "high_exceeded_cost": 2,
+                    "labels": 2,
+                    "mean_net_bps": "367.21",
+                    "median_net_bps": "367.21",
+                    "positive_net": 2
+                  },
+                  "2024-03-04": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "108.72",
+                    "median_net_bps": "108.72",
+                    "positive_net": 1
+                  },
+                  "2024-03-11": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-203.67",
+                    "median_net_bps": "-203.67",
+                    "positive_net": 0
+                  },
+                  "2024-03-25": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "-120.86",
+                    "median_net_bps": "-120.86",
+                    "positive_net": 0
+                  },
+                  "2024-04-29": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-117.61",
+                    "median_net_bps": "-117.61",
+                    "positive_net": 0
+                  },
+                  "2024-05-13": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-386.32",
+                    "median_net_bps": "-386.32",
+                    "positive_net": 0
+                  },
+                  "2024-05-20": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-449.85",
+                    "median_net_bps": "-449.85",
+                    "positive_net": 0
+                  },
+                  "2024-07-01": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-682.38",
+                    "median_net_bps": "-682.38",
+                    "positive_net": 0
+                  },
+                  "2024-07-15": {
+                    "high_exceeded_cost": 1,
+                    "labels": 2,
+                    "mean_net_bps": "-116.33",
+                    "median_net_bps": "-116.33",
+                    "positive_net": 1
+                  },
+                  "2024-07-22": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-72.46",
+                    "median_net_bps": "-72.46",
+                    "positive_net": 0
+                  },
+                  "2024-08-05": {
+                    "high_exceeded_cost": 2,
+                    "labels": 2,
+                    "mean_net_bps": "-89.73",
+                    "median_net_bps": "-89.73",
+                    "positive_net": 0
+                  },
+                  "2024-09-09": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-271.75",
+                    "median_net_bps": "-271.75",
+                    "positive_net": 0
+                  },
+                  "2024-09-16": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-452.71",
+                    "median_net_bps": "-452.71",
+                    "positive_net": 0
+                  }
+                }
+              },
+              "passed": {
+                "high_exceeded_cost": 27,
+                "labels": 74,
+                "mean_net_bps": "-302.74",
+                "median_net_bps": "-262.80",
+                "positive_net": 9
+              },
+              "scenario": "stress"
+            }
+          ],
+          "signals": 276,
+          "strategy": "trend_breakout",
+          "unlabelled": 1
+        }
+      ],
+      "until": "2024-10-01T00:00:00Z"
+    },
+    {
+      "bar_minutes": 60,
+      "bars": 8756,
+      "first_full_week": "2024-10-07T00:00:00Z",
+      "full_utc_weeks": 51,
+      "horizon_bars": 24,
+      "internal_gaps": 2,
+      "longest_internal_gap_bars": 3,
+      "missing": 4,
+      "pair": "BTC/GBP",
+      "runs": 3,
+      "split": "validation",
+      "start": "2024-10-01T00:00:00Z",
+      "strategies": [
+        {
+          "scenarios": [
+            {
+              "all": {
+                "high_exceeded_cost": 75,
+                "labels": 220,
+                "mean_net_bps": "-189.01",
+                "median_net_bps": "-186.70",
+                "positive_net": 32
+              },
+              "cost_bps": 180,
+              "gate_pass": 113,
+              "non_overlapping": {
+                "selected": 41,
+                "stats": {
+                  "high_exceeded_cost": 19,
+                  "labels": 40,
+                  "mean_net_bps": "-215.28",
+                  "median_net_bps": "-194.15",
+                  "positive_net": 6
+                },
+                "weekly": {
+                  "2024-10-07": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "28.34",
+                    "median_net_bps": "28.34",
+                    "positive_net": 1
+                  },
+                  "2024-10-14": {
+                    "high_exceeded_cost": 2,
+                    "labels": 2,
+                    "mean_net_bps": "-54.05",
+                    "median_net_bps": "-54.05",
+                    "positive_net": 0
+                  },
+                  "2024-10-28": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "-68.52",
+                    "median_net_bps": "-68.52",
+                    "positive_net": 0
+                  },
+                  "2024-11-04": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "-112.47",
+                    "median_net_bps": "-112.47",
+                    "positive_net": 0
+                  },
+                  "2024-11-11": {
+                    "high_exceeded_cost": 1,
+                    "labels": 2,
+                    "mean_net_bps": "-96.93",
+                    "median_net_bps": "-96.93",
+                    "positive_net": 1
+                  },
+                  "2024-11-18": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "16.40",
+                    "median_net_bps": "16.40",
+                    "positive_net": 1
+                  },
+                  "2024-12-02": {
+                    "high_exceeded_cost": 1,
+                    "labels": 2,
+                    "mean_net_bps": "-443.88",
+                    "median_net_bps": "-443.88",
+                    "positive_net": 0
+                  },
+                  "2024-12-09": {
+                    "high_exceeded_cost": 0,
+                    "labels": 2,
+                    "mean_net_bps": "-156.56",
+                    "median_net_bps": "-156.56",
+                    "positive_net": 0
+                  },
+                  "2024-12-16": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-185.55",
+                    "median_net_bps": "-185.55",
+                    "positive_net": 0
+                  },
+                  "2024-12-23": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-258.67",
+                    "median_net_bps": "-258.67",
+                    "positive_net": 0
+                  },
+                  "2024-12-30": {
+                    "high_exceeded_cost": 0,
+                    "labels": 3,
+                    "mean_net_bps": "-242.96",
+                    "median_net_bps": "-234.30",
+                    "positive_net": 0
+                  },
+                  "2025-01-06": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-191.04",
+                    "median_net_bps": "-191.04",
+                    "positive_net": 0
+                  },
+                  "2025-01-13": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "-74.30",
+                    "median_net_bps": "-74.30",
+                    "positive_net": 0
+                  },
+                  "2025-01-20": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "-735.83",
+                    "median_net_bps": "-735.83",
+                    "positive_net": 0
+                  },
+                  "2025-01-27": {
+                    "high_exceeded_cost": 1,
+                    "labels": 2,
+                    "mean_net_bps": "-280.09",
+                    "median_net_bps": "-280.09",
+                    "positive_net": 0
+                  },
+                  "2025-02-03": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "-307.65",
+                    "median_net_bps": "-307.65",
+                    "positive_net": 0
+                  },
+                  "2025-03-03": {
+                    "high_exceeded_cost": 1,
+                    "labels": 2,
+                    "mean_net_bps": "-377.53",
+                    "median_net_bps": "-377.53",
+                    "positive_net": 0
+                  },
+                  "2025-03-17": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "-197.25",
+                    "median_net_bps": "-197.25",
+                    "positive_net": 0
+                  },
+                  "2025-03-24": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "-203.50",
+                    "median_net_bps": "-203.50",
+                    "positive_net": 0
+                  },
+                  "2025-03-31": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "-51.53",
+                    "median_net_bps": "-51.53",
+                    "positive_net": 0
+                  },
+                  "2025-04-07": {
+                    "high_exceeded_cost": 0,
+                    "labels": 2,
+                    "mean_net_bps": "-563.92",
+                    "median_net_bps": "-563.92",
+                    "positive_net": 0
+                  },
+                  "2025-04-21": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "412.91",
+                    "median_net_bps": "412.91",
+                    "positive_net": 1
+                  },
+                  "2025-05-05": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-155.92",
+                    "median_net_bps": "-155.92",
+                    "positive_net": 0
+                  },
+                  "2025-06-02": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-115.83",
+                    "median_net_bps": "-115.83",
+                    "positive_net": 0
+                  },
+                  "2025-06-23": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-159.83",
+                    "median_net_bps": "-159.83",
+                    "positive_net": 0
+                  },
+                  "2025-06-30": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-214.13",
+                    "median_net_bps": "-214.13",
+                    "positive_net": 0
+                  },
+                  "2025-07-07": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "199.38",
+                    "median_net_bps": "199.38",
+                    "positive_net": 1
+                  },
+                  "2025-07-14": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-565.38",
+                    "median_net_bps": "-565.38",
+                    "positive_net": 0
+                  },
+                  "2025-08-11": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-399.82",
+                    "median_net_bps": "-399.82",
+                    "positive_net": 0
+                  }
+                }
+              },
+              "passed": {
+                "high_exceeded_cost": 44,
+                "labels": 112,
+                "mean_net_bps": "-191.66",
+                "median_net_bps": "-187.00",
+                "positive_net": 19
+              },
+              "scenario": "base"
+            },
+            {
+              "all": {
+                "high_exceeded_cost": 35,
+                "labels": 220,
+                "mean_net_bps": "-279.01",
+                "median_net_bps": "-276.70",
+                "positive_net": 20
+              },
+              "cost_bps": 270,
+              "gate_pass": 52,
+              "non_overlapping": {
+                "selected": 23,
+                "stats": {
+                  "high_exceeded_cost": 3,
+                  "labels": 23,
+                  "mean_net_bps": "-388.36",
+                  "median_net_bps": "-348.67",
+                  "positive_net": 1
+                },
+                "weekly": {
+                  "2024-10-07": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-293.85",
+                    "median_net_bps": "-293.85",
+                    "positive_net": 0
+                  },
+                  "2024-10-14": {
+                    "high_exceeded_cost": 0,
+                    "labels": 2,
+                    "mean_net_bps": "-250.79",
+                    "median_net_bps": "-250.79",
+                    "positive_net": 0
+                  },
+                  "2024-10-28": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-318.21",
+                    "median_net_bps": "-318.21",
+                    "positive_net": 0
+                  },
+                  "2024-11-04": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "-202.47",
+                    "median_net_bps": "-202.47",
+                    "positive_net": 0
+                  },
+                  "2024-11-11": {
+                    "high_exceeded_cost": 1,
+                    "labels": 2,
+                    "mean_net_bps": "-186.93",
+                    "median_net_bps": "-186.93",
+                    "positive_net": 1
+                  },
+                  "2024-11-18": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-73.60",
+                    "median_net_bps": "-73.60",
+                    "positive_net": 0
+                  },
+                  "2024-12-02": {
+                    "high_exceeded_cost": 0,
+                    "labels": 2,
+                    "mean_net_bps": "-533.88",
+                    "median_net_bps": "-533.88",
+                    "positive_net": 0
+                  },
+                  "2024-12-09": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-393.14",
+                    "median_net_bps": "-393.14",
+                    "positive_net": 0
+                  },
+                  "2024-12-23": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-348.67",
+                    "median_net_bps": "-348.67",
+                    "positive_net": 0
+                  },
+                  "2025-01-20": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-825.83",
+                    "median_net_bps": "-825.83",
+                    "positive_net": 0
+                  },
+                  "2025-02-03": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-397.65",
+                    "median_net_bps": "-397.65",
+                    "positive_net": 0
+                  },
+                  "2025-03-03": {
+                    "high_exceeded_cost": 1,
+                    "labels": 2,
+                    "mean_net_bps": "-467.53",
+                    "median_net_bps": "-467.53",
+                    "positive_net": 0
+                  },
+                  "2025-03-17": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-543.54",
+                    "median_net_bps": "-543.54",
+                    "positive_net": 0
+                  },
+                  "2025-04-07": {
+                    "high_exceeded_cost": 0,
+                    "labels": 2,
+                    "mean_net_bps": "-653.92",
+                    "median_net_bps": "-653.92",
+                    "positive_net": 0
+                  },
+                  "2025-04-21": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-182.75",
+                    "median_net_bps": "-182.75",
+                    "positive_net": 0
+                  },
+                  "2025-05-05": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-245.92",
+                    "median_net_bps": "-245.92",
+                    "positive_net": 0
+                  },
+                  "2025-07-07": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-111.88",
+                    "median_net_bps": "-111.88",
+                    "positive_net": 0
+                  }
+                }
+              },
+              "passed": {
+                "high_exceeded_cost": 8,
+                "labels": 52,
+                "mean_net_bps": "-339.34",
+                "median_net_bps": "-306.03",
+                "positive_net": 5
+              },
+              "scenario": "stress"
+            }
+          ],
+          "signals": 221,
+          "strategy": "trend_breakout",
+          "unlabelled": 1
+        }
+      ],
+      "until": "2025-10-01T00:00:00Z"
+    },
+    {
+      "bar_minutes": 60,
+      "bars": 8755,
+      "first_full_week": "2025-10-06T00:00:00Z",
+      "full_utc_weeks": 51,
+      "horizon_bars": 24,
+      "internal_gaps": 1,
+      "longest_internal_gap_bars": 5,
+      "missing": 5,
+      "pair": "BTC/GBP",
+      "runs": 2,
+      "split": "held_out",
+      "start": "2025-10-01T00:00:00Z",
+      "strategies": [
+        {
+          "scenarios": [
+            {
+              "all": {
+                "high_exceeded_cost": 66,
+                "labels": 212,
+                "mean_net_bps": "-192.03",
+                "median_net_bps": "-198.61",
+                "positive_net": 22
+              },
+              "cost_bps": 180,
+              "gate_pass": 99,
+              "non_overlapping": {
+                "selected": 40,
+                "stats": {
+                  "high_exceeded_cost": 12,
+                  "labels": 40,
+                  "mean_net_bps": "-197.26",
+                  "median_net_bps": "-217.71",
+                  "positive_net": 6
+                },
+                "weekly": {
+                  "2025-10-20": {
+                    "high_exceeded_cost": 0,
+                    "labels": 2,
+                    "mean_net_bps": "-469.13",
+                    "median_net_bps": "-469.13",
+                    "positive_net": 0
+                  },
+                  "2025-11-03": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-396.14",
+                    "median_net_bps": "-396.14",
+                    "positive_net": 0
+                  },
+                  "2025-11-10": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-226.70",
+                    "median_net_bps": "-226.70",
+                    "positive_net": 0
+                  },
+                  "2025-11-17": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-452.14",
+                    "median_net_bps": "-452.14",
+                    "positive_net": 0
+                  },
+                  "2025-11-24": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-194.21",
+                    "median_net_bps": "-194.21",
+                    "positive_net": 0
+                  },
+                  "2025-12-01": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "393.92",
+                    "median_net_bps": "393.92",
+                    "positive_net": 1
+                  },
+                  "2026-01-12": {
+                    "high_exceeded_cost": 1,
+                    "labels": 2,
+                    "mean_net_bps": "20.25",
+                    "median_net_bps": "20.25",
+                    "positive_net": 1
+                  },
+                  "2026-01-19": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-355.88",
+                    "median_net_bps": "-355.88",
+                    "positive_net": 0
+                  },
+                  "2026-01-26": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-942.18",
+                    "median_net_bps": "-942.18",
+                    "positive_net": 0
+                  },
+                  "2026-02-02": {
+                    "high_exceeded_cost": 1,
+                    "labels": 2,
+                    "mean_net_bps": "-160.54",
+                    "median_net_bps": "-160.54",
+                    "positive_net": 0
+                  },
+                  "2026-02-09": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-80.06",
+                    "median_net_bps": "-80.06",
+                    "positive_net": 0
+                  },
+                  "2026-02-23": {
+                    "high_exceeded_cost": 2,
+                    "labels": 2,
+                    "mean_net_bps": "0.31",
+                    "median_net_bps": "0.31",
+                    "positive_net": 1
+                  },
+                  "2026-03-02": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-389.86",
+                    "median_net_bps": "-389.86",
+                    "positive_net": 0
+                  },
+                  "2026-03-09": {
+                    "high_exceeded_cost": 1,
+                    "labels": 2,
+                    "mean_net_bps": "-310.06",
+                    "median_net_bps": "-310.06",
+                    "positive_net": 0
+                  },
+                  "2026-03-16": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-390.89",
+                    "median_net_bps": "-390.89",
+                    "positive_net": 0
+                  },
+                  "2026-04-06": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-289.85",
+                    "median_net_bps": "-289.85",
+                    "positive_net": 0
+                  },
+                  "2026-04-13": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-285.10",
+                    "median_net_bps": "-285.10",
+                    "positive_net": 0
+                  },
+                  "2026-04-20": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-328.50",
+                    "median_net_bps": "-328.50",
+                    "positive_net": 0
+                  },
+                  "2026-05-04": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-243.50",
+                    "median_net_bps": "-243.50",
+                    "positive_net": 0
+                  },
+                  "2026-05-11": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-411.16",
+                    "median_net_bps": "-411.16",
+                    "positive_net": 0
+                  },
+                  "2026-06-08": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-158.14",
+                    "median_net_bps": "-158.14",
+                    "positive_net": 0
+                  },
+                  "2026-06-15": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-393.84",
+                    "median_net_bps": "-393.84",
+                    "positive_net": 0
+                  },
+                  "2026-06-29": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-108.06",
+                    "median_net_bps": "-108.06",
+                    "positive_net": 0
+                  },
+                  "2026-07-13": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-162.20",
+                    "median_net_bps": "-162.20",
+                    "positive_net": 0
+                  },
+                  "2026-07-20": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-293.49",
+                    "median_net_bps": "-293.49",
+                    "positive_net": 0
+                  },
+                  "2026-08-17": {
+                    "high_exceeded_cost": 2,
+                    "labels": 2,
+                    "mean_net_bps": "418.13",
+                    "median_net_bps": "418.13",
+                    "positive_net": 2
+                  },
+                  "2026-08-24": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-376.61",
+                    "median_net_bps": "-376.61",
+                    "positive_net": 0
+                  },
+                  "2026-08-31": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-419.40",
+                    "median_net_bps": "-419.40",
+                    "positive_net": 0
+                  },
+                  "2026-09-14": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-47.75",
+                    "median_net_bps": "-47.75",
+                    "positive_net": 0
+                  },
+                  "2026-09-21": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "10.56",
+                    "median_net_bps": "10.56",
+                    "positive_net": 1
+                  }
+                }
+              },
+              "passed": {
+                "high_exceeded_cost": 39,
+                "labels": 99,
+                "mean_net_bps": "-186.82",
+                "median_net_bps": "-208.72",
+                "positive_net": 14
+              },
+              "scenario": "base"
+            },
+            {
+              "all": {
+                "high_exceeded_cost": 34,
+                "labels": 212,
+                "mean_net_bps": "-282.03",
+                "median_net_bps": "-288.61",
+                "positive_net": 15
+              },
+              "cost_bps": 270,
+              "gate_pass": 38,
+              "non_overlapping": {
+                "selected": 14,
+                "stats": {
+                  "high_exceeded_cost": 6,
+                  "labels": 14,
+                  "mean_net_bps": "-194.14",
+                  "median_net_bps": "-205.77",
+                  "positive_net": 3
+                },
+                "weekly": {
+                  "2025-12-01": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "-209.45",
+                    "median_net_bps": "-209.45",
+                    "positive_net": 0
+                  },
+                  "2026-01-12": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "60.43",
+                    "median_net_bps": "60.43",
+                    "positive_net": 1
+                  },
+                  "2026-02-02": {
+                    "high_exceeded_cost": 1,
+                    "labels": 2,
+                    "mean_net_bps": "-308.56",
+                    "median_net_bps": "-308.56",
+                    "positive_net": 0
+                  },
+                  "2026-02-09": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-170.06",
+                    "median_net_bps": "-170.06",
+                    "positive_net": 0
+                  },
+                  "2026-02-23": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "-245.29",
+                    "median_net_bps": "-245.29",
+                    "positive_net": 0
+                  },
+                  "2026-03-02": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-479.86",
+                    "median_net_bps": "-479.86",
+                    "positive_net": 0
+                  },
+                  "2026-03-09": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-459.65",
+                    "median_net_bps": "-459.65",
+                    "positive_net": 0
+                  },
+                  "2026-08-17": {
+                    "high_exceeded_cost": 2,
+                    "labels": 2,
+                    "mean_net_bps": "226.77",
+                    "median_net_bps": "226.77",
+                    "positive_net": 2
+                  },
+                  "2026-08-31": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-509.40",
+                    "median_net_bps": "-509.40",
+                    "positive_net": 0
+                  },
+                  "2026-09-14": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-198.29",
+                    "median_net_bps": "-198.29",
+                    "positive_net": 0
+                  },
+                  "2026-09-21": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-209.18",
+                    "median_net_bps": "-209.18",
+                    "positive_net": 0
+                  }
+                }
+              },
+              "passed": {
+                "high_exceeded_cost": 12,
+                "labels": 38,
+                "mean_net_bps": "-198.87",
+                "median_net_bps": "-248.70",
+                "positive_net": 8
+              },
+              "scenario": "stress"
+            }
+          ],
+          "signals": 212,
+          "strategy": "trend_breakout",
+          "unlabelled": 0
+        }
+      ],
+      "until": "2026-10-01T00:00:00Z"
+    },
+    {
+      "bar_minutes": 5,
+      "bars": 91273,
+      "first_full_week": "2023-10-02T00:00:00Z",
+      "full_utc_weeks": 52,
+      "horizon_bars": 12,
+      "internal_gaps": 9565,
+      "longest_internal_gap_bars": 81,
+      "missing": 14135,
+      "pair": "ETH/GBP",
+      "runs": 9566,
+      "split": "train",
+      "start": "2023-10-01T00:00:00Z",
+      "strategies": [
+        {
+          "scenarios": [
+            {
+              "all": {
+                "high_exceeded_cost": 10,
+                "labels": 220,
+                "mean_net_bps": "-184.41",
+                "median_net_bps": "-184.84",
+                "positive_net": 3
+              },
+              "cost_bps": 180,
+              "gate_pass": 0,
+              "non_overlapping": {
+                "selected": 0,
+                "stats": {
+                  "high_exceeded_cost": 0,
+                  "labels": 0,
+                  "mean_net_bps": null,
+                  "median_net_bps": null,
+                  "positive_net": 0
+                },
+                "weekly": {}
+              },
+              "passed": {
+                "high_exceeded_cost": 0,
+                "labels": 0,
+                "mean_net_bps": null,
+                "median_net_bps": null,
+                "positive_net": 0
+              },
+              "scenario": "base"
+            },
+            {
+              "all": {
+                "high_exceeded_cost": 3,
+                "labels": 220,
+                "mean_net_bps": "-274.41",
+                "median_net_bps": "-274.84",
+                "positive_net": 1
+              },
+              "cost_bps": 270,
+              "gate_pass": 0,
+              "non_overlapping": {
+                "selected": 0,
+                "stats": {
+                  "high_exceeded_cost": 0,
+                  "labels": 0,
+                  "mean_net_bps": null,
+                  "median_net_bps": null,
+                  "positive_net": 0
+                },
+                "weekly": {}
+              },
+              "passed": {
+                "high_exceeded_cost": 0,
+                "labels": 0,
+                "mean_net_bps": null,
+                "median_net_bps": null,
+                "positive_net": 0
+              },
+              "scenario": "stress"
+            }
+          ],
+          "signals": 289,
+          "strategy": "ema_momentum",
+          "unlabelled": 69
+        },
+        {
+          "scenarios": [
+            {
+              "all": {
+                "high_exceeded_cost": 5,
+                "labels": 90,
+                "mean_net_bps": "-164.07",
+                "median_net_bps": "-168.55",
+                "positive_net": 2
+              },
+              "cost_bps": 180,
+              "gate_pass": 0,
+              "non_overlapping": {
+                "selected": 0,
+                "stats": {
+                  "high_exceeded_cost": 0,
+                  "labels": 0,
+                  "mean_net_bps": null,
+                  "median_net_bps": null,
+                  "positive_net": 0
+                },
+                "weekly": {}
+              },
+              "passed": {
+                "high_exceeded_cost": 0,
+                "labels": 0,
+                "mean_net_bps": null,
+                "median_net_bps": null,
+                "positive_net": 0
+              },
+              "scenario": "base"
+            },
+            {
+              "all": {
+                "high_exceeded_cost": 1,
+                "labels": 90,
+                "mean_net_bps": "-254.07",
+                "median_net_bps": "-258.55",
+                "positive_net": 1
+              },
+              "cost_bps": 270,
+              "gate_pass": 0,
+              "non_overlapping": {
+                "selected": 0,
+                "stats": {
+                  "high_exceeded_cost": 0,
+                  "labels": 0,
+                  "mean_net_bps": null,
+                  "median_net_bps": null,
+                  "positive_net": 0
+                },
+                "weekly": {}
+              },
+              "passed": {
+                "high_exceeded_cost": 0,
+                "labels": 0,
+                "mean_net_bps": null,
+                "median_net_bps": null,
+                "positive_net": 0
+              },
+              "scenario": "stress"
+            }
+          ],
+          "signals": 141,
+          "strategy": "range_mean_reversion",
+          "unlabelled": 51
+        },
+        {
+          "scenarios": [
+            {
+              "all": {
+                "high_exceeded_cost": 38,
+                "labels": 924,
+                "mean_net_bps": "-177.89",
+                "median_net_bps": "-183.77",
+                "positive_net": 20
+              },
+              "cost_bps": 180,
+              "gate_pass": 0,
+              "non_overlapping": {
+                "selected": 0,
+                "stats": {
+                  "high_exceeded_cost": 0,
+                  "labels": 0,
+                  "mean_net_bps": null,
+                  "median_net_bps": null,
+                  "positive_net": 0
+                },
+                "weekly": {}
+              },
+              "passed": {
+                "high_exceeded_cost": 0,
+                "labels": 0,
+                "mean_net_bps": null,
+                "median_net_bps": null,
+                "positive_net": 0
+              },
+              "scenario": "base"
+            },
+            {
+              "all": {
+                "high_exceeded_cost": 11,
+                "labels": 924,
+                "mean_net_bps": "-267.89",
+                "median_net_bps": "-273.77",
+                "positive_net": 5
+              },
+              "cost_bps": 270,
+              "gate_pass": 0,
+              "non_overlapping": {
+                "selected": 0,
+                "stats": {
+                  "high_exceeded_cost": 0,
+                  "labels": 0,
+                  "mean_net_bps": null,
+                  "median_net_bps": null,
+                  "positive_net": 0
+                },
+                "weekly": {}
+              },
+              "passed": {
+                "high_exceeded_cost": 0,
+                "labels": 0,
+                "mean_net_bps": null,
+                "median_net_bps": null,
+                "positive_net": 0
+              },
+              "scenario": "stress"
+            }
+          ],
+          "signals": 1321,
+          "strategy": "volatility_squeeze",
+          "unlabelled": 397
+        }
+      ],
+      "until": "2024-10-01T00:00:00Z"
+    },
+    {
+      "bar_minutes": 5,
+      "bars": 97434,
+      "first_full_week": "2024-10-07T00:00:00Z",
+      "full_utc_weeks": 51,
+      "horizon_bars": 12,
+      "internal_gaps": 5711,
+      "longest_internal_gap_bars": 41,
+      "missing": 7686,
+      "pair": "ETH/GBP",
+      "runs": 5712,
+      "split": "validation",
+      "start": "2024-10-01T00:00:00Z",
+      "strategies": [
+        {
+          "scenarios": [
+            {
+              "all": {
+                "high_exceeded_cost": 17,
+                "labels": 386,
+                "mean_net_bps": "-180.95",
+                "median_net_bps": "-180.63",
+                "positive_net": 13
+              },
+              "cost_bps": 180,
+              "gate_pass": 0,
+              "non_overlapping": {
+                "selected": 0,
+                "stats": {
+                  "high_exceeded_cost": 0,
+                  "labels": 0,
+                  "mean_net_bps": null,
+                  "median_net_bps": null,
+                  "positive_net": 0
+                },
+                "weekly": {}
+              },
+              "passed": {
+                "high_exceeded_cost": 0,
+                "labels": 0,
+                "mean_net_bps": null,
+                "median_net_bps": null,
+                "positive_net": 0
+              },
+              "scenario": "base"
+            },
+            {
+              "all": {
+                "high_exceeded_cost": 4,
+                "labels": 386,
+                "mean_net_bps": "-270.95",
+                "median_net_bps": "-270.63",
+                "positive_net": 4
+              },
+              "cost_bps": 270,
+              "gate_pass": 0,
+              "non_overlapping": {
+                "selected": 0,
+                "stats": {
+                  "high_exceeded_cost": 0,
+                  "labels": 0,
+                  "mean_net_bps": null,
+                  "median_net_bps": null,
+                  "positive_net": 0
+                },
+                "weekly": {}
+              },
+              "passed": {
+                "high_exceeded_cost": 0,
+                "labels": 0,
+                "mean_net_bps": null,
+                "median_net_bps": null,
+                "positive_net": 0
+              },
+              "scenario": "stress"
+            }
+          ],
+          "signals": 454,
+          "strategy": "ema_momentum",
+          "unlabelled": 68
+        },
+        {
+          "scenarios": [
+            {
+              "all": {
+                "high_exceeded_cost": 17,
+                "labels": 278,
+                "mean_net_bps": "-178.34",
+                "median_net_bps": "-173.87",
+                "positive_net": 12
+              },
+              "cost_bps": 180,
+              "gate_pass": 0,
+              "non_overlapping": {
+                "selected": 0,
+                "stats": {
+                  "high_exceeded_cost": 0,
+                  "labels": 0,
+                  "mean_net_bps": null,
+                  "median_net_bps": null,
+                  "positive_net": 0
+                },
+                "weekly": {}
+              },
+              "passed": {
+                "high_exceeded_cost": 0,
+                "labels": 0,
+                "mean_net_bps": null,
+                "median_net_bps": null,
+                "positive_net": 0
+              },
+              "scenario": "base"
+            },
+            {
+              "all": {
+                "high_exceeded_cost": 3,
+                "labels": 278,
+                "mean_net_bps": "-268.34",
+                "median_net_bps": "-263.87",
+                "positive_net": 2
+              },
+              "cost_bps": 270,
+              "gate_pass": 0,
+              "non_overlapping": {
+                "selected": 0,
+                "stats": {
+                  "high_exceeded_cost": 0,
+                  "labels": 0,
+                  "mean_net_bps": null,
+                  "median_net_bps": null,
+                  "positive_net": 0
+                },
+                "weekly": {}
+              },
+              "passed": {
+                "high_exceeded_cost": 0,
+                "labels": 0,
+                "mean_net_bps": null,
+                "median_net_bps": null,
+                "positive_net": 0
+              },
+              "scenario": "stress"
+            }
+          ],
+          "signals": 302,
+          "strategy": "range_mean_reversion",
+          "unlabelled": 24
+        },
+        {
+          "scenarios": [
+            {
+              "all": {
+                "high_exceeded_cost": 74,
+                "labels": 1716,
+                "mean_net_bps": "-179.34",
+                "median_net_bps": "-181.26",
+                "positive_net": 35
+              },
+              "cost_bps": 180,
+              "gate_pass": 0,
+              "non_overlapping": {
+                "selected": 0,
+                "stats": {
+                  "high_exceeded_cost": 0,
+                  "labels": 0,
+                  "mean_net_bps": null,
+                  "median_net_bps": null,
+                  "positive_net": 0
+                },
+                "weekly": {}
+              },
+              "passed": {
+                "high_exceeded_cost": 0,
+                "labels": 0,
+                "mean_net_bps": null,
+                "median_net_bps": null,
+                "positive_net": 0
+              },
+              "scenario": "base"
+            },
+            {
+              "all": {
+                "high_exceeded_cost": 19,
+                "labels": 1716,
+                "mean_net_bps": "-269.34",
+                "median_net_bps": "-271.26",
+                "positive_net": 9
+              },
+              "cost_bps": 270,
+              "gate_pass": 0,
+              "non_overlapping": {
+                "selected": 0,
+                "stats": {
+                  "high_exceeded_cost": 0,
+                  "labels": 0,
+                  "mean_net_bps": null,
+                  "median_net_bps": null,
+                  "positive_net": 0
+                },
+                "weekly": {}
+              },
+              "passed": {
+                "high_exceeded_cost": 0,
+                "labels": 0,
+                "mean_net_bps": null,
+                "median_net_bps": null,
+                "positive_net": 0
+              },
+              "scenario": "stress"
+            }
+          ],
+          "signals": 2067,
+          "strategy": "volatility_squeeze",
+          "unlabelled": 351
+        }
+      ],
+      "until": "2025-10-01T00:00:00Z"
+    },
+    {
+      "bar_minutes": 5,
+      "bars": 99663,
+      "first_full_week": "2025-10-06T00:00:00Z",
+      "full_utc_weeks": 51,
+      "horizon_bars": 12,
+      "internal_gaps": 4279,
+      "longest_internal_gap_bars": 80,
+      "missing": 5457,
+      "pair": "ETH/GBP",
+      "runs": 4280,
+      "split": "held_out",
+      "start": "2025-10-01T00:00:00Z",
+      "strategies": [
+        {
+          "scenarios": [
+            {
+              "all": {
+                "high_exceeded_cost": 14,
+                "labels": 461,
+                "mean_net_bps": "-179.09",
+                "median_net_bps": "-179.79",
+                "positive_net": 8
+              },
+              "cost_bps": 180,
+              "gate_pass": 1,
+              "non_overlapping": {
+                "selected": 1,
+                "stats": {
+                  "high_exceeded_cost": 0,
+                  "labels": 1,
+                  "mean_net_bps": "-381.44",
+                  "median_net_bps": "-381.44",
+                  "positive_net": 0
+                },
+                "weekly": {
+                  "2025-10-06": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-381.44",
+                    "median_net_bps": "-381.44",
+                    "positive_net": 0
+                  }
+                }
+              },
+              "passed": {
+                "high_exceeded_cost": 0,
+                "labels": 1,
+                "mean_net_bps": "-381.44",
+                "median_net_bps": "-381.44",
+                "positive_net": 0
+              },
+              "scenario": "base"
+            },
+            {
+              "all": {
+                "high_exceeded_cost": 5,
+                "labels": 461,
+                "mean_net_bps": "-269.09",
+                "median_net_bps": "-269.79",
+                "positive_net": 3
+              },
+              "cost_bps": 270,
+              "gate_pass": 0,
+              "non_overlapping": {
+                "selected": 0,
+                "stats": {
+                  "high_exceeded_cost": 0,
+                  "labels": 0,
+                  "mean_net_bps": null,
+                  "median_net_bps": null,
+                  "positive_net": 0
+                },
+                "weekly": {}
+              },
+              "passed": {
+                "high_exceeded_cost": 0,
+                "labels": 0,
+                "mean_net_bps": null,
+                "median_net_bps": null,
+                "positive_net": 0
+              },
+              "scenario": "stress"
+            }
+          ],
+          "signals": 538,
+          "strategy": "ema_momentum",
+          "unlabelled": 77
+        },
+        {
+          "scenarios": [
+            {
+              "all": {
+                "high_exceeded_cost": 11,
+                "labels": 318,
+                "mean_net_bps": "-180.87",
+                "median_net_bps": "-169.75",
+                "positive_net": 6
+              },
+              "cost_bps": 180,
+              "gate_pass": 1,
+              "non_overlapping": {
+                "selected": 1,
+                "stats": {
+                  "high_exceeded_cost": 1,
+                  "labels": 1,
+                  "mean_net_bps": "499.77",
+                  "median_net_bps": "499.77",
+                  "positive_net": 1
+                },
+                "weekly": {
+                  "2026-02-02": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "499.77",
+                    "median_net_bps": "499.77",
+                    "positive_net": 1
+                  }
+                }
+              },
+              "passed": {
+                "high_exceeded_cost": 1,
+                "labels": 1,
+                "mean_net_bps": "499.77",
+                "median_net_bps": "499.77",
+                "positive_net": 1
+              },
+              "scenario": "base"
+            },
+            {
+              "all": {
+                "high_exceeded_cost": 5,
+                "labels": 318,
+                "mean_net_bps": "-270.87",
+                "median_net_bps": "-259.75",
+                "positive_net": 3
+              },
+              "cost_bps": 270,
+              "gate_pass": 0,
+              "non_overlapping": {
+                "selected": 0,
+                "stats": {
+                  "high_exceeded_cost": 0,
+                  "labels": 0,
+                  "mean_net_bps": null,
+                  "median_net_bps": null,
+                  "positive_net": 0
+                },
+                "weekly": {}
+              },
+              "passed": {
+                "high_exceeded_cost": 0,
+                "labels": 0,
+                "mean_net_bps": null,
+                "median_net_bps": null,
+                "positive_net": 0
+              },
+              "scenario": "stress"
+            }
+          ],
+          "signals": 363,
+          "strategy": "range_mean_reversion",
+          "unlabelled": 45
+        },
+        {
+          "scenarios": [
+            {
+              "all": {
+                "high_exceeded_cost": 80,
+                "labels": 2364,
+                "mean_net_bps": "-180.78",
+                "median_net_bps": "-184.89",
+                "positive_net": 45
+              },
+              "cost_bps": 180,
+              "gate_pass": 0,
+              "non_overlapping": {
+                "selected": 0,
+                "stats": {
+                  "high_exceeded_cost": 0,
+                  "labels": 0,
+                  "mean_net_bps": null,
+                  "median_net_bps": null,
+                  "positive_net": 0
+                },
+                "weekly": {}
+              },
+              "passed": {
+                "high_exceeded_cost": 0,
+                "labels": 0,
+                "mean_net_bps": null,
+                "median_net_bps": null,
+                "positive_net": 0
+              },
+              "scenario": "base"
+            },
+            {
+              "all": {
+                "high_exceeded_cost": 27,
+                "labels": 2364,
+                "mean_net_bps": "-270.78",
+                "median_net_bps": "-274.89",
+                "positive_net": 17
+              },
+              "cost_bps": 270,
+              "gate_pass": 0,
+              "non_overlapping": {
+                "selected": 0,
+                "stats": {
+                  "high_exceeded_cost": 0,
+                  "labels": 0,
+                  "mean_net_bps": null,
+                  "median_net_bps": null,
+                  "positive_net": 0
+                },
+                "weekly": {}
+              },
+              "passed": {
+                "high_exceeded_cost": 0,
+                "labels": 0,
+                "mean_net_bps": null,
+                "median_net_bps": null,
+                "positive_net": 0
+              },
+              "scenario": "stress"
+            }
+          ],
+          "signals": 2668,
+          "strategy": "volatility_squeeze",
+          "unlabelled": 304
+        }
+      ],
+      "until": "2026-10-01T00:00:00Z"
+    },
+    {
+      "bar_minutes": 60,
+      "bars": 8771,
+      "first_full_week": "2023-10-02T00:00:00Z",
+      "full_utc_weeks": 52,
+      "horizon_bars": 24,
+      "internal_gaps": 3,
+      "longest_internal_gap_bars": 5,
+      "missing": 13,
+      "pair": "ETH/GBP",
+      "runs": 4,
+      "split": "train",
+      "start": "2023-10-01T00:00:00Z",
+      "strategies": [
+        {
+          "scenarios": [
+            {
+              "all": {
+                "high_exceeded_cost": 118,
+                "labels": 231,
+                "mean_net_bps": "-190.17",
+                "median_net_bps": "-226.06",
+                "positive_net": 46
+              },
+              "cost_bps": 180,
+              "gate_pass": 170,
+              "non_overlapping": {
+                "selected": 70,
+                "stats": {
+                  "high_exceeded_cost": 27,
+                  "labels": 70,
+                  "mean_net_bps": "-207.45",
+                  "median_net_bps": "-251.09",
+                  "positive_net": 11
+                },
+                "weekly": {
+                  "2023-10-16": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-265.47",
+                    "median_net_bps": "-265.47",
+                    "positive_net": 0
+                  },
+                  "2023-10-23": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "377.64",
+                    "median_net_bps": "377.64",
+                    "positive_net": 1
+                  },
+                  "2023-11-06": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "159.60",
+                    "median_net_bps": "159.60",
+                    "positive_net": 1
+                  },
+                  "2023-11-13": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "-590.75",
+                    "median_net_bps": "-590.75",
+                    "positive_net": 0
+                  },
+                  "2023-11-20": {
+                    "high_exceeded_cost": 0,
+                    "labels": 2,
+                    "mean_net_bps": "-290.72",
+                    "median_net_bps": "-290.72",
+                    "positive_net": 0
+                  },
+                  "2023-12-04": {
+                    "high_exceeded_cost": 0,
+                    "labels": 3,
+                    "mean_net_bps": "-290.60",
+                    "median_net_bps": "-305.82",
+                    "positive_net": 0
+                  },
+                  "2023-12-11": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-132.12",
+                    "median_net_bps": "-132.12",
+                    "positive_net": 0
+                  },
+                  "2023-12-18": {
+                    "high_exceeded_cost": 0,
+                    "labels": 3,
+                    "mean_net_bps": "-308.04",
+                    "median_net_bps": "-366.09",
+                    "positive_net": 0
+                  },
+                  "2023-12-25": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "297.11",
+                    "median_net_bps": "297.11",
+                    "positive_net": 1
+                  },
+                  "2024-01-01": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-347.16",
+                    "median_net_bps": "-347.16",
+                    "positive_net": 0
+                  },
+                  "2024-01-08": {
+                    "high_exceeded_cost": 1,
+                    "labels": 3,
+                    "mean_net_bps": "-101.41",
+                    "median_net_bps": "-192.08",
+                    "positive_net": 1
+                  },
+                  "2024-01-22": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-233.73",
+                    "median_net_bps": "-233.73",
+                    "positive_net": 0
+                  },
+                  "2024-01-29": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "-305.71",
+                    "median_net_bps": "-305.71",
+                    "positive_net": 0
+                  },
+                  "2024-02-05": {
+                    "high_exceeded_cost": 1,
+                    "labels": 2,
+                    "mean_net_bps": "-245.69",
+                    "median_net_bps": "-245.69",
+                    "positive_net": 0
+                  },
+                  "2024-02-12": {
+                    "high_exceeded_cost": 2,
+                    "labels": 2,
+                    "mean_net_bps": "-142.67",
+                    "median_net_bps": "-142.67",
+                    "positive_net": 0
+                  },
+                  "2024-02-19": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "-75.09",
+                    "median_net_bps": "-75.09",
+                    "positive_net": 0
+                  },
+                  "2024-02-26": {
+                    "high_exceeded_cost": 2,
+                    "labels": 3,
+                    "mean_net_bps": "-94.17",
+                    "median_net_bps": "87.56",
+                    "positive_net": 2
+                  },
+                  "2024-03-04": {
+                    "high_exceeded_cost": 2,
+                    "labels": 3,
+                    "mean_net_bps": "-26.08",
+                    "median_net_bps": "-50.63",
+                    "positive_net": 1
+                  },
+                  "2024-03-11": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "-87.56",
+                    "median_net_bps": "-87.56",
+                    "positive_net": 0
+                  },
+                  "2024-03-18": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "256.67",
+                    "median_net_bps": "256.67",
+                    "positive_net": 1
+                  },
+                  "2024-03-25": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-312.97",
+                    "median_net_bps": "-312.97",
+                    "positive_net": 0
+                  },
+                  "2024-04-08": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "-108.60",
+                    "median_net_bps": "-108.60",
+                    "positive_net": 0
+                  },
+                  "2024-04-29": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-139.73",
+                    "median_net_bps": "-139.73",
+                    "positive_net": 0
+                  },
+                  "2024-05-13": {
+                    "high_exceeded_cost": 1,
+                    "labels": 2,
+                    "mean_net_bps": "-262.31",
+                    "median_net_bps": "-262.31",
+                    "positive_net": 0
+                  },
+                  "2024-05-20": {
+                    "high_exceeded_cost": 1,
+                    "labels": 2,
+                    "mean_net_bps": "-28.63",
+                    "median_net_bps": "-28.63",
+                    "positive_net": 1
+                  },
+                  "2024-05-27": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-343.12",
+                    "median_net_bps": "-343.12",
+                    "positive_net": 0
+                  },
+                  "2024-06-10": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-552.12",
+                    "median_net_bps": "-552.12",
+                    "positive_net": 0
+                  },
+                  "2024-06-17": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-236.71",
+                    "median_net_bps": "-236.71",
+                    "positive_net": 0
+                  },
+                  "2024-06-24": {
+                    "high_exceeded_cost": 0,
+                    "labels": 2,
+                    "mean_net_bps": "-380.31",
+                    "median_net_bps": "-380.31",
+                    "positive_net": 0
+                  },
+                  "2024-07-01": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-347.42",
+                    "median_net_bps": "-347.42",
+                    "positive_net": 0
+                  },
+                  "2024-07-08": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "-92.39",
+                    "median_net_bps": "-92.39",
+                    "positive_net": 0
+                  },
+                  "2024-07-15": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-324.20",
+                    "median_net_bps": "-324.20",
+                    "positive_net": 0
+                  },
+                  "2024-07-22": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-165.90",
+                    "median_net_bps": "-165.90",
+                    "positive_net": 0
+                  },
+                  "2024-07-29": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-330.45",
+                    "median_net_bps": "-330.45",
+                    "positive_net": 0
+                  },
+                  "2024-08-05": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "-337.70",
+                    "median_net_bps": "-337.70",
+                    "positive_net": 0
+                  },
+                  "2024-08-12": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "-312.71",
+                    "median_net_bps": "-312.71",
+                    "positive_net": 0
+                  },
+                  "2024-08-19": {
+                    "high_exceeded_cost": 1,
+                    "labels": 2,
+                    "mean_net_bps": "-289.08",
+                    "median_net_bps": "-289.08",
+                    "positive_net": 0
+                  },
+                  "2024-09-02": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-616.21",
+                    "median_net_bps": "-616.21",
+                    "positive_net": 0
+                  },
+                  "2024-09-09": {
+                    "high_exceeded_cost": 0,
+                    "labels": 2,
+                    "mean_net_bps": "-233.27",
+                    "median_net_bps": "-233.27",
+                    "positive_net": 0
+                  },
+                  "2024-09-16": {
+                    "high_exceeded_cost": 1,
+                    "labels": 3,
+                    "mean_net_bps": "-169.61",
+                    "median_net_bps": "-207.37",
+                    "positive_net": 1
+                  },
+                  "2024-09-23": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-395.51",
+                    "median_net_bps": "-395.51",
+                    "positive_net": 0
+                  }
+                }
+              },
+              "passed": {
+                "high_exceeded_cost": 83,
+                "labels": 170,
+                "mean_net_bps": "-193.41",
+                "median_net_bps": "-227.16",
+                "positive_net": 32
+              },
+              "scenario": "base"
+            },
+            {
+              "all": {
+                "high_exceeded_cost": 81,
+                "labels": 231,
+                "mean_net_bps": "-280.17",
+                "median_net_bps": "-316.06",
+                "positive_net": 35
+              },
+              "cost_bps": 270,
+              "gate_pass": 85,
+              "non_overlapping": {
+                "selected": 33,
+                "stats": {
+                  "high_exceeded_cost": 14,
+                  "labels": 33,
+                  "mean_net_bps": "-264.43",
+                  "median_net_bps": "-280.90",
+                  "positive_net": 5
+                },
+                "weekly": {
+                  "2023-10-23": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "-181.00",
+                    "median_net_bps": "-181.00",
+                    "positive_net": 0
+                  },
+                  "2023-11-06": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "69.60",
+                    "median_net_bps": "69.60",
+                    "positive_net": 1
+                  },
+                  "2023-11-20": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-318.50",
+                    "median_net_bps": "-318.50",
+                    "positive_net": 0
+                  },
+                  "2023-12-04": {
+                    "high_exceeded_cost": 0,
+                    "labels": 2,
+                    "mean_net_bps": "-322.08",
+                    "median_net_bps": "-322.08",
+                    "positive_net": 0
+                  },
+                  "2023-12-25": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "-103.53",
+                    "median_net_bps": "-103.53",
+                    "positive_net": 0
+                  },
+                  "2024-01-01": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-437.16",
+                    "median_net_bps": "-437.16",
+                    "positive_net": 0
+                  },
+                  "2024-01-08": {
+                    "high_exceeded_cost": 1,
+                    "labels": 3,
+                    "mean_net_bps": "-191.41",
+                    "median_net_bps": "-282.08",
+                    "positive_net": 1
+                  },
+                  "2024-02-12": {
+                    "high_exceeded_cost": 1,
+                    "labels": 2,
+                    "mean_net_bps": "-283.84",
+                    "median_net_bps": "-283.84",
+                    "positive_net": 0
+                  },
+                  "2024-02-19": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-205.78",
+                    "median_net_bps": "-205.78",
+                    "positive_net": 0
+                  },
+                  "2024-02-26": {
+                    "high_exceeded_cost": 2,
+                    "labels": 3,
+                    "mean_net_bps": "-259.27",
+                    "median_net_bps": "-224.56",
+                    "positive_net": 0
+                  },
+                  "2024-03-04": {
+                    "high_exceeded_cost": 1,
+                    "labels": 2,
+                    "mean_net_bps": "-413.36",
+                    "median_net_bps": "-413.36",
+                    "positive_net": 0
+                  },
+                  "2024-03-11": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-177.56",
+                    "median_net_bps": "-177.56",
+                    "positive_net": 0
+                  },
+                  "2024-03-18": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "166.67",
+                    "median_net_bps": "166.67",
+                    "positive_net": 1
+                  },
+                  "2024-03-25": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-402.97",
+                    "median_net_bps": "-402.97",
+                    "positive_net": 0
+                  },
+                  "2024-04-08": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "-198.60",
+                    "median_net_bps": "-198.60",
+                    "positive_net": 0
+                  },
+                  "2024-04-29": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-229.73",
+                    "median_net_bps": "-229.73",
+                    "positive_net": 0
+                  },
+                  "2024-05-20": {
+                    "high_exceeded_cost": 1,
+                    "labels": 2,
+                    "mean_net_bps": "-118.63",
+                    "median_net_bps": "-118.63",
+                    "positive_net": 1
+                  },
+                  "2024-07-08": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-182.39",
+                    "median_net_bps": "-182.39",
+                    "positive_net": 0
+                  },
+                  "2024-07-15": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "-124.34",
+                    "median_net_bps": "-124.34",
+                    "positive_net": 0
+                  },
+                  "2024-08-05": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "-427.70",
+                    "median_net_bps": "-427.70",
+                    "positive_net": 0
+                  },
+                  "2024-09-02": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-706.21",
+                    "median_net_bps": "-706.21",
+                    "positive_net": 0
+                  },
+                  "2024-09-16": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "18.85",
+                    "median_net_bps": "18.85",
+                    "positive_net": 1
+                  },
+                  "2024-09-23": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-485.51",
+                    "median_net_bps": "-485.51",
+                    "positive_net": 0
+                  }
+                }
+              },
+              "passed": {
+                "high_exceeded_cost": 36,
+                "labels": 85,
+                "mean_net_bps": "-282.53",
+                "median_net_bps": "-302.22",
+                "positive_net": 12
+              },
+              "scenario": "stress"
+            }
+          ],
+          "signals": 231,
+          "strategy": "trend_breakout",
+          "unlabelled": 0
+        }
+      ],
+      "until": "2024-10-01T00:00:00Z"
+    },
+    {
+      "bar_minutes": 60,
+      "bars": 8756,
+      "first_full_week": "2024-10-07T00:00:00Z",
+      "full_utc_weeks": 51,
+      "horizon_bars": 24,
+      "internal_gaps": 2,
+      "longest_internal_gap_bars": 3,
+      "missing": 4,
+      "pair": "ETH/GBP",
+      "runs": 3,
+      "split": "validation",
+      "start": "2024-10-01T00:00:00Z",
+      "strategies": [
+        {
+          "scenarios": [
+            {
+              "all": {
+                "high_exceeded_cost": 139,
+                "labels": 238,
+                "mean_net_bps": "-68.06",
+                "median_net_bps": "-150.16",
+                "positive_net": 82
+              },
+              "cost_bps": 180,
+              "gate_pass": 200,
+              "non_overlapping": {
+                "selected": 65,
+                "stats": {
+                  "high_exceeded_cost": 36,
+                  "labels": 65,
+                  "mean_net_bps": "-136.25",
+                  "median_net_bps": "-172.14",
+                  "positive_net": 22
+                },
+                "weekly": {
+                  "2024-10-07": {
+                    "high_exceeded_cost": 0,
+                    "labels": 2,
+                    "mean_net_bps": "-282.21",
+                    "median_net_bps": "-282.21",
+                    "positive_net": 0
+                  },
+                  "2024-10-14": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-426.82",
+                    "median_net_bps": "-426.82",
+                    "positive_net": 0
+                  },
+                  "2024-11-04": {
+                    "high_exceeded_cost": 4,
+                    "labels": 4,
+                    "mean_net_bps": "274.87",
+                    "median_net_bps": "137.90",
+                    "positive_net": 3
+                  },
+                  "2024-11-11": {
+                    "high_exceeded_cost": 1,
+                    "labels": 2,
+                    "mean_net_bps": "-608.20",
+                    "median_net_bps": "-608.20",
+                    "positive_net": 0
+                  },
+                  "2024-11-18": {
+                    "high_exceeded_cost": 0,
+                    "labels": 2,
+                    "mean_net_bps": "-539.58",
+                    "median_net_bps": "-539.58",
+                    "positive_net": 0
+                  },
+                  "2024-11-25": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "217.48",
+                    "median_net_bps": "217.48",
+                    "positive_net": 1
+                  },
+                  "2024-12-02": {
+                    "high_exceeded_cost": 1,
+                    "labels": 3,
+                    "mean_net_bps": "-188.35",
+                    "median_net_bps": "-306.85",
+                    "positive_net": 1
+                  },
+                  "2024-12-09": {
+                    "high_exceeded_cost": 1,
+                    "labels": 2,
+                    "mean_net_bps": "125.20",
+                    "median_net_bps": "125.20",
+                    "positive_net": 1
+                  },
+                  "2024-12-30": {
+                    "high_exceeded_cost": 2,
+                    "labels": 3,
+                    "mean_net_bps": "-96.40",
+                    "median_net_bps": "-156.30",
+                    "positive_net": 1
+                  },
+                  "2025-01-13": {
+                    "high_exceeded_cost": 1,
+                    "labels": 2,
+                    "mean_net_bps": "-240.44",
+                    "median_net_bps": "-240.44",
+                    "positive_net": 0
+                  },
+                  "2025-01-27": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "-426.71",
+                    "median_net_bps": "-426.71",
+                    "positive_net": 0
+                  },
+                  "2025-02-03": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-895.70",
+                    "median_net_bps": "-895.70",
+                    "positive_net": 0
+                  },
+                  "2025-02-17": {
+                    "high_exceeded_cost": 1,
+                    "labels": 2,
+                    "mean_net_bps": "-507.42",
+                    "median_net_bps": "-507.42",
+                    "positive_net": 0
+                  },
+                  "2025-03-17": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "-132.43",
+                    "median_net_bps": "-132.43",
+                    "positive_net": 0
+                  },
+                  "2025-04-07": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "21.19",
+                    "median_net_bps": "21.19",
+                    "positive_net": 1
+                  },
+                  "2025-04-21": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "956.93",
+                    "median_net_bps": "956.93",
+                    "positive_net": 1
+                  },
+                  "2025-04-28": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-250.61",
+                    "median_net_bps": "-250.61",
+                    "positive_net": 0
+                  },
+                  "2025-05-05": {
+                    "high_exceeded_cost": 3,
+                    "labels": 4,
+                    "mean_net_bps": "404.57",
+                    "median_net_bps": "92.01",
+                    "positive_net": 2
+                  },
+                  "2025-05-12": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "-375.91",
+                    "median_net_bps": "-375.91",
+                    "positive_net": 0
+                  },
+                  "2025-05-19": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-861.59",
+                    "median_net_bps": "-861.59",
+                    "positive_net": 0
+                  },
+                  "2025-05-26": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "-111.72",
+                    "median_net_bps": "-111.72",
+                    "positive_net": 0
+                  },
+                  "2025-06-02": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "-208.65",
+                    "median_net_bps": "-208.65",
+                    "positive_net": 0
+                  },
+                  "2025-06-09": {
+                    "high_exceeded_cost": 1,
+                    "labels": 2,
+                    "mean_net_bps": "43.19",
+                    "median_net_bps": "43.19",
+                    "positive_net": 1
+                  },
+                  "2025-06-23": {
+                    "high_exceeded_cost": 1,
+                    "labels": 2,
+                    "mean_net_bps": "-117.74",
+                    "median_net_bps": "-117.74",
+                    "positive_net": 1
+                  },
+                  "2025-06-30": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "281.63",
+                    "median_net_bps": "281.63",
+                    "positive_net": 1
+                  },
+                  "2025-07-07": {
+                    "high_exceeded_cost": 3,
+                    "labels": 3,
+                    "mean_net_bps": "67.48",
+                    "median_net_bps": "172.84",
+                    "positive_net": 2
+                  },
+                  "2025-07-14": {
+                    "high_exceeded_cost": 2,
+                    "labels": 2,
+                    "mean_net_bps": "469.70",
+                    "median_net_bps": "469.70",
+                    "positive_net": 2
+                  },
+                  "2025-07-21": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-354.68",
+                    "median_net_bps": "-354.68",
+                    "positive_net": 0
+                  },
+                  "2025-07-28": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-443.87",
+                    "median_net_bps": "-443.87",
+                    "positive_net": 0
+                  },
+                  "2025-08-04": {
+                    "high_exceeded_cost": 2,
+                    "labels": 3,
+                    "mean_net_bps": "-23.32",
+                    "median_net_bps": "-68.47",
+                    "positive_net": 1
+                  },
+                  "2025-08-11": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "277.14",
+                    "median_net_bps": "277.14",
+                    "positive_net": 1
+                  },
+                  "2025-08-18": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-307.46",
+                    "median_net_bps": "-307.46",
+                    "positive_net": 0
+                  },
+                  "2025-09-08": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "181.91",
+                    "median_net_bps": "181.91",
+                    "positive_net": 1
+                  }
+                }
+              },
+              "passed": {
+                "high_exceeded_cost": 119,
+                "labels": 200,
+                "mean_net_bps": "-36.93",
+                "median_net_bps": "-122.07",
+                "positive_net": 74
+              },
+              "scenario": "base"
+            },
+            {
+              "all": {
+                "high_exceeded_cost": 104,
+                "labels": 238,
+                "mean_net_bps": "-158.06",
+                "median_net_bps": "-240.16",
+                "positive_net": 70
+              },
+              "cost_bps": 270,
+              "gate_pass": 146,
+              "non_overlapping": {
+                "selected": 50,
+                "stats": {
+                  "high_exceeded_cost": 19,
+                  "labels": 50,
+                  "mean_net_bps": "-242.28",
+                  "median_net_bps": "-307.94",
+                  "positive_net": 13
+                },
+                "weekly": {
+                  "2024-10-14": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-516.82",
+                    "median_net_bps": "-516.82",
+                    "positive_net": 0
+                  },
+                  "2024-11-04": {
+                    "high_exceeded_cost": 3,
+                    "labels": 4,
+                    "mean_net_bps": "151.82",
+                    "median_net_bps": "-18.21",
+                    "positive_net": 2
+                  },
+                  "2024-11-11": {
+                    "high_exceeded_cost": 0,
+                    "labels": 2,
+                    "mean_net_bps": "-698.20",
+                    "median_net_bps": "-698.20",
+                    "positive_net": 0
+                  },
+                  "2024-11-18": {
+                    "high_exceeded_cost": 0,
+                    "labels": 2,
+                    "mean_net_bps": "-629.58",
+                    "median_net_bps": "-629.58",
+                    "positive_net": 0
+                  },
+                  "2024-11-25": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "-189.35",
+                    "median_net_bps": "-189.35",
+                    "positive_net": 0
+                  },
+                  "2024-12-02": {
+                    "high_exceeded_cost": 0,
+                    "labels": 2,
+                    "mean_net_bps": "-441.44",
+                    "median_net_bps": "-441.44",
+                    "positive_net": 0
+                  },
+                  "2024-12-09": {
+                    "high_exceeded_cost": 1,
+                    "labels": 2,
+                    "mean_net_bps": "4.82",
+                    "median_net_bps": "4.82",
+                    "positive_net": 1
+                  },
+                  "2024-12-30": {
+                    "high_exceeded_cost": 0,
+                    "labels": 2,
+                    "mean_net_bps": "-260.85",
+                    "median_net_bps": "-260.85",
+                    "positive_net": 0
+                  },
+                  "2025-01-13": {
+                    "high_exceeded_cost": 0,
+                    "labels": 2,
+                    "mean_net_bps": "-330.44",
+                    "median_net_bps": "-330.44",
+                    "positive_net": 0
+                  },
+                  "2025-01-27": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "-516.71",
+                    "median_net_bps": "-516.71",
+                    "positive_net": 0
+                  },
+                  "2025-02-03": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-985.70",
+                    "median_net_bps": "-985.70",
+                    "positive_net": 0
+                  },
+                  "2025-02-17": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-742.76",
+                    "median_net_bps": "-742.76",
+                    "positive_net": 0
+                  },
+                  "2025-03-17": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-464.14",
+                    "median_net_bps": "-464.14",
+                    "positive_net": 0
+                  },
+                  "2025-04-07": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "-68.81",
+                    "median_net_bps": "-68.81",
+                    "positive_net": 0
+                  },
+                  "2025-04-21": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "492.67",
+                    "median_net_bps": "492.67",
+                    "positive_net": 1
+                  },
+                  "2025-04-28": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-340.61",
+                    "median_net_bps": "-340.61",
+                    "positive_net": 0
+                  },
+                  "2025-05-05": {
+                    "high_exceeded_cost": 2,
+                    "labels": 3,
+                    "mean_net_bps": "469.39",
+                    "median_net_bps": "141.80",
+                    "positive_net": 2
+                  },
+                  "2025-05-12": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-465.91",
+                    "median_net_bps": "-465.91",
+                    "positive_net": 0
+                  },
+                  "2025-05-19": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-951.59",
+                    "median_net_bps": "-951.59",
+                    "positive_net": 0
+                  },
+                  "2025-05-26": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-398.52",
+                    "median_net_bps": "-398.52",
+                    "positive_net": 0
+                  },
+                  "2025-06-02": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-412.75",
+                    "median_net_bps": "-412.75",
+                    "positive_net": 0
+                  },
+                  "2025-06-09": {
+                    "high_exceeded_cost": 1,
+                    "labels": 2,
+                    "mean_net_bps": "-146.57",
+                    "median_net_bps": "-146.57",
+                    "positive_net": 1
+                  },
+                  "2025-06-23": {
+                    "high_exceeded_cost": 1,
+                    "labels": 2,
+                    "mean_net_bps": "-207.74",
+                    "median_net_bps": "-207.74",
+                    "positive_net": 1
+                  },
+                  "2025-06-30": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "-230.62",
+                    "median_net_bps": "-230.62",
+                    "positive_net": 0
+                  },
+                  "2025-07-07": {
+                    "high_exceeded_cost": 1,
+                    "labels": 2,
+                    "mean_net_bps": "-78.41",
+                    "median_net_bps": "-78.41",
+                    "positive_net": 1
+                  },
+                  "2025-07-14": {
+                    "high_exceeded_cost": 2,
+                    "labels": 2,
+                    "mean_net_bps": "379.70",
+                    "median_net_bps": "379.70",
+                    "positive_net": 2
+                  },
+                  "2025-07-21": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-444.68",
+                    "median_net_bps": "-444.68",
+                    "positive_net": 0
+                  },
+                  "2025-08-04": {
+                    "high_exceeded_cost": 2,
+                    "labels": 3,
+                    "mean_net_bps": "-113.32",
+                    "median_net_bps": "-158.47",
+                    "positive_net": 1
+                  },
+                  "2025-08-11": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "187.14",
+                    "median_net_bps": "187.14",
+                    "positive_net": 1
+                  },
+                  "2025-08-18": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-397.46",
+                    "median_net_bps": "-397.46",
+                    "positive_net": 0
+                  },
+                  "2025-09-08": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-329.08",
+                    "median_net_bps": "-329.08",
+                    "positive_net": 0
+                  }
+                }
+              },
+              "passed": {
+                "high_exceeded_cost": 66,
+                "labels": 146,
+                "mean_net_bps": "-120.31",
+                "median_net_bps": "-198.74",
+                "positive_net": 48
+              },
+              "scenario": "stress"
+            }
+          ],
+          "signals": 238,
+          "strategy": "trend_breakout",
+          "unlabelled": 0
+        }
+      ],
+      "until": "2025-10-01T00:00:00Z"
+    },
+    {
+      "bar_minutes": 60,
+      "bars": 8754,
+      "first_full_week": "2025-10-06T00:00:00Z",
+      "full_utc_weeks": 51,
+      "horizon_bars": 24,
+      "internal_gaps": 2,
+      "longest_internal_gap_bars": 5,
+      "missing": 6,
+      "pair": "ETH/GBP",
+      "runs": 3,
+      "split": "held_out",
+      "start": "2025-10-01T00:00:00Z",
+      "strategies": [
+        {
+          "scenarios": [
+            {
+              "all": {
+                "high_exceeded_cost": 94,
+                "labels": 202,
+                "mean_net_bps": "-212.93",
+                "median_net_bps": "-219.10",
+                "positive_net": 40
+              },
+              "cost_bps": 180,
+              "gate_pass": 139,
+              "non_overlapping": {
+                "selected": 58,
+                "stats": {
+                  "high_exceeded_cost": 27,
+                  "labels": 58,
+                  "mean_net_bps": "-212.21",
+                  "median_net_bps": "-243.72",
+                  "positive_net": 15
+                },
+                "weekly": {
+                  "2025-10-06": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-632.65",
+                    "median_net_bps": "-632.65",
+                    "positive_net": 0
+                  },
+                  "2025-10-13": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-483.94",
+                    "median_net_bps": "-483.94",
+                    "positive_net": 0
+                  },
+                  "2025-10-20": {
+                    "high_exceeded_cost": 1,
+                    "labels": 3,
+                    "mean_net_bps": "-442.90",
+                    "median_net_bps": "-648.90",
+                    "positive_net": 1
+                  },
+                  "2025-10-27": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-201.03",
+                    "median_net_bps": "-201.03",
+                    "positive_net": 0
+                  },
+                  "2025-11-03": {
+                    "high_exceeded_cost": 1,
+                    "labels": 2,
+                    "mean_net_bps": "-375.20",
+                    "median_net_bps": "-375.20",
+                    "positive_net": 0
+                  },
+                  "2025-11-10": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-619.21",
+                    "median_net_bps": "-619.21",
+                    "positive_net": 0
+                  },
+                  "2025-11-17": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "-575.50",
+                    "median_net_bps": "-575.50",
+                    "positive_net": 0
+                  },
+                  "2025-12-01": {
+                    "high_exceeded_cost": 2,
+                    "labels": 2,
+                    "mean_net_bps": "-163.61",
+                    "median_net_bps": "-163.61",
+                    "positive_net": 0
+                  },
+                  "2025-12-15": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-169.35",
+                    "median_net_bps": "-169.35",
+                    "positive_net": 0
+                  },
+                  "2025-12-29": {
+                    "high_exceeded_cost": 0,
+                    "labels": 3,
+                    "mean_net_bps": "-291.86",
+                    "median_net_bps": "-246.51",
+                    "positive_net": 0
+                  },
+                  "2026-01-12": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "275.06",
+                    "median_net_bps": "275.06",
+                    "positive_net": 1
+                  },
+                  "2026-01-19": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-559.34",
+                    "median_net_bps": "-559.34",
+                    "positive_net": 0
+                  },
+                  "2026-02-02": {
+                    "high_exceeded_cost": 1,
+                    "labels": 2,
+                    "mean_net_bps": "-251.26",
+                    "median_net_bps": "-251.26",
+                    "positive_net": 1
+                  },
+                  "2026-02-09": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-243.90",
+                    "median_net_bps": "-243.90",
+                    "positive_net": 0
+                  },
+                  "2026-02-23": {
+                    "high_exceeded_cost": 2,
+                    "labels": 2,
+                    "mean_net_bps": "260.87",
+                    "median_net_bps": "260.87",
+                    "positive_net": 2
+                  },
+                  "2026-03-02": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-621.24",
+                    "median_net_bps": "-621.24",
+                    "positive_net": 0
+                  },
+                  "2026-03-09": {
+                    "high_exceeded_cost": 1,
+                    "labels": 3,
+                    "mean_net_bps": "-205.64",
+                    "median_net_bps": "-203.20",
+                    "positive_net": 0
+                  },
+                  "2026-03-23": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "-87.38",
+                    "median_net_bps": "-87.38",
+                    "positive_net": 0
+                  },
+                  "2026-03-30": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-593.80",
+                    "median_net_bps": "-593.80",
+                    "positive_net": 0
+                  },
+                  "2026-04-06": {
+                    "high_exceeded_cost": 1,
+                    "labels": 3,
+                    "mean_net_bps": "-428.78",
+                    "median_net_bps": "-400.22",
+                    "positive_net": 0
+                  },
+                  "2026-04-13": {
+                    "high_exceeded_cost": 1,
+                    "labels": 2,
+                    "mean_net_bps": "-455.07",
+                    "median_net_bps": "-455.07",
+                    "positive_net": 0
+                  },
+                  "2026-04-20": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-502.85",
+                    "median_net_bps": "-502.85",
+                    "positive_net": 0
+                  },
+                  "2026-05-18": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-453.18",
+                    "median_net_bps": "-453.18",
+                    "positive_net": 0
+                  },
+                  "2026-06-15": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "19.17",
+                    "median_net_bps": "19.17",
+                    "positive_net": 1
+                  },
+                  "2026-06-29": {
+                    "high_exceeded_cost": 2,
+                    "labels": 3,
+                    "mean_net_bps": "-103.50",
+                    "median_net_bps": "-83.48",
+                    "positive_net": 1
+                  },
+                  "2026-07-06": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-192.71",
+                    "median_net_bps": "-192.71",
+                    "positive_net": 0
+                  },
+                  "2026-07-13": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-511.09",
+                    "median_net_bps": "-511.09",
+                    "positive_net": 0
+                  },
+                  "2026-07-20": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-132.46",
+                    "median_net_bps": "-132.46",
+                    "positive_net": 0
+                  },
+                  "2026-08-17": {
+                    "high_exceeded_cost": 2,
+                    "labels": 2,
+                    "mean_net_bps": "713.60",
+                    "median_net_bps": "713.60",
+                    "positive_net": 2
+                  },
+                  "2026-08-31": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-430.60",
+                    "median_net_bps": "-430.60",
+                    "positive_net": 0
+                  },
+                  "2026-09-14": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "367.80",
+                    "median_net_bps": "367.80",
+                    "positive_net": 1
+                  },
+                  "2026-09-21": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "71.97",
+                    "median_net_bps": "71.97",
+                    "positive_net": 1
+                  }
+                }
+              },
+              "passed": {
+                "high_exceeded_cost": 66,
+                "labels": 139,
+                "mean_net_bps": "-239.98",
+                "median_net_bps": "-243.90",
+                "positive_net": 27
+              },
+              "scenario": "base"
+            },
+            {
+              "all": {
+                "high_exceeded_cost": 64,
+                "labels": 202,
+                "mean_net_bps": "-302.93",
+                "median_net_bps": "-309.10",
+                "positive_net": 24
+              },
+              "cost_bps": 270,
+              "gate_pass": 81,
+              "non_overlapping": {
+                "selected": 35,
+                "stats": {
+                  "high_exceeded_cost": 13,
+                  "labels": 35,
+                  "mean_net_bps": "-286.18",
+                  "median_net_bps": "-333.55",
+                  "positive_net": 5
+                },
+                "weekly": {
+                  "2025-10-13": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-573.94",
+                    "median_net_bps": "-573.94",
+                    "positive_net": 0
+                  },
+                  "2025-10-27": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-556.86",
+                    "median_net_bps": "-556.86",
+                    "positive_net": 0
+                  },
+                  "2025-11-03": {
+                    "high_exceeded_cost": 0,
+                    "labels": 2,
+                    "mean_net_bps": "-465.20",
+                    "median_net_bps": "-465.20",
+                    "positive_net": 0
+                  },
+                  "2025-11-10": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-442.47",
+                    "median_net_bps": "-442.47",
+                    "positive_net": 0
+                  },
+                  "2025-11-17": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-872.37",
+                    "median_net_bps": "-872.37",
+                    "positive_net": 0
+                  },
+                  "2025-12-01": {
+                    "high_exceeded_cost": 1,
+                    "labels": 2,
+                    "mean_net_bps": "-253.61",
+                    "median_net_bps": "-253.61",
+                    "positive_net": 0
+                  },
+                  "2025-12-15": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-259.35",
+                    "median_net_bps": "-259.35",
+                    "positive_net": 0
+                  },
+                  "2026-01-12": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-217.82",
+                    "median_net_bps": "-217.82",
+                    "positive_net": 0
+                  },
+                  "2026-02-02": {
+                    "high_exceeded_cost": 1,
+                    "labels": 2,
+                    "mean_net_bps": "-341.26",
+                    "median_net_bps": "-341.26",
+                    "positive_net": 0
+                  },
+                  "2026-02-09": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-333.90",
+                    "median_net_bps": "-333.90",
+                    "positive_net": 0
+                  },
+                  "2026-02-23": {
+                    "high_exceeded_cost": 2,
+                    "labels": 2,
+                    "mean_net_bps": "-108.79",
+                    "median_net_bps": "-108.79",
+                    "positive_net": 1
+                  },
+                  "2026-03-02": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-711.24",
+                    "median_net_bps": "-711.24",
+                    "positive_net": 0
+                  },
+                  "2026-03-09": {
+                    "high_exceeded_cost": 1,
+                    "labels": 2,
+                    "mean_net_bps": "-491.69",
+                    "median_net_bps": "-491.69",
+                    "positive_net": 0
+                  },
+                  "2026-03-16": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "64.84",
+                    "median_net_bps": "64.84",
+                    "positive_net": 1
+                  },
+                  "2026-04-06": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-490.22",
+                    "median_net_bps": "-490.22",
+                    "positive_net": 0
+                  },
+                  "2026-04-13": {
+                    "high_exceeded_cost": 0,
+                    "labels": 2,
+                    "mean_net_bps": "-545.07",
+                    "median_net_bps": "-545.07",
+                    "positive_net": 0
+                  },
+                  "2026-06-15": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "-39.77",
+                    "median_net_bps": "-39.77",
+                    "positive_net": 0
+                  },
+                  "2026-06-29": {
+                    "high_exceeded_cost": 0,
+                    "labels": 2,
+                    "mean_net_bps": "-109.06",
+                    "median_net_bps": "-109.06",
+                    "positive_net": 0
+                  },
+                  "2026-07-13": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-601.09",
+                    "median_net_bps": "-601.09",
+                    "positive_net": 0
+                  },
+                  "2026-08-17": {
+                    "high_exceeded_cost": 2,
+                    "labels": 2,
+                    "mean_net_bps": "623.60",
+                    "median_net_bps": "623.60",
+                    "positive_net": 2
+                  },
+                  "2026-09-14": {
+                    "high_exceeded_cost": 1,
+                    "labels": 1,
+                    "mean_net_bps": "39.73",
+                    "median_net_bps": "39.73",
+                    "positive_net": 1
+                  },
+                  "2026-09-21": {
+                    "high_exceeded_cost": 0,
+                    "labels": 1,
+                    "mean_net_bps": "-280.82",
+                    "median_net_bps": "-280.82",
+                    "positive_net": 0
+                  }
+                }
+              },
+              "passed": {
+                "high_exceeded_cost": 29,
+                "labels": 81,
+                "mean_net_bps": "-321.00",
+                "median_net_bps": "-333.55",
+                "positive_net": 8
+              },
+              "scenario": "stress"
+            }
+          ],
+          "signals": 203,
+          "strategy": "trend_breakout",
+          "unlabelled": 1
+        }
+      ],
+      "until": "2026-10-01T00:00:00Z"
+    }
+  ],
+  "study": "closed_bar_opportunity_v1"
+}

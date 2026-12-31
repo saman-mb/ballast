@@ -180,6 +180,19 @@ async fn spawn_strategy_a_ws_fixture() -> SocketAddr {
             }
             let b_open = base + ChronoDur::minutes(125);
             let b_close = b_open + ChronoDur::minutes(5);
+            sink.send(Message::Text(
+                serde_json::json!({
+                    "event_type": "book_snapshot","symbol":"BTC/GBP",
+                    "timestamp": (b_close - ChronoDur::seconds(1)).to_rfc3339(),
+                    "bids": [{"price":"49990","quantity":"5"}],
+                    "asks": [{"price":"50000","quantity":"5"}],
+                    "sequence": 2
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
             let _ = sink
                 .send(Message::Text(
                     serde_json::json!({
@@ -199,20 +212,27 @@ async fn spawn_strategy_a_ws_fixture() -> SocketAddr {
                     .into(),
                 ))
                 .await;
-            let _ = sink
-                .send(Message::Text(
-                    serde_json::json!({
-                        "event_type": "trade",
-                        "symbol": "BTC/GBP",
-                        "timestamp": (b_close + ChronoDur::seconds(2)).to_rfc3339(),
-                        "price": "48000",
-                        "quantity": "10",
-                        "is_buyer_maker": true
-                    })
-                    .to_string()
-                    .into(),
-                ))
-                .await;
+            // Allow a nonblocking shadow response to join a later print.
+            for offset in [0, 1] {
+                if offset == 1 {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+                let _ = sink
+                    .send(Message::Text(
+                        serde_json::json!({
+                            "event_type": "trade",
+                            "symbol": "BTC/GBP",
+                            "timestamp": (b_close + ChronoDur::seconds(2 + offset)).to_rfc3339(),
+                            "price": "48000",
+                            "quantity": "10",
+                            "is_buyer_maker": true
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await;
+            }
+            let base = b_close + ChronoDur::minutes(1);
             for i in 0..21i64 {
                 let close = 50_000 + i * 150;
                 let t_open = base + ChronoDur::hours(i);
@@ -225,7 +245,7 @@ async fn spawn_strategy_a_ws_fixture() -> SocketAddr {
                             "interval": "h1",
                             "open_time": t_open.to_rfc3339(),
                             "close_time": t_close.to_rfc3339(),
-                            "open": (close - 50).to_string(),
+                            "open": (close - 30).to_string(),
                             "high": (close + 40).to_string(),
                             "low": (close - 40).to_string(),
                             "close": close.to_string(),
@@ -256,10 +276,10 @@ async fn spawn_strategy_a_ws_fixture() -> SocketAddr {
                             serde_json::json!({
                                 "event_type": "book_snapshot",
                                 "symbol": "BTC/GBP",
-                                "timestamp": (t_close + ChronoDur::seconds(20)).to_rfc3339(),
+                                "timestamp": (t_close + ChronoDur::seconds(3599)).to_rfc3339(),
                                 "bids": [{"price": (close - 50).to_string(), "quantity": "5"}],
                                 "asks": [{"price": (close + 205).to_string(), "quantity": "5"}],
-                                "sequence": 1
+                                "sequence": 3
                             })
                             .to_string()
                             .into(),
@@ -269,20 +289,26 @@ async fn spawn_strategy_a_ws_fixture() -> SocketAddr {
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
             let t_fill = base + ChronoDur::hours(21) + ChronoDur::seconds(30);
-            let _ = sink
-                .send(Message::Text(
-                    serde_json::json!({
-                        "event_type": "trade",
-                        "symbol": "BTC/GBP",
-                        "timestamp": t_fill.to_rfc3339(),
-                        "price": "53000",
-                        "quantity": "10",
-                        "is_buyer_maker": false
-                    })
-                    .to_string()
-                    .into(),
-                ))
-                .await;
+            // Allow a nonblocking shadow response to join a later print.
+            for offset in [0, 1] {
+                if offset == 1 {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+                let _ = sink
+                    .send(Message::Text(
+                        serde_json::json!({
+                            "event_type": "trade",
+                            "symbol": "BTC/GBP",
+                            "timestamp": (t_fill + ChronoDur::seconds(offset)).to_rfc3339(),
+                            "price": "53000",
+                            "quantity": "10",
+                            "is_buyer_maker": true
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await;
+            }
             let _ = reader.await;
         }
     });
@@ -325,7 +351,10 @@ async fn run_fixture(db: &Path, agent: PathBuf, report_dir: Option<PathBuf>, ws:
         report_dir,
         venue: "mock".to_owned(),
         ws_url_override: Some(format!("ws://{ws}")),
-        symbols: vec![Symbol::parse("BTC/GBP").unwrap()],
+        symbols: vec![
+            Symbol::parse("BTC/GBP").unwrap(),
+            Symbol::parse("ETH/GBP").unwrap(),
+        ],
         intervals: vec![
             ballast_engine::CandleInterval::M5,
             ballast_engine::CandleInterval::H1,
@@ -339,6 +368,8 @@ async fn run_fixture(db: &Path, agent: PathBuf, report_dir: Option<PathBuf>, ws:
     let daemon = tokio::spawn(async move { run_daemon_until_shutdown(cfg, rx).await });
     wait_for_fill(db, "strategy_a").await;
     wait_for_fill(db, "strategy_b").await;
+    // The final shadow decision may complete after the control fill.
+    tokio::time::sleep(Duration::from_millis(300)).await;
     let _ = tx.send(true);
     daemon
         .await
@@ -520,7 +551,7 @@ async fn filter_scale_keeps_control_identical_scales_shadow_down_and_nets_api_co
         "0.00002",
     );
     run_fixture(&db, agent, Some(report_dir.clone()), ws).await;
-    // Shadow fills on the same trade event; wait briefly for its ledger row.
+    // A shadow entry can fill on the next eligible print.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while tokio::time::Instant::now() < deadline
         && count_account_fills(&db, "strategy_a_shadow") == 0
@@ -558,7 +589,11 @@ async fn filter_scale_keeps_control_identical_scales_shadow_down_and_nets_api_co
     let control_fill_qty: Decimal = control_fill_qty.parse().unwrap();
     let shadow_qty: Decimal = shadow_qty.parse().unwrap();
     let shadow_fill_qty: Decimal = shadow_fill_qty.parse().unwrap();
-    assert_eq!(shadow_qty, control_qty * Decimal::new(5, 1));
+    assert_eq!(
+        shadow_qty,
+        (control_qty * Decimal::new(5, 1))
+            .round_dp_with_strategy(6, rust_decimal::RoundingStrategy::ToZero)
+    );
     assert!(
         shadow_qty < control_qty,
         "scale-down must never increase quantity"
@@ -679,8 +714,8 @@ async fn approved_shadow_entry_exceeding_risk_limits_is_rejected_without_touchin
     let db = dir.path().join("risk_reject.sqlite");
     cli_clear(&db, "risk reject fixture").unwrap();
 
-    // Seed the shadow account with a £600 position so its own gross exposure
-    // plus an approved ~£500 entry exceeds RiskLimits, while the control
+    // Seed the shadow account with a £800 ETH position so its own gross exposure
+    // plus an approved ~£333 entry exceeds RiskLimits, while the control
     // account is flat and may still enter (primary caps ignore shadow stock).
     {
         let ledger = PaperLedger::open(&db).unwrap();
@@ -689,14 +724,14 @@ async fn approved_shadow_entry_exceeding_risk_limits_is_rejected_without_touchin
             .unwrap();
         let mut audit = MemoryAuditLog::new();
         let t0 = Utc::now() - ChronoDur::minutes(30);
-        let qty = Decimal::new(96, 4);
+        let qty = Decimal::new(4, 1);
         ledger
             .record_order_accepted_full(
                 "seed-shadow-entry",
                 "seed-shadow-order",
                 "seed-shadow-entry",
                 "strategy_a_shadow",
-                "BTC/GBP",
+                "ETH/GBP",
                 "buy",
                 ballast_engine::broker::OrderType::Market,
                 ballast_engine::broker::TimeInForce::Ioc,
@@ -711,22 +746,23 @@ async fn approved_shadow_entry_exceeding_risk_limits_is_rejected_without_touchin
             fill_id: "seed-shadow-fill".to_owned(),
             broker_order_id: "seed-shadow-order".to_owned(),
             client_order_id: "seed-shadow-entry".to_owned(),
-            symbol: "BTC/GBP".to_owned(),
+            symbol: "ETH/GBP".to_owned(),
             side: Side::Buy,
             quantity: qty,
-            price: Decimal::new(50_000, 0),
+            price: Decimal::new(2_000, 0),
             fee_amount: Decimal::ZERO,
             fee_asset: "GBP".to_owned(),
+            slippage_gbp: Decimal::ZERO,
             is_maker: false,
             filled_at_utc: t0,
             economics: FillEconomics {
                 filled_at_utc: t0.to_rfc3339(),
-                base_asset: "BTC".to_owned(),
+                base_asset: "ETH".to_owned(),
                 quote_asset: "GBP".to_owned(),
                 quantity: qty.to_string(),
                 fee_amount: "0".to_owned(),
                 fee_asset: "GBP".to_owned(),
-                gbp_value: "480.00".to_owned(),
+                gbp_value: "800.00".to_owned(),
                 gbp_fx_rate: "1".to_owned(),
                 gbp_fx_source: Some("native_gbp".to_owned()),
             },
@@ -1057,6 +1093,15 @@ async fn scale_up_above_strategy_intent_is_rejected_with_no_shadow_order() {
     );
     run_fixture(&db, agent, None, ws).await;
     assert_shadow_flat_and_control_trading(&db, &hits).await;
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let usage: i64 = conn
+        .query_row(
+            "SELECT SUM(prompt_tokens + completion_tokens) FROM api_costs",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(usage, hits.load(Ordering::SeqCst) as i64 * 150);
 }
 
 #[tokio::test]

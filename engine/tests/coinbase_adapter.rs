@@ -236,3 +236,55 @@ async fn coinbase_subscribe_contract_accepts_production_frames() {
         .iter()
         .any(|f| f.contains(r#""channel":"heartbeats""#)));
 }
+
+#[test]
+fn coinbase_trade_side_identifies_the_maker_and_ignores_snapshots() {
+    let adapter = CoinbaseAdapter::new();
+    let frame = r#"{"channel":"market_trades","timestamp":"2026-01-01T00:00:00Z","events":[{"type":"update","trades":[{"product_id":"BTC-GBP","side":"BUY","price":"100","size":"1"}]}]}"#;
+    assert!(matches!(
+        adapter.parse_ws_message(frame).unwrap()[0],
+        MarketEvent::Trade {
+            is_buyer_maker: true,
+            ..
+        }
+    ));
+    assert!(adapter
+        .parse_ws_message(&frame.replace("BUY", "UNKNOWN"))
+        .is_err());
+    assert!(adapter
+        .parse_ws_message(&frame.replace("update", "snapshot"))
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn coinbase_sequence_gap_invalidates_level2() {
+    let adapter = CoinbaseAdapter::new();
+    let frame = r#"{"channel":"l2_data","sequence_num":12,"timestamp":"2026-01-01T00:00:00Z","events":[{"type":"snapshot","product_id":"BTC-GBP","updates":[{"side":"bid","price_level":"99","new_quantity":"2"}]}]}"#;
+    adapter.parse_ws_message(frame).unwrap();
+    let gap = frame.replace("snapshot", "update").replace(":12,", ":14,");
+    assert!(matches!(
+        adapter.parse_ws_message(&gap),
+        Err(ballast_engine::AdapterError::Desync(_))
+    ));
+}
+
+#[test]
+fn interleaved_public_channels_advance_the_same_wire_sequence() {
+    let adapter = CoinbaseAdapter::default();
+    let frames = [
+        r#"{"channel":"l2_data","sequence_num":0,"events":[{"type":"snapshot","product_id":"ETH-USD","updates":[]}]}"#,
+        r#"{"channel":"subscriptions","sequence_num":1,"events":[]}"#,
+        r#"{"channel":"ticker","sequence_num":2,"events":[]}"#,
+        r#"{"channel":"heartbeats","sequence_num":3,"events":[]}"#,
+        r#"{"channel":"l2_data","sequence_num":4,"events":[{"type":"update","product_id":"ETH-USD","updates":[]}]}"#,
+    ];
+    for frame in frames {
+        adapter.parse_ws_message(frame).unwrap();
+    }
+    assert!(adapter
+        .parse_ws_message(r#"{"channel":"ticker","sequence_num":6,"events":[]}"#)
+        .is_err());
+    adapter.reset_session();
+    adapter.parse_ws_message(frames[0]).unwrap();
+}

@@ -45,13 +45,35 @@ pub struct OperatorRequest {
     pub reason: String,
 }
 
+/// A confirmed strategy-switch request ready to be sent to the engine CLI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetStrategyRequest {
+    pub account: String,
+    pub strategy_id: String,
+    pub strategy_name: String,
+}
+
 /// Interactive confirmation / reason-entry state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OperatorPrompt {
     Idle,
-    ConfirmHalt { reason: String },
-    ClearReason { input: String },
-    ConfirmClear { reason: String },
+    ConfirmHalt {
+        reason: String,
+    },
+    ClearReason {
+        input: String,
+    },
+    ConfirmClear {
+        reason: String,
+    },
+    ConfirmSetStrategy {
+        account: String,
+        strategy_id: String,
+        strategy_name: String,
+    },
+    ConfirmSetAutonomy {
+        enabled: bool,
+    },
 }
 
 /// Operator control UI state rendered in the footer.
@@ -139,7 +161,10 @@ impl OperatorUi {
             OperatorPrompt::ConfirmClear { reason } => {
                 (OperatorAction::Clear, reason.trim().to_owned())
             }
-            OperatorPrompt::Idle | OperatorPrompt::ClearReason { .. } => return None,
+            OperatorPrompt::Idle
+            | OperatorPrompt::ClearReason { .. }
+            | OperatorPrompt::ConfirmSetStrategy { .. }
+            | OperatorPrompt::ConfirmSetAutonomy { .. } => return None,
         };
         if reason.is_empty() {
             self.error = Some("kill switch reason must not be empty".to_owned());
@@ -148,6 +173,91 @@ impl OperatorUi {
         self.prompt = OperatorPrompt::Idle;
         self.error = None;
         Some(OperatorRequest { action, reason })
+    }
+
+    /// Arm assigning `strategy_id` to `account` (`strategy_a` or `strategy_b`).
+    pub fn arm_set_strategy(&mut self, account: &str, strategy_id: &str, strategy_name: &str) {
+        if self.prompt == OperatorPrompt::Idle {
+            self.error = None;
+            self.prompt = OperatorPrompt::ConfirmSetStrategy {
+                account: account.to_owned(),
+                strategy_id: strategy_id.to_owned(),
+                strategy_name: strategy_name.to_owned(),
+            };
+        }
+    }
+
+    /// Confirm an armed strategy assignment.
+    pub fn confirm_set_strategy(&mut self) -> Option<SetStrategyRequest> {
+        let OperatorPrompt::ConfirmSetStrategy {
+            account,
+            strategy_id,
+            strategy_name,
+        } = &self.prompt
+        else {
+            return None;
+        };
+        let req = SetStrategyRequest {
+            account: account.clone(),
+            strategy_id: strategy_id.clone(),
+            strategy_name: strategy_name.clone(),
+        };
+        self.prompt = OperatorPrompt::Idle;
+        self.error = None;
+        Some(req)
+    }
+
+    pub fn record_strategy_result(
+        &mut self,
+        account: &str,
+        strategy_name: &str,
+        result: &Result<(), String>,
+    ) {
+        match result {
+            Ok(()) => {
+                self.error = None;
+                self.status = Some(format!("{account} -> {strategy_name}"));
+            }
+            Err(err) => {
+                self.status = None;
+                self.error = Some(err.clone());
+            }
+        }
+    }
+
+    /// Arm toggling autonomous strategy steering.
+    pub fn arm_set_autonomy(&mut self, enabled: bool) {
+        if self.prompt == OperatorPrompt::Idle {
+            self.error = None;
+            self.prompt = OperatorPrompt::ConfirmSetAutonomy { enabled };
+        }
+    }
+
+    /// Confirm an armed autonomy toggle.
+    pub fn confirm_set_autonomy(&mut self) -> Option<bool> {
+        let OperatorPrompt::ConfirmSetAutonomy { enabled } = self.prompt else {
+            return None;
+        };
+        self.prompt = OperatorPrompt::Idle;
+        self.error = None;
+        Some(enabled)
+    }
+
+    pub fn record_autonomy_result(&mut self, enabled: bool, result: &Result<(), String>) {
+        match result {
+            Ok(()) => {
+                self.error = None;
+                self.status = Some(if enabled {
+                    "Paper shadows enabled".to_owned()
+                } else {
+                    "Paper shadows paused (advisory only)".to_owned()
+                });
+            }
+            Err(err) => {
+                self.status = None;
+                self.error = Some(err.clone());
+            }
+        }
     }
 
     pub fn cancel(&mut self) {
@@ -178,6 +288,14 @@ impl OperatorUi {
 /// Executes confirmed operator actions.
 pub trait OperatorRunner {
     fn run(&self, action: OperatorAction, reason: &str) -> Result<(), String>;
+
+    fn set_strategy(&self, _account: &str, _strategy_id: &str) -> Result<(), String> {
+        Err("strategy switching not configured".to_owned())
+    }
+
+    fn set_autonomy(&self, _enabled: bool) -> Result<(), String> {
+        Err("autonomy toggle not configured".to_owned())
+    }
 }
 
 /// Spawns the engine operator CLI as a subprocess so the TUI process itself
@@ -251,11 +369,96 @@ impl CliOperator {
             action.cli_subcommand()
         ))
     }
+    /// Build CLI arguments for `ballast-engine set-strategy`.
+    #[must_use]
+    pub fn set_strategy_args(&self, account: &str, strategy_id: &str) -> Vec<String> {
+        vec![
+            "set-strategy".to_owned(),
+            format!("--db={}", self.db_path.display()),
+            format!("--account={account}"),
+            format!("--strategy={strategy_id}"),
+        ]
+    }
+
+    /// Run `ballast-engine set-strategy` as a subprocess.
+    pub fn run_set_strategy(&self, account: &str, strategy_id: &str) -> Result<(), String> {
+        let output = Command::new(&self.engine_bin)
+            .args(self.set_strategy_args(account, strategy_id))
+            .output()
+            .map_err(|e| {
+                format!(
+                    "failed to run {} set-strategy: {e}",
+                    self.engine_bin.display()
+                )
+            })?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let detail = if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            format!("exit status {}", output.status)
+        };
+        Err(format!(
+            "{} set-strategy failed: {detail}",
+            self.engine_bin.display()
+        ))
+    }
+    /// Build CLI arguments for `ballast-engine set-autonomy`.
+    #[must_use]
+    pub fn set_autonomy_args(&self, enabled: bool) -> Vec<String> {
+        vec![
+            "set-autonomy".to_owned(),
+            format!("--db={}", self.db_path.display()),
+            format!("--enabled={enabled}"),
+        ]
+    }
+
+    /// Run `ballast-engine set-autonomy` as a subprocess.
+    pub fn run_set_autonomy(&self, enabled: bool) -> Result<(), String> {
+        let output = Command::new(&self.engine_bin)
+            .args(self.set_autonomy_args(enabled))
+            .output()
+            .map_err(|e| {
+                format!(
+                    "failed to run {} set-autonomy: {e}",
+                    self.engine_bin.display()
+                )
+            })?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let detail = if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            format!("exit status {}", output.status)
+        };
+        Err(format!(
+            "{} set-autonomy failed: {detail}",
+            self.engine_bin.display()
+        ))
+    }
 }
 
 impl OperatorRunner for CliOperator {
     fn run(&self, action: OperatorAction, reason: &str) -> Result<(), String> {
         self.run_cli(action, reason)
+    }
+
+    fn set_strategy(&self, account: &str, strategy_id: &str) -> Result<(), String> {
+        self.run_set_strategy(account, strategy_id)
+    }
+
+    fn set_autonomy(&self, enabled: bool) -> Result<(), String> {
+        self.run_set_autonomy(enabled)
     }
 }
 

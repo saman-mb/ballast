@@ -247,8 +247,8 @@ fn health_status_and_theme_resolve_without_panicking() {
     let truecolor = Theme::from_depth(ColorDepth::TrueColor);
     assert_eq!(
         truecolor.color(Tone::Accent),
-        ratatui::style::Color::Rgb(96, 165, 230)
+        ratatui::style::Color::Rgb(201, 164, 92)
     );
     let ansi = Theme::from_depth(ColorDepth::Ansi256);
-    assert_eq!(ansi.color(Tone::Ok), ratatui::style::Color::Indexed(78));
+    assert_eq!(ansi.color(Tone::Ok), ratatui::style::Color::Indexed(72));
 }

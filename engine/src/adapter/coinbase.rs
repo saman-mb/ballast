@@ -36,6 +36,7 @@ struct PendingCandle {
 pub struct CoinbaseAdapter {
     last_candle_fetch: Option<Instant>,
     pending_candles: Mutex<HashMap<String, PendingCandle>>,
+    wire_sequence: Mutex<Option<u64>>,
 }
 
 impl Clone for CoinbaseAdapter {
@@ -43,6 +44,7 @@ impl Clone for CoinbaseAdapter {
         Self {
             last_candle_fetch: self.last_candle_fetch,
             pending_candles: Mutex::new(HashMap::new()),
+            wire_sequence: Mutex::new(None),
         }
     }
 }
@@ -53,6 +55,7 @@ impl CoinbaseAdapter {
         Self {
             last_candle_fetch: None,
             pending_candles: Mutex::new(HashMap::new()),
+            wire_sequence: Mutex::new(None),
         }
     }
 
@@ -125,6 +128,7 @@ fn parse_dec(raw: &str) -> Result<Decimal, AdapterError> {
 #[derive(Debug, Deserialize)]
 struct CoinbaseWsMsg {
     channel: Option<String>,
+    sequence_num: Option<u64>,
     timestamp: Option<String>,
     events: Option<Vec<serde_json::Value>>,
 }
@@ -190,6 +194,14 @@ impl MarketDataAdapter for CoinbaseAdapter {
             .collect())
     }
 
+    fn reset_session(&self) {
+        self.pending_candles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        *self.wire_sequence.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     fn parse_ws_message(&self, raw: &str) -> Result<Vec<MarketEvent>, AdapterError> {
         let msg: CoinbaseWsMsg = serde_json::from_str(raw)
             .map_err(|e| AdapterError::Transient(format!("invalid coinbase json: {e}")))?;
@@ -203,6 +215,17 @@ impl MarketDataAdapter for CoinbaseAdapter {
             .transpose()?
             .unwrap_or_else(Utc::now);
 
+        // The public endpoint increments sequence_num across the whole socket,
+        // including subscription acknowledgements, trades and heartbeats.
+        {
+            let mut previous = self.wire_sequence.lock().unwrap_or_else(|e| e.into_inner());
+            if previous
+                .is_some_and(|n| n.checked_add(1) != msg.sequence_num || msg.sequence_num.is_none())
+            {
+                return Err(AdapterError::Desync("Coinbase stream sequence gap".into()));
+            }
+            *previous = msg.sequence_num;
+        }
         if channel == "heartbeats" {
             return Ok(vec![MarketEvent::Heartbeat { timestamp: ts }]);
         }
@@ -237,6 +260,9 @@ impl MarketDataAdapter for CoinbaseAdapter {
                     }
                 }
                 "market_trades" => {
+                    if ev["type"].as_str() == Some("snapshot") {
+                        continue;
+                    }
                     if let Some(trades) = ev["trades"].as_array() {
                         for tr in trades {
                             let sym = self.from_native_symbol(
@@ -246,7 +272,16 @@ impl MarketDataAdapter for CoinbaseAdapter {
                             let quantity = parse_dec(tr["size"].as_str().unwrap_or("0"))?;
                             let tr_ts =
                                 tr["time"].as_str().map(parse_ts).transpose()?.unwrap_or(ts);
-                            let is_buyer_maker = tr["side"].as_str() == Some("SELL");
+                            // Advanced Trade reports the resting order's side.
+                            let is_buyer_maker = match tr["side"].as_str() {
+                                Some("BUY") => true,
+                                Some("SELL") => false,
+                                _ => {
+                                    return Err(AdapterError::Transient(
+                                        "unknown Coinbase maker side".to_owned(),
+                                    ))
+                                }
+                            };
                             out.push(MarketEvent::Trade {
                                 symbol: sym,
                                 timestamp: tr_ts,
@@ -268,10 +303,14 @@ impl MarketDataAdapter for CoinbaseAdapter {
                                 price: parse_dec(u["price_level"].as_str().unwrap_or("0"))?,
                                 quantity: parse_dec(u["new_quantity"].as_str().unwrap_or("0"))?,
                             };
-                            if u["side"].as_str() == Some("bid") {
-                                bids.push(lvl);
-                            } else {
-                                asks.push(lvl);
+                            match u["side"].as_str() {
+                                Some("bid") => bids.push(lvl),
+                                Some("offer" | "ask") => asks.push(lvl),
+                                _ => {
+                                    return Err(AdapterError::Desync(
+                                        "unknown Coinbase level2 side".to_owned(),
+                                    ))
+                                }
                             }
                         }
                     }
@@ -314,6 +353,9 @@ impl MarketDataAdapter for CoinbaseAdapter {
                                 volume: parse_dec(c["volume"].as_str().unwrap_or("0"))?,
                             };
                             if let Some(prev) = pending.get(sym.as_str()) {
+                                if open_time < prev.open_time {
+                                    continue;
+                                }
                                 if open_time > prev.open_time {
                                     out.push(MarketEvent::Candle {
                                         symbol: sym.clone(),

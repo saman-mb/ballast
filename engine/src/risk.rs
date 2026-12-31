@@ -29,6 +29,15 @@ impl RiskLimits {
         }
     }
 
+    /// Inventory and working bids for the same base asset share a position cap.
+    pub(crate) fn permits_base(&self, existing: i64, proposed: i64) -> bool {
+        existing >= 0
+            && proposed > 0
+            && existing
+                .checked_add(proposed)
+                .is_some_and(|next| next <= self.max_position_notional_gbp_pence)
+    }
+
     /// Micro-capital canary profile: £50 position, £100 gross exposure, 1%
     /// daily drawdown. Every ceiling is strictly tighter than
     /// [`RiskLimits::scaffold_defaults`]; paper mode keeps the scaffold
@@ -220,6 +229,18 @@ impl SharedOrderBudget {
                 st.last_order_minute = -1;
             }
         }
+    }
+
+    pub fn restore_minute(&self, day: chrono::NaiveDate, minute: i64, count: u32) {
+        let mut st = self.lock_state();
+        if st.utc_date != Some(day) || minute < st.last_order_minute {
+            return;
+        }
+        if minute != st.last_order_minute {
+            st.orders_this_minute = 0;
+        }
+        st.last_order_minute = minute;
+        st.orders_this_minute = st.orders_this_minute.max(count);
     }
 
     #[must_use]
@@ -428,7 +449,11 @@ impl RiskManager {
         audit: &mut crate::audit::MemoryAuditLog,
         now_utc: &str,
     ) -> Result<(), &'static str> {
-        if expected_move_bps * 10 < self.controls.cost_gate_multiplier_tenths * round_trip_cost_bps
+        if expected_move_bps <= 0
+            || round_trip_cost_bps < 0
+            || i128::from(expected_move_bps) * 10
+                < i128::from(self.controls.cost_gate_multiplier_tenths)
+                    * i128::from(round_trip_cost_bps)
         {
             audit.append(crate::audit::AuditEvent::RiskRejection {
                 signal_id: signal_id.to_owned(),
@@ -456,6 +481,9 @@ impl RiskManager {
         if let Some(budget) = self.shared_order_budget.clone() {
             let mut st = budget.lock_state();
             SharedOrderBudget::roll_to_date(&mut st, self.current_utc_date);
+            if unix_minute < st.last_order_minute {
+                return Err("out-of-order entry");
+            }
             if unix_minute != st.last_order_minute {
                 st.last_order_minute = unix_minute;
                 st.orders_this_minute = 0;
@@ -478,6 +506,9 @@ impl RiskManager {
             self.orders_today = st.orders_today;
             self.last_order_minute = st.last_order_minute;
             return Ok(());
+        }
+        if unix_minute < self.last_order_minute {
+            return Err("out-of-order entry");
         }
         if unix_minute != self.last_order_minute {
             self.last_order_minute = unix_minute;
@@ -558,4 +589,10 @@ impl RiskManager {
             }
         }
     }
+}
+
+/// Size against the larger of volatility and the distance to the hard stop.
+/// A stop can slip, so this budget is an estimate.
+pub fn entry_budget(equity: rust_decimal::Decimal) -> rust_decimal::Decimal {
+    equity * rust_decimal::Decimal::new(1, 2)
 }

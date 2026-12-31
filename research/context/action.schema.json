@@ -1,0 +1,6 @@
+{
+  "type": "object",
+  "properties": {"action": {"enum": ["neutral", "defensive", "constructive"]}},
+  "required": ["action"],
+  "additionalProperties": false
+}

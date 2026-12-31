@@ -1,81 +1,23 @@
 # Architecture
 
-ballast is two loops on one Mac.
+The Rust daemon owns market state, strategy execution, the paper broker, risk checks and the SQLite ledger. The default command displays scaffold status. The `run` command uses public data and simulated fills. Live routing is disabled.
 
-The fast loop is `engine/`, a Rust process that will run under launchd. It owns risk limits, the kill switch, broker calls, and the audit log. The slow loop is `agent/`, an optional in-repo OpenAI-compatible client or spool producer that emits a JSON signal. The engine treats that JSON as untrusted input.
+## From market data to a paper fill
 
-```mermaid
-flowchart TD
-  operator[Operator]
-  strategy[In-repo strategy]
-  api[OpenAI-compatible API / spool]
-  spool[Signal JSON]
-  engine[ballast-engine]
-  validate[validate_signal]
-  risk[assess]
-  kill[Kill switch]
-  broker[Broker trait]
-  paper[PaperBroker stub]
-  audit[In-memory audit log]
-  db[(SQLite schema)]
-  kraken[Kraken later]
-  coinbase[Coinbase Advanced later]
+1. Venue adapters normalize public frames. Transport validates book continuity and reconnects after loss. `session.rs` maintains per-symbol quotes, indicator history by interval, and gap-aware bars shared with replay. Hourly rollups need a complete run of five-minute closes. Kraken can seed history from REST. Warmup cannot submit orders.
+2. Built-in strategies propose entries and manage their own exits. The engine checks signal validity, allowlist, fee-adjusted opportunity, switches, rate budgets and exposure. Only explicitly configured FX converts non-GBP quotes. The configured rates are fixed simulation inputs.
+3. Each two-slot portfolio shares order budgets, gross exposure and a position limit across quotes of the same base asset. Existing positions and working bids count. Slots draw from one print allowance and book depth in deterministic slot order. Experiments receive independent copies of liquidity so they cannot affect controls.
+4. The simulator models latency, queue ahead, side, available volume, venue rounding, partial fills and slippage. Bids expire after five minutes. Feed loss and strategy changes cancel entries. Inventory stays with the original strategy until flat. An engaged switch blocks entries and requests risk-reducing exits. Check `open_positions` on `/health` for residual inventory.
+5. A single daemon lease protects the database. Account-scoped IDs, orders, fills, strategy state, stops, risk counters and marks are checkpointed. A failed ledger write aborts processing so recovery starts from committed state. SQLite v8 preserves incomplete historical rows as legacy. Recovery requires subscriptions and FX for held or working instruments.
 
-  operator --> engine
-  strategy --> spool
-  api --> spool
-  spool --> validate
-  engine --> kill
-  validate --> risk
-  risk --> kill
-  kill --> broker
-  broker --> paper
-  broker -.-> kraken
-  broker -.-> coinbase
-  validate --> audit
-  risk --> audit
-  kill --> audit
-  broker --> audit
-  audit -.-> db
-```
+## Controls and experiments
 
-## Data flow
+`strategy_a` and `strategy_b` are the operator's controls. The TUI aggregates those balances by default. The optional meta-filter runs on its own shadow pair. The agent cannot change either control or place an order. The external signal spool uses `schemas/signal.schema.json`. The internal [context classifier](context-pilot.md) has a separate, three-action contract.
 
-1. The agent writes one document per idea. The document matches `schemas/signal.schema.json`. The sample is `agent/examples/signal.example.json`.
-2. The engine parses that document in a later phase. Today the Rust `Signal` type is the decision subset: id, canonical symbol, side, and venue. Rationale is not part of the Rust type, so it cannot move a guardrail.
-3. `validate_signal` checks the kill switch, the symbol shape, the paper venue, and the allowlist, in that order.
-4. `assess` compares the order notional, gross exposure, and daily drawdown with `RiskLimits::scaffold_defaults`.
-5. Only a signal that passes both checks is eligible for `Broker::submit`. In this scaffold `PaperBroker::submit` returns `BrokerError::NotImplemented`, so the path ends there.
-6. Audit events use the variants in `engine/src/audit.rs` and the documents in `schemas/audit-event.schema.json`. Persistence will be the tables in `db/schema.sql`. The memory log is what exists now.
+An opt-in paper comparison adds regime, then news, then macro, then local model context. These experiments have separate capital and risk state. Missing inputs can leave a prior layer in effect. Model failure or expiry pauses its experiment. The daemon records the effective source for each decision. Manual reassignment pauses steering, and the operator preference survives restarts.
 
-Amounts in the risk path are integer pence. Wire documents use decimal strings.
+`weekly-report` compares matched Monday–Sunday UTC weeks after fees, simulated execution costs and recorded API costs. The report tracks each slot's participation, excludes incomplete and legacy periods from comparisons, and reports layer-to-layer differences as well as differences against controls. Combined drawdown uses synchronized day-end marks. It can miss intraday losses. Daily P&L reconciles to the change in marked equity. Fees and execution slippage already in that change are not deducted twice.
 
-## Kill switch
+## Limits
 
-Current behavior:
-
-- `KillSwitch::engaged_by_default` is the process start state. `run_scaffold` reports that state.
-- `validate_signal` returns `KillSwitchEngaged` while the switch is on, including for an allowlisted paper symbol.
-- `clear` and `engage` require a non-empty reason. The reason is stored trimmed.
-- Clearing the switch does not enable `submit`.
-
-Intended behavior once the paper engine exists:
-
-- A daily drawdown at or beyond `max_daily_drawdown_bps` engages the switch and appends a kill-switch audit event.
-- An unreadable risk file or a broker error streak engages the switch.
-- An operator clear is an explicit, logged action, and it is paper-only until a reviewed live phase.
-
-The launchd template keeps `RunAtLoad` false and sets `KeepAlive` true for the 24/7 `run` subcommand. `ops/launchd/install.sh` does not copy the plist or call `launchctl`.
-
-## Strategy and the optional model API
-
-Both sources produce the same schema.
-
-- `strategy` is the deterministic in-repo strategy layer. It does not receive broker keys.
-- `agent/api/` is the optional OpenAI-compatible client (local or hosted). A model credential, when needed, lives in the macOS Keychain under the `ballast` service, separate from any broker item. The client writes the same JSON and returns.
-
-The engine does not read model credentials into the broker path. Signal source is a label on the document (`strategy` or `api`), which the audit log keeps.
-
-## Phase 1 implemented surface
-
-The engine includes public market-data adapters (Kraken, Coinbase Advanced, Binance vision), the `PaperFillBroker` simulator, SQLite v2 `PaperLedger` with restart recovery, `RiskManager` v2, Strategy A & B, deterministic replay/walk-forward backtest, and the 24/7 supervised paper daemon. Live mode remains refused (`ConfigError::LiveModeDisabled`).
+Daemon and replay share market data, strategy, portfolio sizing and simulator code. The single-strategy replay uses event time. It cannot reproduce network latency, asynchronous model decisions or competition between accounts without recorded inputs. The [Kraken study](market-study.md) measures candle opportunities only. The [synthetic replay](backtest-multi-year.md) exercises the execution lifecycle. Neither supplies a live-performance estimate.

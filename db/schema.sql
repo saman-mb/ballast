@@ -1,9 +1,9 @@
--- Ballast audit & paper trading ledger (SQLite schema v7).
+-- Ballast audit & paper trading ledger (SQLite schema v8).
 -- The engine opens and migrates this database. Decimal amounts are TEXT so
 -- the log does not store binary floating point. Timestamps are UTC ISO-8601.
 
 PRAGMA foreign_keys = ON;
-PRAGMA user_version = 7;
+PRAGMA user_version = 8;
 
 CREATE TABLE signals (
   signal_id TEXT PRIMARY KEY,
@@ -27,6 +27,7 @@ CREATE TABLE risk_rejections (
   rejected_at_utc TEXT NOT NULL,
   code TEXT NOT NULL,
   detail TEXT NOT NULL,
+  account_id TEXT,
   FOREIGN KEY (signal_id) REFERENCES signals (signal_id)
 );
 
@@ -63,6 +64,8 @@ CREATE TABLE fills (
   gbp_value TEXT NOT NULL,
   gbp_fx_rate TEXT NOT NULL,
   gbp_fx_source TEXT NOT NULL,
+  slippage_gbp TEXT,
+  is_maker INTEGER,
   FOREIGN KEY (order_id) REFERENCES orders (order_id)
 );
 
@@ -166,6 +169,7 @@ CREATE TABLE daily_stats (
   halt_count INTEGER NOT NULL,
   profit_lock_count INTEGER NOT NULL,
   regime_seconds_json TEXT NOT NULL,
+  accounting_json TEXT,
   PRIMARY KEY (utc_date, account_id)
 );
 

@@ -8,7 +8,7 @@
 //! still refused end-to-end while `enforce_scaffold_mode` rejects live mode.
 
 use crate::config::{enforce_scaffold_mode, TradingMode};
-use crate::drift::{summarize_drift_samples, DriftSummary, DriftThresholds};
+use crate::drift::{summarize_with_thresholds, DriftSummary, DriftThresholds};
 use crate::kill_switch::KillSwitch;
 use crate::ledger::PaperLedger;
 use crate::live::{
@@ -270,23 +270,25 @@ pub fn evaluate_canary_go_no_go(input: &CanaryInput<'_>) -> CanaryOutcome {
         }),
         Some(ledger) => match ledger.load_drift_samples(venue.as_str(), None) {
             Err(_) => failures.push(CanaryFailure::DriftLedgerUnreadable),
-            Ok(rows) => match summarize_drift_samples(venue, None, &rows) {
-                Err(_) => failures.push(CanaryFailure::DriftLedgerUnreadable),
-                Ok(summary) => {
-                    if summary.pair_count < input.drift_thresholds.min_pairs_for_go {
-                        failures.push(CanaryFailure::DriftInsufficientSamples {
-                            observed: summary.pair_count,
-                            required: input.drift_thresholds.min_pairs_for_go,
-                        });
+            Ok(rows) => {
+                match summarize_with_thresholds(venue, None, &rows, Some(input.drift_thresholds)) {
+                    Err(_) => failures.push(CanaryFailure::DriftLedgerUnreadable),
+                    Ok(summary) => {
+                        if summary.pair_count < input.drift_thresholds.min_pairs_for_go {
+                            failures.push(CanaryFailure::DriftInsufficientSamples {
+                                observed: summary.pair_count,
+                                required: input.drift_thresholds.min_pairs_for_go,
+                            });
+                        }
+                        if summary.breach_count > 0 {
+                            failures.push(CanaryFailure::DriftThresholdBreached {
+                                breached_samples: summary.breach_count,
+                            });
+                        }
+                        drift_summary = Some(summary);
                     }
-                    if summary.breach_count > 0 {
-                        failures.push(CanaryFailure::DriftThresholdBreached {
-                            breached_samples: summary.breach_count,
-                        });
-                    }
-                    drift_summary = Some(summary);
                 }
-            },
+            }
         },
     }
 

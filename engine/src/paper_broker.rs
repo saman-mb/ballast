@@ -7,13 +7,15 @@
 //! [`InstrumentMeta`], enforces `cost_min` and `TimeInForce`, and maintains long-only
 //! spot inventory.
 
+use crate::adapter::integrity::{update_book, OrderBookState};
 use crate::audit::FillEconomics;
 use crate::broker::{
     Broker, BrokerError, CancelAck, OpenOrder, OrderAck, OrderRequest, OrderStatus, OrderType,
     TimeInForce,
 };
-use crate::domain::{BookLevel, InstrumentMeta, MarketEvent, Symbol, UtcTimestamp};
+use crate::domain::{BookLevel, FeedStatus, InstrumentMeta, MarketEvent, Symbol, UtcTimestamp};
 use crate::fx::GbpFxRates;
+use crate::risk::DailyControlsConfig;
 use crate::signal::Side;
 use chrono::{DateTime, Duration, Utc};
 use rust_decimal::prelude::ToPrimitive;
@@ -116,6 +118,9 @@ pub struct PaperFill {
     pub quantity: Decimal,
     pub price: Decimal,
     pub fee_amount: Decimal,
+    /// Cost of execution beyond the displayed volume-weighted price.
+    #[serde(default)]
+    pub slippage_gbp: Decimal,
     pub fee_asset: String,
     pub is_maker: bool,
     pub filled_at_utc: UtcTimestamp,
@@ -149,12 +154,6 @@ pub struct CancelledOrder {
 }
 
 #[derive(Debug, Clone)]
-struct OrderBookState {
-    bids: Vec<BookLevel>,
-    asks: Vec<BookLevel>,
-}
-
-#[derive(Debug, Clone)]
 struct PaperOrderState {
     broker_order_id: String,
     req: OrderRequest,
@@ -162,7 +161,7 @@ struct PaperOrderState {
     filled_qty: Decimal,
     /// Book quantity resting ahead of this order at submission time. A trade
     /// must consume it before any of it can reach this order.
-    queue_ahead: Decimal,
+    queue_ahead: Option<Decimal>,
     status: OrderStatus,
     created_at: UtcTimestamp,
     eligible_at: UtcTimestamp,
@@ -176,15 +175,15 @@ struct SimInner {
     slippage_model: SlippageModel,
     latency: Duration,
     max_fill_fraction_of_trade: Decimal,
-    /// Fallback GBP-per-quote-unit rate for non-GBP symbols without a
-    /// per-symbol entry in `fx_rates`.
-    gbp_fx_rate: Decimal,
+    /// Optional explicit USD rate for single-currency simulations.
+    usd_rate: Option<Decimal>,
     fx_rates: GbpFxRates,
     quote_cash: Decimal,
     inventory: HashMap<String, Decimal>,
     instruments: HashMap<String, InstrumentMeta>,
     books: HashMap<String, OrderBookState>,
     last_prices: HashMap<String, Decimal>,
+    last_trades: HashMap<Symbol, MarketEvent>,
     /// EWMA of absolute print-to-print returns in bps, per symbol.
     realized_vol_bps: HashMap<String, Decimal>,
     orders: BTreeMap<String, PaperOrderState>,
@@ -192,6 +191,14 @@ struct SimInner {
     fills: Vec<PaperFill>,
     cancelled_orders: Vec<CancelledOrder>,
     next_seq: u64,
+}
+
+impl SimInner {
+    fn rate(&self, symbol: &Symbol) -> Option<Decimal> {
+        self.fx_rates
+            .rate(symbol)
+            .or_else(|| self.usd_rate.filter(|_| symbol.quote() == "USD"))
+    }
 }
 
 /// Thread-safe realistic paper broker implementing [`Broker`].
@@ -225,13 +232,14 @@ impl PaperFillBroker {
                 slippage_model: SlippageModel::default(),
                 latency: Duration::milliseconds(50),
                 max_fill_fraction_of_trade: Decimal::new(5, 1), // 0.5
-                gbp_fx_rate: Decimal::ONE,
+                usd_rate: None,
                 fx_rates: GbpFxRates::new(),
                 quote_cash: starting_quote_cash,
                 inventory: HashMap::new(),
                 instruments: HashMap::new(),
                 books: HashMap::new(),
                 last_prices: HashMap::new(),
+                last_trades: HashMap::new(),
                 realized_vol_bps: HashMap::new(),
                 orders: BTreeMap::new(),
                 client_id_index: HashMap::new(),
@@ -246,6 +254,23 @@ impl PaperFillBroker {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The daemon persists settled activity in SQLite. Replay retains the full fill history.
+    pub(crate) fn release_settled(&self) {
+        let mut st = self.lock_inner();
+        st.fills.clear();
+        if st.orders.len() > 1024 {
+            st.orders.retain(|_, o| {
+                matches!(o.status, OrderStatus::Open | OrderStatus::PartiallyFilled)
+            });
+            let SimInner {
+                orders,
+                client_id_index,
+                ..
+            } = &mut *st;
+            client_id_index.retain(|_, id| orders.contains_key(id));
+        }
+    }
+
     pub fn set_latency_ms(&self, ms: i64) {
         self.lock_inner().latency = Duration::milliseconds(ms.max(0));
     }
@@ -255,17 +280,16 @@ impl PaperFillBroker {
         self.lock_inner().slippage_model = model;
     }
 
+    /// Explicit GBP per USD for paper fixtures. Never apply it to other currencies.
     pub fn set_gbp_fx_rate(&self, rate: Decimal) {
-        self.lock_inner().gbp_fx_rate = if rate > Decimal::ZERO {
-            rate
-        } else {
-            Decimal::ONE
-        };
+        self.lock_inner().usd_rate = (rate > Decimal::ZERO).then_some(rate);
     }
 
     /// Configure per-symbol GBP-per-quote-unit rates (GBP-quoted symbols stay 1:1).
     pub fn set_gbp_fx_rates(&self, rates: GbpFxRates) {
-        self.lock_inner().fx_rates = rates;
+        let mut st = self.lock_inner();
+        st.fx_rates = rates;
+        st.usd_rate = None;
     }
 
     /// Count open/partially-filled orders older than `max_age` at `now_utc`.
@@ -279,6 +303,24 @@ impl PaperFillBroker {
                     && now_utc - o.created_at >= max_age
             })
             .count()
+    }
+
+    /// Expire only aged buys. A fresh bid or protective sell survives another order timing out.
+    pub fn expire_entries(&self, now: UtcTimestamp) {
+        let mut st = self.lock_inner();
+        let expired: Vec<_> = st
+            .orders
+            .iter()
+            .filter(|(_, o)| {
+                o.req.side == Side::Buy
+                    && matches!(o.status, OrderStatus::Open | OrderStatus::PartiallyFilled)
+                    && now - o.created_at >= Duration::minutes(5)
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for oid in expired {
+            mark_cancelled(&mut st, &oid);
+        }
     }
 
     pub fn register_instrument(&self, meta: InstrumentMeta) {
@@ -298,6 +340,11 @@ impl PaperFillBroker {
         let mut st = self.lock_inner();
         st.quote_cash = quote_cash;
         st.inventory = positions;
+        st.books.clear();
+        st.last_prices.clear();
+        st.last_trades.clear();
+        st.realized_vol_bps.clear();
+        st.fills.clear();
         st.orders.clear();
         st.client_id_index.clear();
         st.cancelled_orders.clear();
@@ -323,14 +370,22 @@ impl PaperFillBroker {
                     req,
                     qty: o.quantity,
                     filled_qty: o.filled_quantity,
-                    // Rehydrated orders rejoin at the back of whatever book is
-                    // currently loaded; the live book is not persisted.
-                    queue_ahead: Decimal::ZERO,
+                    // Queue state is unknown until the next book snapshot.
+                    queue_ahead: None,
                     status: o.status,
                     created_at: o.created_at_utc,
                     eligible_at: o.created_at_utc + latency,
                 },
             );
+        }
+        let exiting: Vec<_> = st
+            .orders
+            .values()
+            .filter(|o| o.req.side == Side::Sell)
+            .map(|o| o.req.symbol.clone())
+            .collect();
+        for symbol in exiting {
+            cancel_entries(&mut st, Some(&symbol));
         }
         st.next_seq = next_seq.max(1);
     }
@@ -361,68 +416,96 @@ impl PaperFillBroker {
         std::mem::take(&mut st.cancelled_orders)
     }
 
+    /// Cancel working entries on pause or before flattening. Drain the
+    /// resulting cancellations into the ledger and strategy callbacks.
+    pub fn cancel_entries(&self, symbol: Option<&str>) {
+        cancel_entries(&mut self.lock_inner(), symbol);
+    }
+
+    /// Discard all executable depth and queued entries on transport loss.
+    pub fn invalidate_market(&self) {
+        let mut st = self.lock_inner();
+        st.books.clear();
+        st.last_prices.clear();
+        cancel_entries(&mut st, None);
+    }
+
     /// Feed a normalized [`MarketEvent`] into the simulator.
     pub fn on_market_event(&self, event: &MarketEvent) -> Vec<PaperFill> {
+        self.receive(event, &mut Decimal::default())
+    }
+
+    /// Allocate liquidity once across both slots, with deterministic slot priority.
+    pub(crate) fn on_portfolio_event(
+        &self,
+        event: &MarketEvent,
+        peer: &Self,
+        used: &mut Decimal,
+    ) -> Vec<PaperFill> {
+        let fills = self.receive(event, used);
+        for fill in fills.iter().filter(|f| !f.is_maker) {
+            if let Some(book) = peer.lock_inner().books.get_mut(&fill.symbol) {
+                consume_depth(book, fill.side, fill.quantity);
+            }
+        }
+        fills
+    }
+
+    fn receive(&self, event: &MarketEvent, used: &mut Decimal) -> Vec<PaperFill> {
         let mut st = self.lock_inner();
         let mut new_fills = Vec::new();
 
         match event {
-            MarketEvent::BookSnapshot {
-                symbol, bids, asks, ..
-            } => {
-                let mut b = bids.clone();
-                b.sort_by_key(|x| std::cmp::Reverse(x.price));
-                let mut a = asks.clone();
-                a.sort_by_key(|x| x.price);
-                if let Some(top) = b.first() {
-                    st.last_prices.insert(symbol.as_str().to_owned(), top.price);
+            MarketEvent::BookSnapshot { symbol, .. } | MarketEvent::BookDelta { symbol, .. } => {
+                let sym = symbol.as_str();
+                if update_book(&mut st.books, event).is_err() {
+                    st.last_prices.remove(sym);
+                    cancel_entries(&mut st, Some(sym));
+                } else if matches!(event, MarketEvent::BookSnapshot { .. }) {
+                    let SimInner { books, orders, .. } = &mut *st;
+                    let book = &books[sym];
+                    for order in orders
+                        .values_mut()
+                        .filter(|o| o.req.symbol == sym && o.req.order_type == OrderType::Limit)
+                    {
+                        order.queue_ahead = Some(resting_ahead(book, &order.req));
+                    }
                 }
-                st.books.insert(
-                    symbol.as_str().to_owned(),
-                    OrderBookState { bids: b, asks: a },
-                );
             }
-            MarketEvent::BookDelta {
-                symbol, bids, asks, ..
-            } => {
-                if let Some(book) = st.books.get_mut(symbol.as_str()) {
-                    apply_levels(&mut book.bids, bids, true);
-                    apply_levels(&mut book.asks, asks, false);
-                }
+            MarketEvent::Status { status, .. } if *status != FeedStatus::Connected => {
+                drop(st);
+                self.invalidate_market();
             }
             MarketEvent::Trade {
                 symbol,
                 timestamp,
                 price,
                 quantity,
-                ..
-            } => {
+                is_buyer_maker,
+            } if *price > Decimal::ZERO && *quantity > Decimal::ZERO => {
+                // A repeated frame must not replenish a partially used print.
+                if st.last_trades.get(symbol).is_some_and(|prior| {
+                    prior == event || matches!(prior, MarketEvent::Trade {timestamp: last, ..} if last > timestamp)
+                }) {
+                    return new_fills;
+                }
+                st.last_trades.insert(symbol.clone(), event.clone());
                 observe_price(&mut st, symbol.as_str(), *price);
-                let order_ids: Vec<String> = st.orders.keys().cloned().collect();
-                for oid in order_ids {
-                    let is_market = st
-                        .orders
-                        .get(&oid)
-                        .is_some_and(|o| o.req.order_type == OrderType::Market);
-                    let fill = if is_market {
-                        try_fill_market_from_book(
-                            &mut st,
-                            &oid,
-                            symbol.as_str(),
-                            *timestamp,
-                            Some((*price, *price, *quantity)),
-                        )
+                let maker = if *is_buyer_maker {
+                    Side::Buy
+                } else {
+                    Side::Sell
+                };
+                for oid in eligible_orders(&st, symbol, *timestamp, Some(maker)) {
+                    let fill = if st.orders[&oid].req.order_type == OrderType::Market {
+                        try_fill_market_from_book(&mut st, &oid, symbol.as_str(), *timestamp)
                     } else {
-                        try_fill_limit_on_trade(
-                            &mut st,
-                            &oid,
-                            symbol.as_str(),
-                            *timestamp,
-                            *price,
-                            *quantity,
-                        )
+                        try_fill_limit_on_trade(&mut st, &oid, *timestamp, *price, *quantity, *used)
                     };
                     if let Some(f) = fill {
+                        if f.is_maker {
+                            *used += f.quantity;
+                        }
                         new_fills.push(f);
                     }
                 }
@@ -430,27 +513,16 @@ impl PaperFillBroker {
             MarketEvent::Tick {
                 symbol,
                 timestamp,
+                last,
                 bid,
                 ask,
-                last,
-            } => {
+            } if *last > Decimal::ZERO && *bid > Decimal::ZERO && ask > bid => {
                 observe_price(&mut st, symbol.as_str(), *last);
-                let order_ids: Vec<String> = st.orders.keys().cloned().collect();
-                for oid in order_ids {
-                    let is_market = st
-                        .orders
-                        .get(&oid)
-                        .is_some_and(|o| o.req.order_type == OrderType::Market);
-                    if is_market {
-                        if let Some(fill) = try_fill_market_from_book(
-                            &mut st,
-                            &oid,
-                            symbol.as_str(),
-                            *timestamp,
-                            Some((*bid, *ask, Decimal::MAX)),
-                        ) {
-                            new_fills.push(fill);
-                        }
+                for oid in eligible_orders(&st, symbol, *timestamp, None) {
+                    if let Some(fill) =
+                        try_fill_market_from_book(&mut st, &oid, symbol.as_str(), *timestamp)
+                    {
+                        new_fills.push(fill);
                     }
                 }
             }
@@ -467,6 +539,43 @@ impl PaperFillBroker {
 
         new_fills
     }
+}
+
+/// One price-time queue per print. The numeric sequence breaks ties when
+/// multiple orders share a timestamp (lexical IDs would put 10 before 2).
+fn eligible_orders(
+    st: &SimInner,
+    symbol: &Symbol,
+    ts: UtcTimestamp,
+    maker: Option<Side>,
+) -> Vec<String> {
+    let mut orders: Vec<_> = st
+        .orders
+        .values()
+        .filter(|o| {
+            o.req.symbol == symbol.as_str()
+                && matches!(o.status, OrderStatus::Open | OrderStatus::PartiallyFilled)
+                && ts > o.created_at
+                && ts >= o.eligible_at
+                && (o.req.order_type == OrderType::Market || Some(o.req.side) == maker)
+        })
+        .collect();
+    orders.sort_by_key(|o| {
+        let price = o
+            .req
+            .limit_price
+            .map(|p| if o.req.side == Side::Buy { -p } else { p });
+        let sequence = o
+            .broker_order_id
+            .rsplit('-')
+            .next()
+            .and_then(|n| n.parse::<u64>().ok());
+        (price, o.created_at, sequence)
+    });
+    orders
+        .into_iter()
+        .map(|o| o.broker_order_id.clone())
+        .collect()
 }
 
 /// Record a print for realized-volatility estimation, then store it as the
@@ -560,109 +669,112 @@ fn mark_cancelled(st: &mut SimInner, oid: &str) {
     }
 }
 
-fn apply_levels(side: &mut Vec<BookLevel>, deltas: &[BookLevel], desc: bool) {
-    for d in deltas {
-        side.retain(|l| l.price != d.price);
-        if d.quantity > Decimal::ZERO {
-            side.push(d.clone());
-        }
-    }
-    if desc {
-        side.sort_by_key(|x| std::cmp::Reverse(x.price));
-    } else {
-        side.sort_by_key(|x| x.price);
+fn cancel_entries(st: &mut SimInner, symbol: Option<&str>) {
+    let ids: Vec<_> = st
+        .orders
+        .iter()
+        .filter(|(_, o)| {
+            o.req.side == Side::Buy
+                && symbol.is_none_or(|sym| o.req.symbol == sym)
+                && matches!(o.status, OrderStatus::Open | OrderStatus::PartiallyFilled)
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in ids {
+        mark_cancelled(st, &id);
     }
 }
 
-/// Fill a market order by walking L2 depth (never falling back to full-size
-/// optimistic top-of-book when depth is insufficient).
+fn fresh_book(book: &OrderBookState, at: UtcTimestamp) -> bool {
+    let age = at - book.timestamp;
+    age >= Duration::zero()
+        && age.num_seconds() < DailyControlsConfig::default().stale_feed_halt_seconds
+}
+
+/// Walk only displayed depth. A failed order must not consume liquidity.
 fn try_fill_market_from_book(
     st: &mut SimInner,
     oid: &str,
     sym: &str,
     ts: UtcTimestamp,
-    fallback_quote: Option<(Decimal, Decimal, Decimal)>,
 ) -> Option<PaperFill> {
     let ord = st.orders.get(oid)?.clone();
-    if ord.req.symbol != sym
-        || !matches!(ord.status, OrderStatus::Open | OrderStatus::PartiallyFilled)
-        || ts <= ord.created_at
-        || ts < ord.eligible_at
-    {
-        return None;
-    }
     let rem = ord.qty - ord.filled_qty;
-    if rem <= Decimal::ZERO {
+    let Some(book) = st.books.get(sym).filter(|b| fresh_book(b, ts)) else {
+        if ord.req.time_in_force != TimeInForce::Gtc {
+            mark_cancelled(st, oid);
+        }
         return None;
-    }
-
-    let (walked_qty, raw_price, top_depth) = if let Some(book) = st.books.get(sym) {
-        let levels = match ord.req.side {
-            Side::Buy => &book.asks,
-            Side::Sell => &book.bids,
-        };
-        let top_depth = levels.first().map_or(Decimal::ZERO, |level| level.quantity);
-        let (walked, price) = walk_book_partial_vwap(levels, rem);
-        (walked, price, top_depth)
-    } else if let Some((bid, ask, max_qty)) = fallback_quote {
-        let px = match ord.req.side {
-            Side::Buy => ask,
-            Side::Sell => bid,
-        };
-        (rem.min(max_qty), Some(px), max_qty)
-    } else {
-        (Decimal::ZERO, None, Decimal::ZERO)
     };
-
-    if walked_qty < rem && ord.req.time_in_force == TimeInForce::Fok {
-        mark_cancelled(st, oid);
-        return None;
-    }
-
-    if walked_qty <= Decimal::ZERO {
-        if ord.req.time_in_force == TimeInForce::Ioc {
+    let levels = match ord.req.side {
+        Side::Buy => &book.asks,
+        Side::Sell => &book.bids,
+    };
+    let top_depth = levels.first().map_or(Decimal::ZERO, |level| level.quantity);
+    let (walked_qty, base_px) = walk_book_partial_vwap(levels, rem);
+    if walked_qty <= Decimal::ZERO
+        || (walked_qty < rem && ord.req.time_in_force == TimeInForce::Fok)
+    {
+        if ord.req.time_in_force != TimeInForce::Gtc {
             mark_cancelled(st, oid);
         }
         return None;
     }
 
-    let base_px = raw_price?;
-    let slip_bps = market_slippage_bps(st, sym, walked_qty, top_depth);
-    let slip = slip_bps / Decimal::new(10_000, 0);
+    let base_px = base_px?;
+    let slip = market_slippage_bps(st, sym, walked_qty, top_depth) / Decimal::new(10_000, 0);
     let exec_price = match ord.req.side {
-        Side::Buy => base_px * (Decimal::ONE + slip),
-        Side::Sell => base_px * (Decimal::ONE - slip),
+        Side::Buy => base_px.checked_mul(Decimal::ONE + slip),
+        Side::Sell => base_px.checked_mul(Decimal::ONE - slip),
     };
-
-    let fill = record_fill(st, oid, walked_qty, exec_price, false, ts)?;
+    let Some(fill) =
+        exec_price.and_then(|price| record_fill(st, oid, walked_qty, price, base_px, false, ts))
+    else {
+        mark_cancelled(st, oid);
+        return None;
+    };
+    let book = st.books.get_mut(sym)?;
+    consume_depth(book, ord.req.side, walked_qty);
     if walked_qty < rem && ord.req.time_in_force == TimeInForce::Ioc {
         mark_cancelled(st, oid);
     }
     Some(fill)
 }
 
+fn consume_depth(book: &mut OrderBookState, side: Side, walked_qty: Decimal) {
+    let levels = match side {
+        Side::Buy => &mut book.asks,
+        Side::Sell => &mut book.bids,
+    };
+    let mut remaining = walked_qty;
+    for level in levels.iter_mut() {
+        let used = remaining.min(level.quantity);
+        level.quantity -= used;
+        remaining -= used;
+        if remaining.is_zero() {
+            break;
+        }
+    }
+    levels.retain(|l| !l.quantity.is_zero());
+}
+
 fn try_fill_limit_on_trade(
     st: &mut SimInner,
     oid: &str,
-    sym: &str,
     ts: UtcTimestamp,
     trade_price: Decimal,
     trade_qty: Decimal,
+    already_filled: Decimal,
 ) -> Option<PaperFill> {
     let ord = st.orders.get(oid)?.clone();
-    if ord.req.symbol != sym
-        || !matches!(ord.status, OrderStatus::Open | OrderStatus::PartiallyFilled)
-        || ts <= ord.created_at
-        || ts < ord.eligible_at
-    {
+    let book = st.books.get(&ord.req.symbol)?;
+    if !fresh_book(book, ts) {
+        if ts >= book.timestamp {
+            mark_cancelled(st, oid);
+        }
         return None;
     }
-
     let rem = ord.qty - ord.filled_qty;
-    if rem <= Decimal::ZERO {
-        return None;
-    }
-
     let limit = ord.req.limit_price?;
     let crosses = match ord.req.side {
         Side::Buy => trade_price <= limit,
@@ -675,20 +787,30 @@ fn try_fill_limit_on_trade(
     // Queue position: the print first trades against the size that was resting
     // ahead of us. Only the volume left over can reach our order.
     let mut available = trade_qty;
-    if ord.queue_ahead > Decimal::ZERO {
-        let consumed = available.min(ord.queue_ahead);
+    let ahead = ord.queue_ahead?;
+    if ahead > Decimal::ZERO {
+        let consumed = available.min(ahead);
         available -= consumed;
         if let Some(state) = st.orders.get_mut(oid) {
-            state.queue_ahead -= consumed;
+            state.queue_ahead = Some(ahead - consumed);
         }
     }
     if available <= Decimal::ZERO {
         return None;
     }
-    let max_q = (available * st.max_fill_fraction_of_trade).max(Decimal::new(1, 8));
-    let fill_qty = rem.min(max_q);
-
-    record_fill(st, oid, fill_qty, limit, true, ts)
+    let max_q = available * st.max_fill_fraction_of_trade - already_filled;
+    let mut fill_qty = rem.min(max_q);
+    if let Some(meta) = st.instruments.get(&ord.req.symbol) {
+        fill_qty = fill_qty.round_dp_with_strategy(meta.lot_decimals, RoundingStrategy::ToZero);
+    }
+    if fill_qty <= Decimal::ZERO {
+        return None;
+    }
+    let fill = record_fill(st, oid, fill_qty, limit, limit, true, ts);
+    if fill.is_none() {
+        mark_cancelled(st, oid);
+    }
+    fill
 }
 
 fn walk_book_partial_vwap(levels: &[BookLevel], target_qty: Decimal) -> (Decimal, Option<Decimal>) {
@@ -701,7 +823,13 @@ fn walk_book_partial_vwap(levels: &[BookLevel], target_qty: Decimal) -> (Decimal
     for lvl in levels {
         let take = rem.min(lvl.quantity);
         if take > Decimal::ZERO {
-            cost += take * lvl.price;
+            let Some(total) = take
+                .checked_mul(lvl.price)
+                .and_then(|n| cost.checked_add(n))
+            else {
+                return (Decimal::ZERO, None);
+            };
+            cost = total;
             walked += take;
             rem -= take;
         }
@@ -721,37 +849,38 @@ fn record_fill(
     oid: &str,
     fill_qty: Decimal,
     exec_price: Decimal,
+    base_price: Decimal,
     is_maker: bool,
     ts: DateTime<Utc>,
 ) -> Option<PaperFill> {
+    let symbol = Symbol::parse(&st.orders.get(oid)?.req.symbol).ok()?;
+    let gbp_fx_rate = st.rate(&symbol)?;
+    let gbp_fx_source = if symbol.quote() == "GBP" {
+        "native_gbp"
+    } else {
+        "paper_fx"
+    };
     let ord = st.orders.get_mut(oid)?;
-    let notional = fill_qty * exec_price;
+    let notional = fill_qty.checked_mul(exec_price)?;
+    if notional <= Decimal::ZERO {
+        return None;
+    }
     let fee_bps = if is_maker {
         st.fee_schedule.maker_bps
     } else {
         st.fee_schedule.taker_bps
     };
-    let fee_amount = (notional * fee_bps / Decimal::new(10_000, 0)).round_dp(8);
-
-    let parts: Vec<&str> = ord.req.symbol.split('/').collect();
-    let base_asset = parts.first().copied().unwrap_or("BTC").to_owned();
-    let quote_asset = parts.get(1).copied().unwrap_or("USD").to_owned();
-    let (gbp_fx_rate, gbp_fx_source) = if quote_asset == "GBP" {
-        (Decimal::ONE, "native_gbp".to_owned())
-    } else {
-        let configured = Symbol::parse(&ord.req.symbol)
-            .ok()
-            .and_then(|sym| st.fx_rates.configured_rate(&sym));
-        (configured.unwrap_or(st.gbp_fx_rate), "paper_fx".to_owned())
-    };
-    // Cash is held in GBP; quote-currency notional and fees convert at the
-    // fill's FX rate. GBP-quoted symbols stay 1:1 native_gbp.
-    let cash_notional = notional * gbp_fx_rate;
-    let cash_fee = fee_amount * gbp_fx_rate;
+    let fee_amount = (notional.checked_mul(fee_bps)? / Decimal::new(10_000, 0)).round_dp(8);
+    let cash_notional = notional.checked_mul(gbp_fx_rate)?;
+    let cash_fee = fee_amount.checked_mul(gbp_fx_rate)?;
+    let slippage_gbp = (exec_price - base_price)
+        .abs()
+        .checked_mul(fill_qty)?
+        .checked_mul(gbp_fx_rate)?;
 
     match ord.req.side {
         Side::Buy => {
-            let total_debit = cash_notional + cash_fee;
+            let total_debit = cash_notional.checked_add(cash_fee)?;
             if st.quote_cash < total_debit {
                 return None;
             }
@@ -801,20 +930,21 @@ fn record_fill(
         side: ord.req.side,
         quantity: fill_qty,
         price: exec_price,
+        slippage_gbp,
         fee_amount,
-        fee_asset: quote_asset.clone(),
+        fee_asset: symbol.quote().to_owned(),
         is_maker,
         filled_at_utc: ts,
         economics: FillEconomics {
             filled_at_utc: ts.to_rfc3339(),
-            base_asset,
-            quote_asset,
+            base_asset: symbol.base().to_owned(),
+            quote_asset: symbol.quote().to_owned(),
             quantity: fill_qty.to_string(),
             fee_amount: fee_amount.to_string(),
-            fee_asset: parts.get(1).copied().unwrap_or("USD").to_owned(),
+            fee_asset: symbol.quote().to_owned(),
             gbp_value: gbp_value.to_string(),
             gbp_fx_rate: gbp_fx_rate.to_string(),
-            gbp_fx_source: Some(gbp_fx_source),
+            gbp_fx_source: Some(gbp_fx_source.to_owned()),
         },
     };
     st.fills.push(fill.clone());
@@ -845,6 +975,7 @@ impl Broker for PaperFillBroker {
                 || existing.req.quantity != order.quantity
                 || existing.req.limit_price != order.limit_price
                 || existing.req.post_only != order.post_only
+                || existing.req.time_in_force != order.time_in_force
             {
                 return Err(BrokerError::Rejected(
                     "client_order_id conflict with different order parameters".to_owned(),
@@ -857,6 +988,13 @@ impl Broker for PaperFillBroker {
             });
         }
 
+        let symbol =
+            Symbol::parse(&order.symbol).map_err(|e| BrokerError::Rejected(e.to_string()))?;
+        if st.rate(&symbol).is_none() {
+            return Err(BrokerError::Rejected(format!(
+                "GBP conversion required for {symbol}"
+            )));
+        }
         let mut qty = Decimal::from_str(&order.quantity)
             .map_err(|e| BrokerError::Rejected(format!("invalid quantity: {e}")))?;
         if qty <= Decimal::ZERO {
@@ -866,6 +1004,13 @@ impl Broker for PaperFillBroker {
         }
 
         let mut req = order.clone();
+        if (req.order_type == OrderType::Market && (req.post_only || req.limit_price.is_some()))
+            || (req.order_type == OrderType::Limit && req.time_in_force != TimeInForce::Gtc)
+        {
+            return Err(BrokerError::Rejected(
+                "unsupported paper order flags".to_owned(),
+            ));
+        }
         if req.order_type == OrderType::Limit && req.limit_price.is_none() {
             return Err(BrokerError::Rejected(
                 "limit order requires limit_price".to_owned(),
@@ -882,46 +1027,71 @@ impl Broker for PaperFillBroker {
                 .or_else(|| st.last_prices.get(&req.symbol).copied())
         });
 
+        let reserved: Decimal = st
+            .orders
+            .values()
+            .filter(|o| {
+                o.req.symbol == req.symbol
+                    && o.req.side == Side::Sell
+                    && matches!(o.status, OrderStatus::Open | OrderStatus::PartiallyFilled)
+            })
+            .map(|o| o.qty - o.filled_qty)
+            .sum();
+        let available = st.inventory.get(&req.symbol).copied().unwrap_or_default() - reserved;
+        if req.side == Side::Sell && qty > available {
+            return Err(BrokerError::Rejected(format!(
+                "sell qty {qty} exceeds available inventory {available}"
+            )));
+        }
+        if req.side == Side::Buy && reserved > Decimal::ZERO {
+            return Err(BrokerError::Rejected("exit already working".to_owned()));
+        }
+        // A paper-only, exact residual market close can liquidate dust from
+        // partial fills. Never round a close above the remaining inventory.
+        let close_residual =
+            req.side == Side::Sell && req.order_type == OrderType::Market && qty == available;
         if let Some(meta) = st.instruments.get(&order.symbol) {
-            qty = qty.round_dp_with_strategy(meta.lot_decimals, RoundingStrategy::ToZero);
-            if qty < meta.order_min {
-                return Err(BrokerError::Rejected(format!(
-                    "quantity {qty} below order_min {}",
-                    meta.order_min
-                )));
-            }
             if let Some(lp) = req.limit_price {
                 req.limit_price = Some(lp.round_dp(meta.tick_decimals));
             }
-            if let Some(px) = req.limit_price.or(ref_price) {
-                if qty * px < meta.cost_min {
+            if !close_residual {
+                qty = qty.round_dp_with_strategy(meta.lot_decimals, RoundingStrategy::ToZero);
+                if qty <= Decimal::ZERO || qty < meta.order_min {
                     return Err(BrokerError::Rejected(format!(
-                        "notional below cost_min {}",
-                        meta.cost_min
+                        "quantity {qty} below order_min {}",
+                        meta.order_min
                     )));
+                }
+                if let Some(px) = req.limit_price.or(ref_price) {
+                    if qty
+                        .checked_mul(px)
+                        .is_none_or(|value| value < meta.cost_min)
+                    {
+                        return Err(BrokerError::Rejected(format!(
+                            "notional below cost_min {}",
+                            meta.cost_min
+                        )));
+                    }
                 }
             }
         }
 
-        if req.side == Side::Sell {
-            let avail = st
-                .inventory
-                .get(&req.symbol)
-                .copied()
-                .unwrap_or(Decimal::ZERO);
-            if qty > avail {
-                return Err(BrokerError::Rejected(format!(
-                    "sell qty {qty} exceeds long inventory {avail}"
-                )));
-            }
+        if req.limit_price.is_some_and(|price| price <= Decimal::ZERO) {
+            return Err(BrokerError::Rejected(
+                "limit price must be positive".to_owned(),
+            ));
         }
-
         if req.post_only && req.order_type == OrderType::Limit {
             let Some(book) = st.books.get(&req.symbol) else {
                 return Err(BrokerError::Rejected(
                     "post_only limit requires an active order book".to_owned(),
                 ));
             };
+            if book.bids.is_empty() || book.asks.is_empty() {
+                return Err(BrokerError::Rejected(
+                    "post_only requires a two-sided book".to_owned(),
+                ));
+            }
             if let Some(limit) = req.limit_price {
                 let crosses = match req.side {
                     Side::Buy => book.asks.first().is_some_and(|a| limit >= a.price),
@@ -935,6 +1105,9 @@ impl Broker for PaperFillBroker {
             }
         }
 
+        if req.side == Side::Sell {
+            cancel_entries(&mut st, Some(&req.symbol));
+        }
         let seq = st.next_seq;
         st.next_seq += 1;
         let oid = if st.account_id.is_empty() {
@@ -950,9 +1123,9 @@ impl Broker for PaperFillBroker {
         let queue_ahead = if req.order_type == OrderType::Limit {
             st.books
                 .get(&req.symbol)
-                .map_or(Decimal::ZERO, |book| resting_ahead(book, &req))
+                .map(|book| resting_ahead(book, &req))
         } else {
-            Decimal::ZERO
+            None
         };
         let state = PaperOrderState {
             broker_order_id: oid.clone(),
@@ -1023,5 +1196,63 @@ impl Broker for PaperFillBroker {
                 status: o.status,
             })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod portfolio_tests {
+    use super::*;
+    #[test]
+    fn two_slots_cannot_use_the_same_depth_or_print_twice() {
+        for maker in [true, false] {
+            let brokers = [
+                PaperFillBroker::new("a", 1000.into(), Default::default()),
+                PaperFillBroker::new("b", 1000.into(), Default::default()),
+            ];
+            let now = Utc::now();
+            let sym = Symbol::parse("BTC/GBP").unwrap();
+            let book = MarketEvent::BookSnapshot {
+                symbol: sym.clone(),
+                timestamp: now,
+                bids: vec![BookLevel {
+                    price: 99.into(),
+                    quantity: 2.into(),
+                }],
+                asks: vec![BookLevel {
+                    price: 101.into(),
+                    quantity: 1.into(),
+                }],
+                sequence: 1,
+            };
+            let print = MarketEvent::Trade {
+                symbol: sym,
+                timestamp: now + Duration::seconds(1),
+                price: 100.into(),
+                quantity: 2.into(),
+                is_buyer_maker: true,
+            };
+            for broker in &brokers {
+                broker.on_market_event(&book);
+                let mut order = OrderRequest::market("order", "BTC/GBP", Side::Buy, "1");
+                order.created_at_utc = Some(now);
+                if maker {
+                    order.order_type = OrderType::Limit;
+                    order.limit_price = Some(100.into());
+                    order.time_in_force = TimeInForce::Gtc;
+                }
+                broker.submit(&order).unwrap();
+            }
+            let mut used = Decimal::ZERO;
+            for (i, broker) in brokers.iter().enumerate() {
+                broker.on_portfolio_event(&print, &brokers[1 - i], &mut used);
+            }
+            assert_eq!(
+                brokers
+                    .iter()
+                    .map(|b| b.position_qty("BTC/GBP"))
+                    .sum::<Decimal>(),
+                Decimal::ONE
+            );
+        }
     }
 }

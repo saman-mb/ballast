@@ -11,9 +11,10 @@ use ballast_engine::live::{
     engine_preflight, startup_kill_switch, CredentialLabels, EngineSecretSource, LiveVenue,
     PreflightInput, UnqueryableScopeProbe,
 };
-use ballast_engine::report::{compute_report, render_markdown};
+use ballast_engine::report::{daily_report, render_markdown, weekly_report};
 use ballast_engine::runtime::{
-    cli_clear, cli_halt, cli_status, run_daemon_until_shutdown, DaemonConfig,
+    cli_clear, cli_halt, cli_list_strategies, cli_set_autonomy, cli_set_strategy, cli_status,
+    run_daemon_until_shutdown, DaemonConfig,
 };
 use ballast_engine::PaperLedger;
 use clap::{Parser, Subcommand};
@@ -41,6 +42,11 @@ enum Command {
         fees_config: PathBuf,
         #[arg(long, default_value = "config/agent.example.yaml")]
         agent_config: PathBuf,
+        #[arg(long, default_value = "config/fx.example.yaml")]
+        fx_config: PathBuf,
+        /// Loopback health endpoint. Port zero requests an ephemeral port.
+        #[arg(long, default_value = "127.0.0.1:9100")]
+        health_bind: std::net::SocketAddr,
         #[arg(long, default_value = "kraken")]
         venue: String,
         /// Comma-separated trading pairs (e.g. BTC/GBP,ETH/GBP).
@@ -78,6 +84,29 @@ enum Command {
         #[arg(long)]
         reason: String,
     },
+    /// List all built-in strategies in the strategy library.
+    Strategies,
+    /// Choose a paper strategy. Existing inventory keeps its original exit policy.
+    SetStrategy {
+        #[arg(long, default_value = "data/ballast.sqlite")]
+        db: PathBuf,
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        strategy: String,
+    },
+    /// Enable or disable paper shadow comparisons. Controls remain operator-managed.
+    SetAutonomy {
+        #[arg(long, default_value = "data/ballast.sqlite")]
+        db: PathBuf,
+        #[arg(long, action = clap::ArgAction::Set)]
+        enabled: bool,
+    },
+    /// Check constrained classification on resident loopback models using synthetic inputs.
+    BenchmarkContext {
+        #[arg(long, default_value = "config/agent.example.yaml")]
+        config: PathBuf,
+    },
     /// Probe the configured OpenAI-compatible meta-filter endpoint.
     CheckAgent {
         #[arg(long, default_value = "config/agent.example.yaml")]
@@ -92,6 +121,14 @@ enum Command {
         db: PathBuf,
         #[arg(long, default_value = "strategy_a")]
         account: String,
+    },
+    /// Print Monday–Sunday UTC performance and matched paper cohort comparisons as JSON.
+    WeeklyReport {
+        #[arg(long, default_value = "data/ballast.sqlite")]
+        db: PathBuf,
+        /// Limit the output to one paper account and its matched control.
+        #[arg(long)]
+        account: Option<String>,
     },
     /// Print 30-day rollup summary from SQLite.
     Rollup {
@@ -155,6 +192,20 @@ enum Command {
 async fn main() {
     let cli = Cli::parse();
     match cli.command.unwrap_or(Command::Scaffold) {
+        Command::BenchmarkContext { config } => {
+            let cfg = load_agent_config_yaml(&config).unwrap_or_else(|e| {
+                eprintln!("{e}");
+                std::process::exit(1)
+            });
+            let reports = ballast_engine::agent_brain::local_model::benchmark(&cfg).await;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&reports).expect("serializable benchmark")
+            );
+            if !reports.iter().any(|r| r.calibrated) {
+                std::process::exit(1);
+            }
+        }
         Command::Scaffold => {
             println!("{}", ballast_engine::run_scaffold());
         }
@@ -163,6 +214,8 @@ async fn main() {
             risk_config,
             fees_config,
             agent_config,
+            fx_config,
+            health_bind,
             venue,
             symbols,
             report_dir,
@@ -207,6 +260,8 @@ async fn main() {
                 risk_config_path: risk_config,
                 fees_config_path: fees_config,
                 agent_config_path: agent_config,
+                fx_config_path: fx_config,
+                health_bind,
                 venue,
                 symbols: parsed_symbols,
                 report_dir,
@@ -239,6 +294,27 @@ async fn main() {
                 std::process::exit(1);
             }
         }
+        Command::Strategies => {
+            print!("{}", cli_list_strategies());
+        }
+        Command::SetStrategy {
+            db,
+            account,
+            strategy,
+        } => match cli_set_strategy(&db, &account, &strategy) {
+            Ok(msg) => println!("{msg}"),
+            Err(err) => {
+                eprintln!("set-strategy error: {err}");
+                std::process::exit(1);
+            }
+        },
+        Command::SetAutonomy { db, enabled } => match cli_set_autonomy(&db, enabled) {
+            Ok(msg) => println!("{msg}"),
+            Err(err) => {
+                eprintln!("set-autonomy error: {err}");
+                std::process::exit(1);
+            }
+        },
         Command::CheckAgent { config, probe } => {
             let cfg = match load_agent_config_yaml(&config) {
                 Ok(c) => c,
@@ -260,32 +336,19 @@ async fn main() {
                 std::process::exit(1);
             }
         }
-        Command::Report { db, account } => {
-            let ledger = PaperLedger::open(&db).unwrap_or_else(|e| {
-                eprintln!("db error: {e}");
-                std::process::exit(1);
-            });
-            let hist = ledger.load_daily_stats(&account, 30).unwrap_or_default();
-            if let Some(latest) = hist.last() {
-                let rep = compute_report(latest, &hist);
-                println!("{}", render_markdown(&rep));
-            } else {
-                println!("no daily_stats recorded yet for {account}");
-            }
+        Command::WeeklyReport { db, account } => {
+            let report = PaperLedger::open_read_only(&db)
+                .and_then(|ledger| {
+                    weekly_report(&ledger, account.as_deref(), chrono::Utc::now().date_naive())
+                })
+                .unwrap_or_else(|e| report_error(e));
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).unwrap_or_else(|e| report_error(e))
+            );
         }
-        Command::Rollup { db, account, days } => {
-            let ledger = PaperLedger::open(&db).unwrap_or_else(|e| {
-                eprintln!("db error: {e}");
-                std::process::exit(1);
-            });
-            let hist = ledger.load_daily_stats(&account, days).unwrap_or_default();
-            if let Some(latest) = hist.last() {
-                let rep = compute_report(latest, &hist);
-                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
-            } else {
-                println!("no daily_stats recorded yet for {account}");
-            }
-        }
+        Command::Report { db, account } => print_daily_report(db, account, 30, false),
+        Command::Rollup { db, account, days } => print_daily_report(db, account, days, true),
         Command::Preflight {
             live,
             venue,
@@ -404,5 +467,28 @@ async fn main() {
                 std::process::exit(1);
             }
         }
+    }
+}
+
+fn report_error(err: impl std::fmt::Display) -> ! {
+    eprintln!("report error: {err}");
+    std::process::exit(1)
+}
+
+fn print_daily_report(db: PathBuf, account: String, days: usize, json: bool) {
+    let history = PaperLedger::open_read_only(&db)
+        .and_then(|ledger| ledger.load_daily_records(&account, days))
+        .unwrap_or_else(|e| report_error(e));
+    if let Some(report) = daily_report(&history, chrono::Utc::now().date_naive()) {
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).unwrap_or_else(|e| report_error(e))
+            );
+        } else {
+            println!("{}", render_markdown(&report));
+        }
+    } else {
+        println!("no daily_stats recorded yet for {account}");
     }
 }

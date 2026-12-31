@@ -109,11 +109,13 @@ fn health_state_reports_optional_regimes_and_feed_latency_defaulting_to_empty_an
     assert_eq!(v["feed_latency_ms"], 42);
 
     // New fields remain present alongside halt/stale/stuck fields.
+    health.set_open_positions(2);
     health.set_kill_switch(true, "drawdown halt");
     let v: serde_json::Value = serde_json::from_str(&health.render_body()).unwrap();
     assert_eq!(v["status"], "halt");
     assert_eq!(v["reason"], "drawdown halt");
     assert_eq!(v["kill_switch_engaged"], true);
+    assert_eq!(v["open_positions"], 2);
     assert_eq!(v["regimes"]["BTC/GBP"], "trend");
     assert_eq!(v["feed_latency_ms"], 42);
 }
@@ -230,7 +232,7 @@ async fn configured_alert_webhook_posts_json_and_none_is_noop() {
 fn daily_consistency_report_math_and_markdown_json_rendering() {
     let d1 = DailyDayInput {
         utc_date: NaiveDate::from_ymd_opt(2026, 12, 10).unwrap(),
-        realized_pnl_gbp: Decimal::new(20, 0),
+        realized_pnl_gbp: Decimal::new(15, 0),
         unrealized_pnl_gbp: Decimal::ZERO,
         gross_edge_gbp: Decimal::new(20, 0),
         fees_gbp: Decimal::new(4, 0),
@@ -248,7 +250,7 @@ fn daily_consistency_report_math_and_markdown_json_rendering() {
     };
     let d2 = DailyDayInput {
         utc_date: NaiveDate::from_ymd_opt(2026, 12, 11).unwrap(),
-        realized_pnl_gbp: Decimal::new(-5, 0),
+        realized_pnl_gbp: Decimal::new(-6, 0),
         gross_edge_gbp: Decimal::ZERO,
         fees_gbp: Decimal::new(1, 0),
         slippage_gbp: Decimal::ZERO,
@@ -313,7 +315,7 @@ fn report_kpis_cover_win_rate_profit_factor_expectancy_rolling_and_uptime() {
 
     let today = DailyDayInput {
         utc_date: NaiveDate::from_ymd_opt(2026, 12, 13).unwrap(),
-        realized_pnl_gbp: Decimal::new(20, 0),
+        realized_pnl_gbp: Decimal::new(15, 0),
         unrealized_pnl_gbp: Decimal::ZERO,
         gross_edge_gbp: Decimal::new(25, 0),
         fees_gbp: Decimal::new(5, 0),
@@ -333,7 +335,7 @@ fn report_kpis_cover_win_rate_profit_factor_expectancy_rolling_and_uptime() {
     let hist = vec![
         DailyDayInput {
             utc_date: NaiveDate::from_ymd_opt(2026, 12, 12).unwrap(),
-            realized_pnl_gbp: Decimal::new(-10, 0),
+            realized_pnl_gbp: Decimal::new(-12, 0),
             gross_edge_gbp: Decimal::ZERO,
             fees_gbp: Decimal::new(2, 0),
             trade_count: 2,
@@ -347,7 +349,7 @@ fn report_kpis_cover_win_rate_profit_factor_expectancy_rolling_and_uptime() {
     assert_eq!(rep.net_pnl_gbp, Decimal::new(15, 0));
     assert_eq!(rep.stale_feed_minutes, Decimal::new(2, 0));
     assert!(rep.trade_win_rate_pct > Decimal::ZERO);
-    assert!(rep.profit_factor > Decimal::ONE);
+    assert!(rep.profit_factor.is_some_and(|v| v > Decimal::ONE));
     assert!(rep.net_expectancy_gbp > Decimal::ZERO);
     assert_eq!(rep.rolling_7d_net_gbp, Decimal::new(3, 0));
     assert!(rep.uptime_pct > Decimal::new(99, 0));
@@ -442,7 +444,7 @@ async fn single_decision_shares_one_trace_id_across_meta_filter_and_accept_logs(
                         "interval": "h1",
                         "open_time": t_open.to_rfc3339(),
                         "close_time": t_close.to_rfc3339(),
-                        "open": (close - 50).to_string(),
+                        "open": (close - 30).to_string(),
                         "high": (close + 40).to_string(),
                         "low": (close - 40).to_string(),
                         "close": close.to_string(),
@@ -473,7 +475,7 @@ async fn single_decision_shares_one_trace_id_across_meta_filter_and_accept_logs(
                         serde_json::json!({
                             "event_type": "book_snapshot",
                             "symbol": "BTC/GBP",
-                            "timestamp": (t_close + ChronoDur::seconds(20)).to_rfc3339(),
+                            "timestamp": (t_close + ChronoDur::seconds(3599)).to_rfc3339(),
                             "bids": [{"price": (close - 50).to_string(), "quantity": "5"}],
                             "asks": [{"price": (close + 205).to_string(), "quantity": "5"}],
                             "sequence": 1
@@ -495,7 +497,7 @@ async fn single_decision_shares_one_trace_id_across_meta_filter_and_accept_logs(
                     "timestamp": t_fill.to_rfc3339(),
                     "price": "53000",
                     "quantity": "10",
-                    "is_buyer_maker": false
+                    "is_buyer_maker": true
                 })
                 .to_string()
                 .into(),
@@ -524,6 +526,7 @@ async fn single_decision_shares_one_trace_id_across_meta_filter_and_accept_logs(
         let current = String::from_utf8_lossy(&logs.0.lock().unwrap()).to_string();
         if (current.contains("order accepted") || current.contains("intent rejected"))
             && current.contains("paper fill")
+            && current.contains("meta_filter failed")
         {
             break;
         }
@@ -587,7 +590,7 @@ fn tempdir_for_logs() -> tempfile::TempDir {
 fn daily_report_subtracts_estimated_api_cost_and_serializes_decimal_text() {
     let day = DailyDayInput {
         utc_date: NaiveDate::from_ymd_opt(2026, 12, 15).unwrap(),
-        realized_pnl_gbp: Decimal::new(20, 0),
+        realized_pnl_gbp: Decimal::new(15, 0),
         unrealized_pnl_gbp: Decimal::ZERO,
         gross_edge_gbp: Decimal::new(20, 0),
         fees_gbp: Decimal::new(5, 0),
@@ -630,4 +633,76 @@ fn daily_report_subtracts_estimated_api_cost_and_serializes_decimal_text() {
         local_rep.net_pnl_after_api_cost_gbp,
         local_rep.net_pnl_after_fees_gbp
     );
+}
+
+#[tokio::test]
+async fn health_advertises_telemetry_and_serves_telemetry_json_on_loopback() {
+    use ballast_engine::observability::{
+        serve_health_endpoint_with_state, HealthState, MarketTelemetry, ObservabilityConfig,
+        TelemetryCandle, TelemetrySnapshot,
+    };
+
+    let health = HealthState::new();
+    health.set_telemetry(TelemetrySnapshot {
+        venue: "kraken".to_owned(),
+        symbols: vec!["BTC/GBP".to_owned()],
+        updated_at_utc: "2026-12-15T13:00:00Z".to_owned(),
+        markets: vec![MarketTelemetry {
+            symbol: "BTC/GBP".to_owned(),
+            last: Some("64185.0".to_owned()),
+            bid: Some("64180.0".to_owned()),
+            ask: Some("64190.0".to_owned()),
+            spread_bps: Some("1.55".to_owned()),
+            regime: Some(ballast_engine::regime::Regime::Trend),
+            adx: Some("28.4".to_owned()),
+            atr_bps: Some("14.2".to_owned()),
+            rsi: Some("54.1".to_owned()),
+            m5_bars: 60,
+            h1_bars: 60,
+            candles_m5: vec![TelemetryCandle {
+                open_time_utc: "2026-12-15T12:55:00Z".to_owned(),
+                open: "64100.0".to_owned(),
+                high: "64200.0".to_owned(),
+                low: "64050.0".to_owned(),
+                close: "64185.0".to_owned(),
+                volume: "1.25".to_owned(),
+            }],
+            candles_h1: Vec::new(),
+        }],
+        active_strategies: Vec::new(),
+        strategy_library: Vec::new(),
+        agent_brain: None,
+    });
+
+    let cfg = ObservabilityConfig {
+        health_bind: "127.0.0.1:0".parse().unwrap(),
+        alert_webhook_url: None,
+    };
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let addr = serve_health_endpoint_with_state(cfg, rx, health)
+        .await
+        .unwrap();
+
+    let h_body = reqwest::get(format!("http://{addr}/health"))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let h_json: serde_json::Value = serde_json::from_str(&h_body).unwrap();
+    assert_eq!(h_json["telemetry"], true);
+
+    let t_body = reqwest::get(format!("http://{addr}/telemetry"))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let t_json: serde_json::Value = serde_json::from_str(&t_body).unwrap();
+    assert_eq!(t_json["venue"], "kraken");
+    assert_eq!(t_json["markets"][0]["symbol"], "BTC/GBP");
+    assert_eq!(t_json["markets"][0]["m5_bars"], 60);
+    assert_eq!(t_json["markets"][0]["candles_m5"][0]["close"], "64185.0");
+
+    let _ = tx.send(true);
 }

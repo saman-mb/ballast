@@ -1,8 +1,6 @@
 # Canonical pairs use BASE/QUOTE.
-# A later Kraken adapter maps BTC to XBT where the venue requires XBT.
-# A later Coinbase Advanced adapter maps BTC/USD to BTC-USD.
-# The loader is not implemented. Allowlist::example_liquid_crypto is the
-# in-code list, and it is the same five pairs.
+# Adapters map canonical symbols to venue-specific names. The engine loads
+# the reviewed pairs before starting the daemon.
 
 venues:
   kraken:
