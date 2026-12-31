@@ -23,29 +23,13 @@ fn fixture_state(db: &Path) -> ViewState {
 }
 
 #[cfg(unix)]
-fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    let path = dir.join(name);
-    std::fs::write(&path, body).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    path
-}
-
-#[cfg(unix)]
-fn recording_script(dir: &Path, record: &Path, exit_code: i32) -> PathBuf {
-    let body = if exit_code == 0 {
-        format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 0\n",
-            record.display()
-        )
-    } else {
-        format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\necho 'database is locked' >&2\nexit {}\n",
-            record.display(),
-            exit_code
-        )
-    };
-    write_script(dir, &format!("fake-engine-{exit_code}.sh"), &body)
+fn recording_script(dir: &Path, exit_code: i32) -> PathBuf {
+    // A freshly written executable may be busy when another test forks during creation.
+    // Use a fixed script, without interpolating the temporary path into shell code.
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/record-command.sh");
+    let link = dir.join(format!("fake-engine-{exit_code}.sh"));
+    std::os::unix::fs::symlink(source, &link).unwrap();
+    link
 }
 
 fn press(app: &mut App, code: KeyCode) {
@@ -60,7 +44,7 @@ fn type_text(app: &mut App, text: &str) {
 
 fn recorded_lines(path: &Path) -> Vec<String> {
     std::fs::read_to_string(path)
-        .unwrap_or_default()
+        .expect("operator command should have recorded its arguments")
         .lines()
         .map(str::to_owned)
         .collect()
@@ -75,7 +59,7 @@ fn unconfirmed_halt_keystroke_does_not_spawn_or_change_kill_switch_state() {
     assert!(!state.kill_switch_engaged);
     let before = std::fs::read(&db).unwrap();
     let record = dir.path().join("args.txt");
-    let script = recording_script(dir.path(), &record, 0);
+    let script = recording_script(dir.path(), 0);
     let mut app = App::new(state, Duration::from_millis(1000))
         .with_operator(Box::new(CliOperator::new(&script, &db)));
 
@@ -119,13 +103,14 @@ fn confirmed_halt_spawns_engine_cli_with_default_reason_and_ledger_is_untouched(
     let state = fixture_state(&db);
     let before = std::fs::read(&db).unwrap();
     let record = dir.path().join("args.txt");
-    let script = recording_script(dir.path(), &record, 0);
+    let script = recording_script(dir.path(), 0);
     let mut app = App::new(state, Duration::from_millis(1000))
         .with_operator(Box::new(CliOperator::new(&script, &db)));
 
     press(&mut app, KeyCode::Char('h'));
     press(&mut app, KeyCode::Char('y'));
 
+    assert_eq!(app.state.operator.error, None);
     let args = recorded_lines(&record);
     assert_eq!(args.len(), 3, "{args:?}");
     assert_eq!(args[0], "halt");
@@ -136,7 +121,6 @@ fn confirmed_halt_spawns_engine_cli_with_default_reason_and_ledger_is_untouched(
     );
     assert_eq!(args[2], "--reason=operator halt from ballast-tui");
     assert_eq!(app.state.operator.prompt, OperatorPrompt::Idle);
-    assert!(app.state.operator.error.is_none());
     assert!(
         app.state
             .operator
@@ -158,11 +142,14 @@ fn confirmed_halt_spawns_engine_cli_with_default_reason_and_ledger_is_untouched(
 #[cfg(unix)]
 #[test]
 fn clear_requires_typed_non_empty_reason_and_second_confirm_key() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("operator's account ")
+        .tempdir()
+        .unwrap();
     let db = dir.path().join("audit.sqlite");
     let state = fixture_state(&db);
     let record = dir.path().join("args.txt");
-    let script = recording_script(dir.path(), &record, 0);
+    let script = recording_script(dir.path(), 0);
     let mut app = App::new(state, Duration::from_millis(1000))
         .with_operator(Box::new(CliOperator::new(&script, &db)));
 
@@ -212,12 +199,12 @@ fn clear_requires_typed_non_empty_reason_and_second_confirm_key() {
     press(&mut app, KeyCode::Enter);
     press(&mut app, KeyCode::Char('y'));
 
+    assert_eq!(app.state.operator.error, None);
     let args = recorded_lines(&record);
     assert_eq!(args.len(), 3, "{args:?}");
     assert_eq!(args[0], "clear");
     assert_eq!(args[1], format!("--db={}", db.display()));
     assert_eq!(args[2], "--reason=paper soak");
-    assert!(app.state.operator.error.is_none());
     assert!(
         app.state
             .operator
@@ -236,8 +223,7 @@ fn failed_engine_cli_reports_error_and_ctrl_c_still_quits_prompt() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("audit.sqlite");
     let state = fixture_state(&db);
-    let record = dir.path().join("args.txt");
-    let script = recording_script(dir.path(), &record, 3);
+    let script = recording_script(dir.path(), 3);
     let mut app = App::new(state, Duration::from_millis(1000))
         .with_operator(Box::new(CliOperator::new(&script, &db)));
 
@@ -317,7 +303,7 @@ fn strategy_library_assignment_requires_confirmation_and_spawns_set_strategy_cli
     let state = fixture_state(&db);
     let before = std::fs::read(&db).unwrap();
     let record = dir.path().join("args.txt");
-    let script = recording_script(dir.path(), &record, 0);
+    let script = recording_script(dir.path(), 0);
     let mut app = App::new(state, Duration::from_millis(1000))
         .with_operator(Box::new(CliOperator::new(&script, &db)));
 
@@ -339,6 +325,7 @@ fn strategy_library_assignment_requires_confirmation_and_spawns_set_strategy_cli
     // Re-arm Slot A and confirm with `y`.
     press(&mut app, KeyCode::Char('a'));
     press(&mut app, KeyCode::Char('y'));
+    assert_eq!(app.state.operator.error, None);
     let args = recorded_lines(&record);
     assert_eq!(
         args,
@@ -373,7 +360,7 @@ fn agent_brain_autonomy_toggle_requires_confirmation_and_spawns_set_autonomy_cli
     let db = dir.path().join("audit.sqlite");
     let state = fixture_state(&db);
     let record = dir.path().join("args.txt");
-    let script = recording_script(dir.path(), &record, 0);
+    let script = recording_script(dir.path(), 0);
     let mut app = App::new(state, Duration::from_millis(1000))
         .with_operator(Box::new(CliOperator::new(&script, &db)));
 
@@ -386,6 +373,7 @@ fn agent_brain_autonomy_toggle_requires_confirmation_and_spawns_set_autonomy_cli
     assert!(!record.exists());
 
     press(&mut app, KeyCode::Char('y'));
+    assert_eq!(app.state.operator.error, None);
     let args = recorded_lines(&record);
     assert_eq!(
         args,
