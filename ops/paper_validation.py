@@ -139,6 +139,8 @@ def trial_review(decisions, score):
         missing_closes=sum(row["missing"] for row in intervals) if scheduled else None,
         missing_control_evaluations=sum(row["missing_control_evaluations"] for row in intervals)
         if intervals else None,
+        stale_quote_closes=sum(row["stale_quotes"] for row in intervals) if intervals else None,
+        off_grid_closes=sum(row["off_grid"] for row in intervals) if intervals else None,
         history_resets=sum(row["history_resets"] for row in intervals) if intervals else None,
         dispositions=dispositions, outcomes=outcomes, paper_ledger=decisions["ledger_all_time"],
         calendar={key: score[key] for key in (

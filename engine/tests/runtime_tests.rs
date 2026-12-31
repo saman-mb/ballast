@@ -264,7 +264,7 @@ async fn run_intraday_fixture(fault: Option<&'static str>) {
 
         let base = Utc::now()
             .date_naive()
-            .and_hms_opt(0, 30, 0)
+            .and_hms_opt(1, 0, 0)
             .unwrap()
             .and_utc();
         let mut frames: Vec<String> = Vec::new();
@@ -480,6 +480,23 @@ async fn run_intraday_fixture(fault: Option<&'static str>) {
         assert_eq!(manifest[key].as_str().map(str::len), Some(64), "{key}");
     }
     // The entry and subsequent protection must be traceable without counting shadow accounts.
+    let review =
+        serde_json::to_value(ballast_engine::report::decision_report(&ledger, None, None).unwrap())
+            .unwrap();
+    let sum = |metric: &str| {
+        review["strategies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["entry_checks"][metric].as_u64().unwrap())
+            .sum::<u64>()
+    };
+    assert_eq!(sum("proposals"), 1);
+    assert_eq!(sum("priced_proposals"), 1);
+    assert_eq!(sum("ordered"), 1);
+    assert_eq!(sum("filled"), 1);
+    assert_eq!(sum("cost_refusals"), 0);
+    assert_eq!(sum("unreconciled"), 0);
     let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
     assert_eq!(
         count("SELECT count(*) FROM decision_sessions WHERE stopped_at_utc IS NOT NULL"),

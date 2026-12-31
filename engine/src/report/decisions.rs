@@ -92,7 +92,56 @@ struct StrategySummary {
     strategy_id: String,
     outcomes: Counts,
     fill_events: i64,
+    entry_checks: EntryChecks,
     last: Option<serde_json::Value>,
+}
+
+/// Count on-grid decisions, not fills or ledger rows. Exposure management,
+/// warm-up and unrelated intervals cannot establish a priced entry check.
+#[derive(Default, Serialize)]
+struct EntryChecks {
+    with_fresh_quote: u64,
+    proposals: u64,
+    priced_proposals: u64,
+    cost_refusals: u64,
+    other_refusals: u64,
+    ordered: u64,
+    filled: u64,
+    unreconciled: u64,
+}
+
+impl EntryChecks {
+    fn observe(
+        &mut self,
+        action: &str,
+        fresh: bool,
+        refusal: Option<&str>,
+        ordered: bool,
+        fills: i64,
+    ) {
+        if fresh
+            && matches!(
+                action,
+                "regime_excluded" | "no_setup" | "entry" | "invalid_size" | "unavailable_fx"
+            )
+        {
+            self.with_fresh_quote += 1;
+        }
+        if action != "entry" {
+            return;
+        }
+        self.proposals += 1;
+        self.priced_proposals += u64::from(fresh);
+        match (refusal, ordered) {
+            (Some("cost_gate"), false) => self.cost_refusals += 1,
+            (Some(_), false) => self.other_refusals += 1,
+            (None, true) => {
+                self.ordered += 1;
+                self.filled += u64::from(fills > 0);
+            }
+            _ => self.unreconciled += 1,
+        }
+    }
 }
 
 fn invalid(msg: impl ToString) -> LedgerError {
@@ -279,7 +328,7 @@ pub fn decision_report(
             ELSE code END FROM risk_rejections WHERE signal_id=e.signal_id ORDER BY rejected_at_utc,rejection_id LIMIT 1) END,
          CASE WHEN e.signal_id IS NOT NULL THEN (SELECT status FROM orders WHERE signal_id=e.signal_id ORDER BY created_at_utc,order_id LIMIT 1) END,
          CASE WHEN e.signal_id IS NOT NULL THEN (SELECT count(*) FROM orders o JOIN fills f USING(order_id) WHERE o.signal_id=e.signal_id) ELSE 0 END,
-         d.regime,d.quote_fresh,d.history_bars
+         d.regime,d.quote_fresh,d.history_bars,d.disposition='evaluated'
          FROM decision_evaluations e JOIN decision_closes d USING(close_id)
          WHERE d.close_epoch>? AND d.close_epoch<=? ORDER BY d.close_epoch,d.close_id")?;
     let mut rows = stmt.query(params![a, b])?;
@@ -300,6 +349,17 @@ pub fn decision_report(
         let refusal: Option<String> = r.get(10)?;
         let status: Option<String> = r.get(11)?;
         let fills: i64 = r.get(12)?;
+        let time: i64 = r.get(5)?;
+        let fresh: Option<bool> = r.get(14)?;
+        if r.get::<_, bool>(16)? && time % s.interval_seconds == 0 {
+            s.entry_checks.observe(
+                &action,
+                fresh == Some(true),
+                refusal.as_deref(),
+                status.is_some(),
+                fills,
+            );
+        }
         let outcome = match (action.as_str(), refusal, status) {
             ("entry" | "exit", Some(code), None) => format!("{action}_refused_{code}"),
             ("entry" | "exit", None, Some(state)) => format!("{action}_order_{state}"),
@@ -308,12 +368,11 @@ pub fn decision_report(
         };
         s.fill_events += fills;
         *s.outcomes.entry(outcome.clone()).or_default() += 1;
-        let time: i64 = r.get(5)?;
         s.last = Some(serde_json::json!({
             "close":UtcTimestamp::from_timestamp(time,0),"outcome":outcome,
             "signal_id":r.get::<_,Option<String>>(7)?,"expected_move_bps":r.get::<_,Option<i64>>(8)?,
             "round_trip_cost_bps":r.get::<_,Option<i64>>(9)?,"fill_events":fills,
-            "regime":r.get::<_,Option<String>>(13)?,"quote_fresh":r.get::<_,Option<bool>>(14)?,
+            "regime":r.get::<_,Option<String>>(13)?,"quote_fresh":fresh,
             "history_bars":r.get::<_,Option<i64>>(15)?,
         }));
     }

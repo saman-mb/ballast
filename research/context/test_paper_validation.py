@@ -74,6 +74,8 @@ class PaperValidationTests(unittest.TestCase):
                 self.assertTrue(json.loads((folder / f"{name}.json").read_text()))
             self.assertEqual(result["review"]["calendar"]["complete_weeks"], 0)
             self.assertIsNone(result["review"]["scheduled_closes"])
+            self.assertIsNone(result["review"]["stale_quote_closes"])
+            self.assertIsNone(result["review"]["off_grid_closes"])
             samples = [json.loads(line) for line in (folder / "samples.jsonl").read_text().splitlines()]
             return code, result, samples
 
@@ -83,6 +85,7 @@ class PaperValidationTests(unittest.TestCase):
             "entry_signals": 1, "cost_refused": 1, "orders": 0, "fills": 0},
             sessions=[dict(journal_fault=False)],
             intervals=[dict(scheduled=4, missing=1, history_resets=1, missing_control_evaluations=1,
+                            stale_quotes=2, off_grid=0,
                             dispositions=dict(evaluated=2, late=1))],
             strategies=[dict(outcomes=dict(other_interval=2)),
                         dict(outcomes=dict(warming_up=1, cost_refused=1))])
@@ -93,6 +96,8 @@ class PaperValidationTests(unittest.TestCase):
         self.assertEqual(result["dispositions"], {"evaluated": 2, "late": 1})
         self.assertEqual(result["outcomes"], {"warming_up": 1, "cost_refused": 1})
         self.assertEqual(result["missing_control_evaluations"], 1)
+        self.assertEqual(result["stale_quote_closes"], 2)
+        self.assertEqual(result["off_grid_closes"], 0)
         self.assertEqual(result["paper_ledger"]["cost_refused"], 1)
         self.assertEqual(result["calendar"]["partial_weeks"], 1)
         summary["intervals"][0]["scheduled"] = None

@@ -34,6 +34,18 @@ ballast-engine decision-report --db "$DB" \
 
 A journal fault latches for the session. New entries are suspended and pending bids are cancelled. Risk-reducing exits remain available while the accounting transaction is valid. If SQLite rolls back the transaction itself, the process fails before further paper writes. Check the health response and logs as well as the database. Storage failure can prevent a fault from recording itself.
 
+### From closes to actual entries
+
+For one control, match its `strategies` row to the same venue, symbol and interval in `intervals`. Start with scheduled, missing and evaluated closes. A history repair can fill a gap in the record without creating a decision. Off-grid records cannot satisfy the schedule. Do not sum the same scheduled close across accounts.
+
+The strategy’s `entry_checks` counts only evaluations on UTC boundaries for that interval. Compare the following counts with `outcomes`, which retains all recorded evaluations, including off-grid ones.
+
+* `with_fresh_quote` counts checks with a fresh price that reached regime selection, no setup, an invalid size, an unavailable conversion rate or an entry proposal. Warm-up, position management, pending orders and checks for another interval are excluded. A quote alone cannot establish executable depth.
+* `proposals` counts actual entry intents, including those without fresh pricing. `priced_proposals` is the subset with a fresh quote. Either can be zero while prices and model output keep changing.
+* `cost_refusals`, `other_refusals`, `ordered` and `unreconciled` partition those proposals. A missing or contradictory link stays unreconciled. `filled` counts ordered entry proposals with at least one fill. Partial fills count once here. The separate `fill_events` includes individual fills and exits.
+
+These links follow orders originating at those closes. A fill or rejection can arrive later than the selected close window. Reproduce a historical review from the same frozen snapshot. For the price and coverage caveats see the [paper runbook](paper-soak-runbook.md).
+
 ## Reading the operator display
 
 A healthy feed, an advancing strategy and a profitable account are separate questions. In an instrumented session, `/health` returns `session_id`, `kill_switch_engaged`, `feed_stale`, `journal_fault` and `decision_intervals`. Feed status is unknown until observed. A journal problem can make the overall status stale while the feed remains connected. Each interval reports history depth, history close, last evaluated close, regime and latest control outcome where known. A later recovery can advance history without advancing the evaluation. Outcomes in the display describe the evaluation at that point in time. Use the report to reconcile fills and final order status.

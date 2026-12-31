@@ -285,3 +285,52 @@ fn reports_use_the_historical_schedule_and_the_last_actual_evaluation() {
     .unwrap();
     assert!(report(&path)["intervals"][0]["scheduled"].is_null());
 }
+
+#[test]
+fn decision_review_distinguishes_priced_checks_and_real_proposals() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("new.db");
+    drop(ballast_engine::PaperLedger::open(&path).unwrap());
+    let c = rusqlite::Connection::open(&path).unwrap();
+    let schedule = serde_json::json!({"symbols":["BTC/GBP"],"interval_seconds":[300]});
+    c.execute(
+        "INSERT INTO decision_sessions(session_id,started_at_utc,venue,manifest) VALUES ('s','2026-12-07T00:00:00Z','kraken',?)",
+        [schedule.to_string()],
+    ).unwrap();
+    for (minute, outcome, fresh, signal) in [
+        (5, "warming_up", Some(true), None),
+        (10, "no_setup", Some(true), None),
+        (15, "regime_excluded", Some(true), None),
+        (20, "entry", Some(true), Some("e")),
+        (25, "no_setup", Some(false), None),
+        (30, "entry", Some(false), Some("lost")),
+        (35, "entry", None, Some("unknown")),
+        (40, "exit", Some(true), Some("x")),
+        (45, "other_interval", Some(true), None),
+        (50, "pending_entry", Some(true), None),
+        (51, "entry", Some(true), Some("off-grid")),
+    ] {
+        c.execute(
+            "INSERT INTO decision_closes(close_id,session_id,venue,symbol,interval_seconds,close_epoch,received_at_utc,disposition,quote_fresh)
+            VALUES (?1,'s','kraken','BTC/GBP',300,unixepoch('2026-12-07')+?1*60,?2,'evaluated',?3)",
+            rusqlite::params![minute,format!("2026-12-07T00:{minute:02}:01Z"), fresh],
+        ).unwrap();
+        c.execute(
+            "INSERT INTO decision_evaluations VALUES (?,'strategy_a','range_mean_reversion',?,?,NULL,NULL)",
+            rusqlite::params![minute, outcome, signal],
+        ).unwrap();
+    }
+    c.execute_batch("INSERT INTO signals VALUES ('e','2026-12-07T00:20:01Z','strategy','paper','BTC/GBP','BTC','GBP','buy','enter','0.8','intraday','fixture','{}');
+        INSERT INTO risk_rejections VALUES ('r','e','2026-12-07T00:20:01Z','cost_gate','expected move does not clear cost gate',NULL);").unwrap();
+    let v = report(&path);
+    assert_eq!(v["intervals"][0]["off_grid"], 1);
+    assert_eq!(v["intervals"][0]["stale_quotes"], 2);
+    let path = &v["strategies"][0]["entry_checks"];
+    assert_eq!(path["with_fresh_quote"], 3);
+    assert_eq!(path["proposals"], 3);
+    assert_eq!(path["priced_proposals"], 1);
+    assert_eq!(path["cost_refusals"], 1);
+    assert_eq!(path["unreconciled"], 2);
+    assert_eq!(path["ordered"], 0);
+    assert_eq!(path["filled"], 0);
+}
