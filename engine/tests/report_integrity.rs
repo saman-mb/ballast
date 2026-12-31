@@ -918,3 +918,151 @@ fn score_never_carries_an_invalid_cost_as_added_capital() {
     assert_eq!(score["weeks"][0]["invalid_cost_days"][0], "2025-01-12");
     assert!(score["window"].is_null());
 }
+
+fn score_two_weeks(ledger: &PaperLedger) -> serde_json::Value {
+    let report =
+        ballast_engine::report::weekly_score(ledger, Some("solo"), monday(), day(14).utc_date)
+            .unwrap();
+    serde_json::to_value(report).unwrap()
+}
+
+#[test]
+fn score_keeps_sunday_api_spend_after_a_missing_monday() {
+    let ledger = PaperLedger::open_in_memory().unwrap();
+    for i in 1..14 {
+        let mut row = idle(i);
+        if i == 6 {
+            row.estimated_api_cost_gbp = 100.into();
+        }
+        mark(&ledger, "solo", &row, 100, 100);
+    }
+    let result = score_two_weeks(&ledger);
+    assert_eq!(result["weeks"][0]["status"], "missing");
+    assert_eq!(result["weeks"][1]["observed_opening_after_api_gbp"], "0");
+    assert_eq!(result["weeks"][1]["status"], "invalid");
+    assert_eq!(result["flat_weeks"], 0);
+    assert!(result["window"].is_null());
+}
+
+#[test]
+fn score_carries_only_contiguous_spend_after_an_invalid_cost_or_balance_jump() {
+    let ledger = PaperLedger::open_in_memory().unwrap();
+    week_of_marks(&ledger, 0, 100, 100);
+    week_of_marks(&ledger, 1, 100, 108);
+    for (i, spend) in [(1, 12), (3, -1), (4, 5), (6, 15)] {
+        let mut row = idle(i);
+        row.estimated_api_cost_gbp = spend.into();
+        mark(&ledger, "solo", &row, 100, 100);
+    }
+    let invalid = score_two_weeks(&ledger);
+    assert_eq!(invalid["weeks"][1]["observed_opening_after_api_gbp"], "80");
+    assert_eq!(invalid["weeks"][1]["observed_return_fraction"], "0.1");
+    assert!(invalid["window"].is_null());
+
+    // Replace the bad spend with a new opening and valid spending after the jump.
+    let mut fresh = idle(3);
+    fresh.estimated_api_cost_gbp = 16.into();
+    mark(&ledger, "solo", &fresh, 95, 100);
+    let jump = score_two_weeks(&ledger);
+    assert_eq!(jump["weeks"][0]["discontinuous_days"][0], "2025-01-09");
+    assert_eq!(jump["weeks"][1]["observed_opening_after_api_gbp"], "64");
+    assert_eq!(jump["weeks"][1]["observed_return_fraction"], "0.125");
+    assert!(jump["window"].is_null());
+}
+
+#[test]
+fn score_requires_model_coverage_only_for_local_model_slots() {
+    use ballast_engine::report::{DayAccounting, ModelCoverage};
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("model.sqlite");
+    let ledger = PaperLedger::open(&path).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    for name in ["local_model_a", "local_model_b"] {
+        for i in 0..21 {
+            mark(&ledger, name, &idle(i), 100, 100);
+        }
+        for (start, end, usable) in [(7, 14, 0), (14, 21, 1440)] {
+            let metadata = DayAccounting {
+                model: Some(ModelCoverage {
+                    total: 1440,
+                    usable,
+                }),
+                ..Default::default()
+            };
+            connection
+                .execute(
+                    "UPDATE daily_stats SET accounting_json=?1
+                    WHERE account_id=?2 AND utc_date >= ?3 AND utc_date < ?4",
+                    rusqlite::params![
+                        serde_json::to_string(&metadata).unwrap(),
+                        name,
+                        day(start).utc_date.to_string(),
+                        day(end).utc_date.to_string()
+                    ],
+                )
+                .unwrap();
+        }
+        let report = score(weekly_score_command(&path, 0, 21).args(["--account", name]));
+        assert_eq!(report["weeks"][0]["status"], "invalid");
+        assert_eq!(report["weeks"][0]["partial_days"][0], "2025-01-06");
+        assert_eq!(report["weeks"][1]["status"], "invalid");
+        assert_eq!(report["weeks"][1]["partial_days"][0], "2025-01-13");
+        assert_eq!(report["weeks"][2]["status"], "complete");
+        assert_eq!(report["flat_weeks"], 1);
+        assert!(report["window"].is_null());
+        let prior =
+            ballast_engine::report::weekly_report(&ledger, Some(name), day(21).utc_date).unwrap();
+        assert_eq!(prior.accounts[name].complete_weeks, 2);
+    }
+}
+
+#[test]
+fn score_reads_only_requested_dates_and_the_preceding_close() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("bounded.sqlite");
+    let ledger = PaperLedger::open(&path).unwrap();
+    for i in -2..=7 {
+        mark(&ledger, "solo", &idle(i), 100, 100);
+    }
+    let connection = Connection::open(&path).unwrap();
+    let mut command = weekly_score_command(&path, 0, 7);
+    command.args(["--account", "solo"]);
+    for date in ["2025-01-04", "2025-01-13", "2025-01-05"] {
+        connection
+            .execute(
+                "UPDATE daily_stats SET accounting_json='broken' WHERE utc_date=?1",
+                [date],
+            )
+            .unwrap();
+        assert_eq!(score(&mut command)["complete_weeks"], 1);
+    }
+    connection
+        .execute(
+            "UPDATE daily_stats SET ending_equity_gbp='110' WHERE utc_date='2025-01-05'",
+            [],
+        )
+        .unwrap();
+    let jump = score(&mut command);
+    assert_eq!(jump["weeks"][0]["discontinuous_days"][0], "2025-01-06");
+    assert_eq!(jump["invalid_weeks"], 1);
+    connection
+        .execute(
+            "UPDATE daily_stats SET ending_equity_gbp='broken' WHERE utc_date='2025-01-05'",
+            [],
+        )
+        .unwrap();
+    assert!(!command.output().unwrap().status.success());
+    connection
+        .execute(
+            "UPDATE daily_stats SET ending_equity_gbp='100' WHERE utc_date='2025-01-05'",
+            [],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "UPDATE daily_stats SET accounting_json='broken' WHERE utc_date='2025-01-12'",
+            [],
+        )
+        .unwrap();
+    assert!(!command.output().unwrap().status.success());
+}

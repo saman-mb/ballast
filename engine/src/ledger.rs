@@ -921,10 +921,40 @@ impl PaperLedger {
         account_id: &str,
         limit_days: usize,
     ) -> Result<Vec<DailyRecord>, LedgerError> {
+        self.query_daily_records(account_id, limit_days, None)
+    }
+
+    pub(crate) fn daily_close(
+        &self,
+        account_id: &str,
+        date: NaiveDate,
+    ) -> Result<Option<Decimal>, LedgerError> {
+        let value: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT ending_equity_gbp FROM daily_stats WHERE account_id = ?1 AND utc_date = ?2",
+                params![account_id, date.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        value.as_deref().map(decimal).transpose()
+    }
+
+    pub(crate) fn query_daily_records(
+        &self,
+        account_id: &str,
+        limit_days: usize,
+        dates: Option<std::ops::Range<NaiveDate>>,
+    ) -> Result<Vec<DailyRecord>, LedgerError> {
         let accounting = if self.schema_version()? == 7 {
             "NULL"
         } else {
             "accounting_json"
+        };
+        let bounds = if dates.is_some() {
+            "AND utc_date >= ?3 AND utc_date < ?4"
+        } else {
+            ""
         };
         let mut stmt = self.conn.prepare(&format!(
             "SELECT utc_date, starting_equity_gbp, ending_equity_gbp, peak_equity_gbp,
@@ -932,12 +962,18 @@ impl PaperLedger {
                     max_intraday_drawdown_bps, cost_gate_rejections, stale_feed_seconds,
                     uptime_seconds, halt_count, profit_lock_count, regime_seconds_json,
                     estimated_api_cost_gbp, {accounting}
-             FROM daily_stats WHERE account_id = ?1 ORDER BY utc_date DESC LIMIT ?2"
+             FROM daily_stats WHERE account_id = ?1 {bounds} ORDER BY utc_date DESC LIMIT ?2"
         ))?;
-        let mut rows = stmt.query(params![
-            account_id,
-            i64::try_from(limit_days).unwrap_or(i64::MAX)
-        ])?;
+        let limit = i64::try_from(limit_days).unwrap_or(i64::MAX);
+        let mut rows = match dates {
+            Some(range) => stmt.query(params![
+                account_id,
+                limit,
+                range.start.to_string(),
+                range.end.to_string()
+            ])?,
+            None => stmt.query(params![account_id, limit])?,
+        };
         let mut records = Vec::new();
         while let Some(row) = rows.next()? {
             let money = |i: usize| decimal(&row.get::<_, String>(i)?);

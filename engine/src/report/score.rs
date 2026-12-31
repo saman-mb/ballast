@@ -6,7 +6,22 @@ use rust_decimal::{Decimal, MathematicalOps};
 use serde::Serialize;
 use std::{cmp::Ordering, collections::BTreeMap, error::Error};
 
-type Calendar = BTreeMap<NaiveDate, DailyRecord>;
+struct Calendar {
+    days: BTreeMap<NaiveDate, DailyRecord>,
+    prior: Option<(NaiveDate, Decimal)>,
+    requires_model: bool,
+}
+
+impl Calendar {
+    fn close(&self, date: NaiveDate) -> Option<Decimal> {
+        if let Some(row) = self.days.get(&date) {
+            return Some(row.ending_equity_gbp);
+        }
+        self.prior
+            .filter(|(day, _)| *day == date)
+            .map(|(_, amount)| amount)
+    }
+}
 
 fn fraction(net: Decimal, open: Decimal) -> Option<Decimal> {
     if open <= Decimal::ZERO {
@@ -75,12 +90,22 @@ impl Week {
     ) {
         let Some(rows) = calendars
             .iter()
-            .map(|calendar| calendar.get(&date))
+            .map(|calendar| calendar.days.get(&date))
             .collect::<Option<Vec<_>>>()
         else {
             self.missing_days.push(date);
+            *path = None;
             return;
         };
+        // Start a new series at the changed opening, retaining spend on that day.
+        if calendars.iter().zip(&rows).any(|(calendar, row)| {
+            date.pred_opt()
+                .and_then(|d| calendar.close(d))
+                .is_some_and(|prev| prev != row.starting_equity_gbp)
+        }) {
+            self.discontinuous_days.push(date);
+            *path = None;
+        }
         let open: Decimal = rows.iter().map(|r| r.starting_equity_gbp).sum();
         let close: Decimal = rows.iter().map(|r| r.ending_equity_gbp).sum();
         let cost: Decimal = rows.iter().map(|r| r.day.estimated_api_cost_gbp).sum();
@@ -93,8 +118,6 @@ impl Week {
         self.active_days += usize::from(rows.iter().any(|r| r.active()));
         *self.observed_api_cost_gbp.get_or_insert(Decimal::ZERO) += cost;
         *self.observed_net_after_api_gbp.get_or_insert(Decimal::ZERO) += close - open - cost;
-        wealth.close_day(close, cost);
-
         let stale: u64 = rows.iter().map(|r| r.day.stale_feed_seconds).sum();
         if stale != 0 {
             self.stale_days.push(date);
@@ -103,7 +126,11 @@ impl Week {
         if rows.iter().any(|r| r.legacy()) {
             self.legacy_days.push(date);
         }
-        if rows.iter().any(|r| r.partial(today)) {
+        if calendars.iter().zip(&rows).any(|(calendar, row)| {
+            row.partial(today)
+                || (calendar.requires_model
+                    && row.accounting.as_ref().is_none_or(|a| a.model.is_none()))
+        }) {
             self.partial_days.push(date);
         }
         if adjusted_open <= Decimal::ZERO
@@ -118,20 +145,15 @@ impl Week {
             .any(|r| r.day.estimated_api_cost_gbp < Decimal::ZERO)
         {
             self.invalid_cost_days.push(date);
+            *path = None;
+        } else {
+            wealth.close_day(close, cost);
         }
         if rows
             .iter()
             .any(|r| r.peak_equity_gbp < r.starting_equity_gbp.max(r.ending_equity_gbp))
         {
             self.invalid_mark_days.push(date);
-        }
-        // Offsetting changes to two accounts can conceal a transfer in the sum.
-        if calendars.iter().zip(rows).any(|(calendar, row)| {
-            date.pred_opt()
-                .and_then(|d| calendar.get(&d))
-                .is_some_and(|prev| prev.ending_equity_gbp != row.starting_equity_gbp)
-        }) {
-            self.discontinuous_days.push(date);
         }
     }
 
@@ -296,12 +318,23 @@ pub fn weekly_score(
     let snapshot = ledger.transaction()?;
     let mut calendars = Vec::new();
     for name in &score.accounts {
-        let calendar: Calendar = ledger
-            .load_daily_records(name, usize::MAX)?
+        let days: BTreeMap<_, _> = ledger
+            .query_daily_records(name, usize::MAX, Some(start..end_exclusive))?
             .into_iter()
             .map(|record| (record.day.utc_date, record))
             .collect();
-        calendars.push(calendar);
+        // Only the preceding close can affect the score, never that day's attribution.
+        let prior = match start.pred_opt() {
+            Some(day) if days.contains_key(&start) => {
+                ledger.daily_close(name, day)?.map(|value| (day, value))
+            }
+            _ => None,
+        };
+        calendars.push(Calendar {
+            days,
+            prior,
+            requires_model: matches!(name.as_str(), "local_model_a" | "local_model_b"),
+        });
     }
     snapshot.commit()?;
 
@@ -333,10 +366,6 @@ pub fn weekly_score(
                 .observed_net_after_api_gbp
                 .zip(week.observed_opening_after_api_gbp)
                 .and_then(|(net, open)| fraction(net, open));
-        }
-        // Carry known spend even if exhausted capital invalidated the week.
-        if !week.continuous() {
-            path = None;
         }
         score.weeks.push(week);
         first = until;
