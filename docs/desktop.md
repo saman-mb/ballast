@@ -1,8 +1,11 @@
 # Ballast Desktop
 
-Ballast Desktop is a Rust application for the paper engine. Its opening view combines the two control accounts. Shadow portfolios stay separate. The amounts in these screenshots come from the demonstration fixture.
+Ballast Desktop is a native Rust app built with [Rune](https://github.com/anomalyco/rune). Use it to follow paper trades, inspect the data behind each decision and compare strategies. **Portfolio** combines the two primary accounts. Experimental accounts have their own balances. All screenshots use simulated data.
 
-![The portfolio with weekly change, equity history, positions and activity](assets/desktop-portfolio.png)
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="assets/desktop-portfolio-light.png">
+  <img src="assets/desktop-portfolio.png" alt="The demo portfolio with weekly change, equity history, positions and activity" width="100%">
+</picture>
 
 ## First run
 
@@ -17,24 +20,29 @@ Open the packaged application or use `make desktop-run`. To explore without a da
 
 A fresh ledger starts **halted**. Inspect the venue, feed, market selection and Risk view first. To allow paper entries, stop the managed engine in Settings, wait for it to exit, select **Clear stopped switch**, enter an audit reason and confirm. Start the same profile again and check Risk. The running bridge refuses a clear. A separately managed engine keeps its own stop and clear procedure.
 
-The kill switch also blocks risk-reducing orders. A halt or shutdown can leave inventory open. Pausing new entries on a strategy slot is a separate operation. Check the exit owner on Strategies and Risk before changing a slot with inventory.
+The kill switch blocks new entries. Risk-reducing exits can still run while the engine is on. A halt or shutdown can leave inventory open. Pausing new entries on a strategy slot is a separate operation. Check the exit owner on Strategies and Risk before changing a slot with inventory.
 
 ## Using the app
 
-Press Command-K on macOS or Ctrl-K on Windows and Linux to navigate. Select an open position to inspect its chart. Sections can scroll at compact window sizes.
+Press `⌘ K` on macOS or `Ctrl K` on Windows and Linux. Type a screen name or market symbol, move with the arrow keys and press Enter. Escape dismisses the search. On smaller screens the sidebar collapses to icons. Hover for labels and scroll to reach lower sections.
 
-![The Markets screen showing closed candles, an EMA, volume and the history navigator](assets/desktop-markets.png)
+Select a position to open **Markets**. Use **Compare** for a second chart with its own indicators and a linked time cursor. **Replay** freezes the candle history and hides later quotes while you step through it. **Snapshot** saves the visible window as a PNG in your profile. Check for private data before sharing.
+
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="assets/desktop-markets-light.png">
+  <img src="assets/desktop-markets.png" alt="The Markets screen with closed candles, a moving average, volume and the history navigator" width="100%">
+</picture>
 
 | View | What it tells you |
 | --- | --- |
-| Portfolio | Control account equity, weekly change in UTC, cash, exposure, drawdown within the displayed history, recent fills and audit events. Mark recent activity reviewed to count later events in the available window. |
+| Portfolio | Primary account equity, weekly change in UTC, cash, exposure, drawdown in the loaded history, recent fills and audit events. Choose a time range to see the gain or loss between visible marks. Mark recent activity reviewed to count later events in the available window. |
 | Markets | Candles, alternate chart styles, volume, EMA, SMA, Bollinger bands, Donchian channels, VWAP, RSI, MACD, ATR and ADX. Pan, zoom, draw, compare, replay, take a snapshot or set a price alert. Indicator warmup depends on available bars. |
 | Strategies | Inspect the built-in library and preview a slot change. A separate setting controls paper comparisons. |
-| Activity | Inspect signals, rejections, fills, order history and decisions. Notes stay in the local desktop profile. |
-| Analytics | Review complete and partial weeks, costs and paired comparisons. Missing data and short histories limit what can be concluded. |
+| Activity | Inspect signals, rejections, fills, order history and decisions. Expand a fill to write a private note. Search includes your notes. |
+| Analytics | Browse daily changes on the UTC calendar. Review complete and partial weeks, costs and paired comparisons. Missing data and short histories limit what can be concluded. |
 | Analyst | Ask about portfolio changes, the latest fill, recent rejections, weekly performance, strategy, news, the macro calendar or indicators. Follow the evidence link to the relevant view. |
 | Research | Replay a compatible strategy on the selected market and interval. The simulator splits contiguous closed candles into time windows and repeats the analysis at a higher cost assumption. The latest 30 results stay in the profile. |
-| Risk | Check feed freshness, switch state, per-account flags, remaining inventory, exit ownership and model evidence. |
+| Risk | Check feed freshness, the last evaluated candle for each interval, switch state, account flags, remaining inventory and exit ownership. |
 | Settings | Select the source, appearance, clock, login behavior, notification hours, tray privacy and optional local model. |
 
 Recent history is bounded. The desktop requests snapshots about every two seconds and chart updates about every thirty seconds. Monitoring older engines gives only the series included in their telemetry. Chart estimates may differ from the engine's longer running indicators. Research uses simulated fills on the loaded sample and has no path to promote a strategy or trade. It cannot establish future profitability.
@@ -45,7 +53,7 @@ Closing the window hides it when a tray is available. Use the macOS menu bar, Wi
 
 **Quit Ballast Desktop** ends the UI and its alerts. The paper daemon remains separate. To stop the managed engine too, use Settings before quitting. Login startup and resuming an existing paper profile are separate opt-ins. Neither clears the switch. Sleep, shutdown and logout can interrupt monitoring.
 
-Linux requires an indicator host and X11 or XWayland for a recoverable tray. On a Wayland-only session or when no tray is available, closing exits the desktop. The application reports this in Settings.
+Linux needs a desktop indicator host for the tray. If the tray is unavailable, closing the window quits the desktop. Check **Settings → Workspace** for the current behavior.
 
 ## Analyst boundaries
 
@@ -57,7 +65,7 @@ In Settings, discover an existing local OpenAI-compatible server by port or sele
 
 ## Storage and architecture
 
-The default data directory comes from `directories::ProjectDirs`. Settings shows the resolved path. Preferences, optional history, study results and notes use `preferences.sqlite`. The managed engine has a separate `Paper/paper.sqlite`, config copies, local reports and its own session directory. Keep the entire profile off shared storage. Do not share session descriptors, logs, databases or unredacted screenshots.
+Open **Settings → Paper session** to find your profile. Preferences, chart layouts, optional history, study results and notes use `preferences.sqlite`. On first upgrade the app reads the previous window size and chart preferences from `layout.ron` when available. The old file stays in place. The managed engine has a separate `Paper/paper.sqlite`, config copies, local reports and its own session directory. Keep the entire profile off shared storage. Do not share session descriptors, logs, databases or unredacted screenshots.
 
 The desktop worker communicates with the opt-in engine service over authenticated loopback TCP on an ephemeral port. The per-session descriptor contains the connection material. Unix restricts the descriptor to the owner. On Windows use a private user profile with restricted inherited permissions. The client verifies the session and the engine checks the revision before applying a command. If another client changes state, refresh and review again. This transport is local to one machine. Never expose it via a proxy.
 
@@ -65,20 +73,35 @@ The TUI and standard daemon invocation continue to work independently. The deskt
 
 ## Development and packaging
 
-Use Rust 1.89 with rustfmt and Clippy. On macOS install the command line developer tools. On Ubuntu 24.04 use the GTK, AppIndicator, D-Bus, X11, Wayland and packaging prerequisites in [the desktop workflow](../.github/workflows/desktop.yml). On Windows use the MSVC Rust toolchain, C++ build tools and NSIS. A working graphics driver and graphical session are required for the UI. On Linux the AppImage uses the same host libraries as the Debian package, including GTK 3, libxkbcommon-x11, EGL, Vulkan and an AppIndicator library.
+Install Git and [rustup](https://rustup.rs/). Use the cargo and rustc shims from rustup on your PATH. The engine, protocol, client and terminal use [Rust 1.89.0](../rust-toolchain.toml). Entering `desktop/` selects [Rust 1.99.1](../desktop/rust-toolchain.toml) for the [pinned Rune revision](../desktop/Cargo.toml). The first build downloads the compiler, dependencies and Rune source. The Make targets below run from the repository root.
+
+- On macOS install the Xcode command line tools.
+- On Ubuntu 24.04 install the D-Bus, X11, Wayland, Vulkan and packaging prerequisites from the [desktop workflow](../.github/workflows/desktop.yml). The AppImage uses the same system libraries as the Debian package.
+- On Windows use the MSVC toolchain and C++ build tools. NSIS builds the installer. For the demo, run `cargo run --locked -- --demo` inside `desktop/`.
+
+A graphical session and compatible graphics driver are required to open the native app.
 
 | Command | Purpose |
 | --- | --- |
 | `make desktop-build` | Build the release application and copy the engine alongside it |
 | `make desktop-verify` | Run format, lint and test checks for the protocol, client, desktop, engine and TUI |
-| `make desktop-gallery` | Capture the nine demo screens into `desktop/target/gallery` on a graphical host |
+| `make desktop-gallery` | Render the welcome screen and all nine demo screens into `desktop/target/gallery` |
+| `make desktop-screenshots` | Refresh the light and dark Portfolio and Markets images in `docs/assets` at double resolution |
 | `make desktop-package` | Build the macOS app ZIP or x86-64 Linux Debian package and AppImage |
 
-On Windows run the following from the repository root in PowerShell.
+For a single capture, run the following from `desktop/`. Capture mode requires `--demo` and ignores saved profiles, including notes, local paths and account data. Use `--width` and `--height` for the logical window size and `--scale 1` or `--scale 2` for pixel density.
+
+```sh
+cargo run --locked -- --demo --page markets --theme light --scale 2 --capture markets.png
+```
+
+To build the Windows installer, run the following from the repository root in PowerShell.
 
 ```powershell
 cargo build --locked --release --manifest-path engine/Cargo.toml --bin ballast-engine
-cargo build --locked --release --manifest-path desktop/Cargo.toml --bin ballast-desktop
+Push-Location desktop
+cargo build --locked --release --bin ballast-desktop
+Pop-Location
 ./ops/desktop/package.ps1
 ```
 
@@ -88,9 +111,9 @@ The automated suite includes a local mock feed and desktop session tests. An add
 
 ```sh
 cargo build --locked --manifest-path engine/Cargo.toml --bin ballast-engine
-cargo build --locked --manifest-path desktop/Cargo.toml
+(cd desktop && cargo build --locked)
 cp engine/target/debug/ballast-engine desktop/target/debug/
-cargo test --locked --manifest-path desktop/Cargo.toml managed_profile_daemon_lifecycle -- --ignored
+(cd desktop && cargo test --locked managed_profile_daemon_lifecycle -- --ignored)
 ```
 
 Before treating a build as unattended, run an isolated 72-hour paper trial on the target system. Exercise close and reopen, sleep and wake, networking loss, engine restart, notification privacy, a failed model request and a second attachment. Check memory, reconnect behavior, state after login and duplicate-process prevention. Confirm the ledger matches the displayed control totals. A short smoke test does not cover that trial.

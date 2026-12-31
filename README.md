@@ -11,19 +11,22 @@ Would buying Bitcoin when it breaks above a recent high work better than buying 
 Ballast runs on your computer and never sends orders to an exchange. You don't need an exchange account, API keys, or an AI model.
 
 [![CI](https://github.com/saman-mb/ballast/actions/workflows/ci.yml/badge.svg)](https://github.com/saman-mb/ballast/actions/workflows/ci.yml)
-[![Rust 1.89](https://img.shields.io/badge/rust-1.89-orange.svg)](rust-toolchain.toml)
+[![Desktop builds](https://github.com/saman-mb/ballast/actions/workflows/desktop.yml/badge.svg)](https://github.com/saman-mb/ballast/actions/workflows/desktop.yml)
 
 ## Try the desktop demo
 
-Install [Rust](https://rustup.rs/), Make, and the [desktop build tools for your platform](docs/desktop.md#development-and-packaging). Then run this from the repository root.
+Install [Rust with rustup](https://rustup.rs/), Make, Git, and the [desktop build tools for your platform](docs/desktop.md#development-and-packaging). Then run this from the repository root.
 
 ```sh
 make desktop-demo
 ```
 
-The demo uses sample data. Start in **Portfolio** to see how the balance changed, then open **Activity** to inspect individual decisions.
+The demo uses simulated data. Hover over the **Portfolio** chart to inspect a fill, click a position to open **Markets**, or search for a decision in **Activity**. Press `⌘ K` on Mac or `Ctrl K` on Windows and Linux to jump to a screen or market.
 
-![Ballast desktop demo showing the portfolio value over time, an open Bitcoin position, fees, and recent activity](docs/assets/desktop-portfolio.png)
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/desktop-portfolio-light.png">
+  <img src="docs/assets/desktop-portfolio.png" alt="Ballast demo showing the balance over time, an open Bitcoin position, fees and recent activity" width="100%">
+</picture>
 
 To follow current prices, run `make desktop-run` and create a local paper portfolio. The [desktop guide](docs/desktop.md) walks through setup, monitoring, and stopping a session.
 
@@ -64,7 +67,7 @@ The [weekly report](docs/paper-reports.md) marks partial weeks as incomplete. To
 
 ## Contributing
 
-Read the [contributor rules](AGENTS.md) before making changes. The repository pins Rust 1.89.0 with rustfmt and Clippy. For the engine and terminal checks, install [gitleaks 8.30.1](https://github.com/gitleaks/gitleaks/releases/tag/v8.30.1) and run the following in a Python 3 virtual environment.
+Read the [contributor rules](AGENTS.md) before making changes. Ballast uses Rust 1.89.0 for the engine and terminal. The native [Rune desktop app](docs/desktop.md) uses Rust 1.99.1. The Make targets select the right toolchain through rustup. For the engine and terminal checks, install [gitleaks 8.30.1](https://github.com/gitleaks/gitleaks/releases/tag/v8.30.1) and run the following in a Python 3 virtual environment.
 
 ```sh
 python3 -m pip install -r tests/requirements.txt
