@@ -1,87 +1,70 @@
-<p align="center">
-  <img src="docs/assets/readme-header.jpg" alt="Technical nautical illustration of a brass ship hull and weighted ballast keel cutting through dark slate waves beside the ballast wordmark" width="100%">
-</p>
+# Ballast
 
-<p align="center">
-  <a href="https://github.com/saman-mb/ballast/actions/workflows/ci.yml"><img src="https://github.com/saman-mb/ballast/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-1.89-orange.svg" alt="Rust 1.89"></a>
-  <img src="https://img.shields.io/badge/status-scaffold-yellow.svg" alt="Status: scaffold">
-  <img src="https://img.shields.io/badge/mode-paper--first-blue.svg" alt="Mode: paper-first">
-  <img src="https://img.shields.io/badge/market-crypto%2024%2F7-teal.svg" alt="Market: crypto 24/7">
-</p>
+**Ballast lets you test crypto trading strategies with real market prices and simulated money.** This is called *paper trading*.
 
-<p align="center"><strong>Paper-first 24/7 trading scaffold. The Rust engine owns risk; the agent layer only emits signals.</strong></p>
+Would buying Bitcoin when it breaks above a recent high work better than buying after a sharp dip? Run both strategies side by side, see why each made or skipped a trade, and compare their results after fees.
 
-24/7 trading scaffold for always-on hosts. A deterministic Rust engine owns risk limits, the kill switch, broker calls, and the audit log. A slower agent layer may only emit structured JSON signals. The first market is crypto on Kraken and Coinbase Advanced, and the default mode is paper.
+Ballast runs on your computer and never sends orders to an exchange. You don't need an exchange account, API keys, or an AI model.
 
-Use `run` for the paper daemon and `weekly-report` for complete UTC weeks. The [Kraken study](docs/market-study.md) found insufficient evidence for dependable weekly profit. See [architecture](docs/architecture.md) and the [local model experiment](docs/context-pilot.md) before interpreting comparisons.
+[![CI](https://github.com/saman-mb/ballast/actions/workflows/ci.yml/badge.svg)](https://github.com/saman-mb/ballast/actions/workflows/ci.yml)
+[![Rust 1.89](https://img.shields.io/badge/rust-1.89-orange.svg)](rust-toolchain.toml)
 
-## Safety invariants
+## Try the desktop demo
 
-- The process starts in paper mode. `enforce_scaffold_mode` rejects live mode.
-- A new paper ledger starts halted. Only an audited operator clear can release the global switch.
-- The daemon uses `PaperFillBroker`. Private order routing remains unavailable.
-- Risk ceilings live in `engine/src/risk.rs`. The agent prompt is not a place for those numbers.
-- The broker trait has no withdraw, transfer, or key-export method.
-- Broker and model secrets belong in the macOS Keychain. Example env files hold labels only.
-- Trade-only exchange keys, with withdrawals disabled at the venue, are the intended live credential. A ring-fenced sub-account comes before any live order.
-- Fill records carry UTC timestamps, asset quantities, fees, and GBP value plus FX rate so a later export can support UK CGT matching.
+Install [Rust](https://rustup.rs/), Make, and the [desktop build tools for your platform](docs/desktop.md#development-and-packaging). Then run this from the repository root.
 
-## Repository layout
+```sh
+make desktop-demo
+```
 
-| Path | Role |
+The demo uses sample data. Start in **Portfolio** to see how the balance changed, then open **Activity** to inspect individual decisions.
+
+![Ballast desktop demo showing the portfolio value over time, an open Bitcoin position, fees, and recent activity](docs/assets/desktop-portfolio.png)
+
+To follow current prices, run `make desktop-run` and create a local paper portfolio. The [desktop guide](docs/desktop.md) walks through setup, monitoring, and stopping a session.
+
+## How paper trading works
+
+1. **Watch the market.** Ballast reads public prices from exchanges such as Kraken and Coinbase Advanced. You can leave it running around the clock.
+2. **Check each trade.** Built-in strategies suggest when to buy or sell. The Rust engine checks each suggestion against the risk rules and the kill switch. An optional AI agent can suggest trades but cannot place orders or change the rules.
+3. **Simulate the result.** Ballast models fees, delays, and the possibility that only part of an order goes through. It saves decisions and trades in a local SQLite database so you can review them later.
+
+New paper portfolios start with the kill switch on. Clearing it requires a recorded reason. **Live trading is disabled.** See [risk and safety controls](docs/risk-and-security.md) for details.
+
+Simulated results can't predict future returns. The [historical study of Kraken markets](docs/market-study.md) found too little evidence to support a claim of dependable weekly profit.
+
+## Run a short trial in the terminal
+
+This trial follows Bitcoin and Ether prices in British pounds on Kraken. You'll need Rust, Python 3, and an internet connection. Run both commands from the repository root.
+
+```sh
+cargo build --locked --release --manifest-path engine/Cargo.toml
+python3 ops/paper_validation.py --seconds 130
+```
+
+The script prints a new folder under `engine/target/`. It clears the kill switch with a recorded reason and enables experimental portfolios only for that trial. After 130 seconds it stops the engine and writes `result.json` and `weekly.json` in the same folder.
+
+Open `result.json` and look for `"quotes_seen": true` and a `decisions` count above zero. A short run can finish without a trade. Omitting `--seconds` runs a 24-hour check.
+
+The [weekly report](docs/paper-reports.md) marks partial weeks as incomplete. To compare weekly results, record a full Monday through Sunday in UTC.
+
+## Explore the project
+
+| I want to… | Start here |
 | --- | --- |
-| `engine/` | Rust crate. Config, risk, signal validation, broker trait, kill switch, in-memory audit log. |
-| `agent/` | Signal-layer contract (`schemas/signal.schema.json`) and optional OpenAI-compatible client docs. |
-| `schemas/` | JSON Schemas for signals, orders, risk config, and audit events. |
-| `config/` | Example env, risk ceilings, and the liquid-pair allowlist. |
-| `ops/launchd/` | macOS launchd template and a non-destructive install stub. |
-| `db/` | SQLite audit schema. The engine does not open it yet. |
-| `backtest/` | Placeholder for a paper replay harness. |
-| `tests/` | Schema sanity check for the JSON Schemas and example documents. |
-| `docs/` | Architecture, risk, brokers, observability, and the roadmap. |
+| Understand the trading rules | [Built-in strategies](docs/strategies.md) |
+| Run a longer paper session | [Paper trading runbook](docs/paper-soak-runbook.md) |
+| See how trades and risk checks work | [Architecture](docs/architecture.md) and [Rust engine](engine/) |
+| Explore the optional model experiments | [Local model study](docs/context-pilot.md) and [signal format](schemas/signal.schema.json) |
+| Work on the interface | [Desktop app](desktop/) and [terminal app](tui/) |
 
-## Local setup
+## Contributing
 
-Rust is pinned to 1.89.0 in `rust-toolchain.toml`, with rustfmt and clippy. Schema checks need Python 3 and the packages in `tests/requirements.txt`. The secret scan needs the open-source [gitleaks](https://github.com/gitleaks/gitleaks) CLI at 8.30.1 (a binary from the GitHub release; no license key).
+Read the [contributor rules](AGENTS.md) before making changes. The repository pins Rust 1.89.0 with rustfmt and Clippy. For the engine and terminal checks, install [gitleaks 8.30.1](https://github.com/gitleaks/gitleaks/releases/tag/v8.30.1) and run the following in a Python 3 virtual environment.
 
 ```sh
 python3 -m pip install -r tests/requirements.txt
 make check
 ```
 
-## Paper workflow
-
-Build both crates and run an isolated validation from the repository root.
-
-```sh
-cargo build --locked --release --manifest-path engine/Cargo.toml
-cargo build --locked --release --manifest-path tui/Cargo.toml
-python3 ops/paper_validation.py --seconds 130
-```
-
-The script creates a new paper ledger under `engine/target/`, records a reason to clear that fixture only, and enables experimental portfolios there. Omit the duration for a 24-hour check. It stops its own processes and writes a report. This trial checks the paper daemon only. The [Cutter-LM experiment](docs/context-pilot.md) runs offline.
-
-Read a weekly report from a migrated paper ledger.
-
-```sh
-engine/target/release/ballast-engine weekly-report --db PATH
-```
-
-The daemon loads reviewed files under `config/`. Keep `BALLAST_MODE=paper`. Context steering defaults off and can only change shadow portfolios. Live routing remains disabled. The launchd helper prints instructions only.
-
-## Make targets
-
-| Target | Action |
-| --- | --- |
-| `make fmt` | `cargo fmt` for `engine/` |
-| `make lint` | `cargo clippy --all-targets -- -D warnings` |
-| `make test` | schema sanity check, then `cargo test --all-targets` |
-| `make secret-scan` | gitleaks over git history and the working tree |
-| `make check` | format check, lint, test, and secret scan |
-
-`AGENTS.md` is the contributor rule set. `docs/roadmap.md` is the phase order from this scaffold through a tiny-cap live account.
-
-## Ballast Desktop
-
-Use `make desktop-demo` for the simulated portfolio or `make desktop-run` for the native paper workstation. [Desktop guide](docs/desktop.md) covers local sessions, monitoring an existing engine, settings, the tray, and platform builds. The TUI remains independent.
+`make check` checks formatting, runs Clippy and the tests, validates the JSON schemas, and scans for secrets. Use `make desktop-verify` for desktop and shared library changes.
