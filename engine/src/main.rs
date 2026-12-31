@@ -11,7 +11,7 @@ use ballast_engine::live::{
     engine_preflight, startup_kill_switch, CredentialLabels, EngineSecretSource, LiveVenue,
     PreflightInput, UnqueryableScopeProbe,
 };
-use ballast_engine::report::{daily_report, render_markdown, weekly_report};
+use ballast_engine::report::{daily_report, render_markdown, weekly_report, weekly_score};
 use ballast_engine::runtime::{
     cli_clear, cli_halt, cli_list_strategies, cli_set_autonomy, cli_set_strategy, cli_status,
     run_daemon_until_shutdown, run_desktop_daemon, DaemonConfig,
@@ -127,6 +127,20 @@ enum Command {
         /// Limit the output to one paper account and its matched control.
         #[arg(long)]
         account: Option<String>,
+    },
+    /// Score the paper controls on an explicit UTC calendar, including gaps.
+    WeeklyScore {
+        #[arg(long, default_value = "data/ballast.sqlite")]
+        db: PathBuf,
+        /// Inspect one account in isolation instead of the two controls.
+        #[arg(long)]
+        account: Option<String>,
+        /// First included UTC date (YYYY-MM-DD).
+        #[arg(long)]
+        start: chrono::NaiveDate,
+        /// First excluded UTC date (YYYY-MM-DD).
+        #[arg(long)]
+        end_exclusive: chrono::NaiveDate,
     },
     /// Print 30-day rollup summary from SQLite.
     Rollup {
@@ -335,6 +349,20 @@ async fn main() {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&report).unwrap_or_else(|e| report_error(e))
+            );
+        }
+        Command::WeeklyScore {
+            db,
+            account,
+            start,
+            end_exclusive,
+        } => {
+            let ledger = PaperLedger::open_read_only(&db).unwrap_or_else(|e| report_error(e));
+            let score = weekly_score(&ledger, account.as_deref(), start, end_exclusive)
+                .unwrap_or_else(|e| report_error(e));
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&score).unwrap_or_else(|e| report_error(e))
             );
         }
         Command::Report { db, account } => print_daily_report(db, account, 30, false),

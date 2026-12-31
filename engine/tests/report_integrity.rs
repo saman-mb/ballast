@@ -491,3 +491,430 @@ fn nominal_uptime_cannot_hide_missing_model_evidence() {
         assert_eq!(row.partial(today), partial);
     }
 }
+
+fn weekly_score_command(path: &std::path::Path, start: i64, end: i64) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ballast-engine"));
+    command
+        .arg("weekly-score")
+        .arg("--db")
+        .arg(path)
+        .arg("--start")
+        .arg(day(start).utc_date.to_string())
+        .arg("--end-exclusive")
+        .arg(day(end).utc_date.to_string());
+    command
+}
+
+fn score(command: &mut Command) -> serde_json::Value {
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn score_keeps_missing_first_and_last_weeks_in_the_calendar() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("calendar.sqlite");
+    let ledger = PaperLedger::open(&path).unwrap();
+    for i in 7..14 {
+        let open = 100 + i - 7;
+        ledger
+            .upsert_daily_stats(
+                "solo",
+                &day(i),
+                open.into(),
+                (open + 1).into(),
+                (open + 1).into(),
+            )
+            .unwrap();
+    }
+    let report = score(weekly_score_command(&path, 0, 21).args(["--account", "solo"]));
+    assert_eq!(report["accounts"], serde_json::json!(["solo"]));
+    assert_eq!(report["scheduled_full_weeks"], 3);
+    assert_eq!(report["missing_weeks"], 2);
+    assert_eq!(report["weeks"][0]["monday_utc"], "2025-01-06");
+    assert_eq!(
+        report["weeks"][0]["missing_days"].as_array().unwrap().len(),
+        7
+    );
+    assert_eq!(report["weeks"][1]["status"], "complete");
+    assert_eq!(report["weeks"][2]["missing_days"][6], "2025-01-26");
+    assert_eq!(report["weeks"][2]["status"], "missing");
+    assert_eq!(report["flat_weeks"], 1);
+    assert_eq!(report["complete_weeks"], 1);
+    assert!(report["window"].is_null());
+}
+
+#[test]
+fn score_rejects_empty_or_reversed_windows_and_never_creates_a_ledger() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("missing.sqlite");
+    let missing = weekly_score_command(&path, 0, 7).output().unwrap();
+    assert!(!missing.status.success());
+    assert!(!path.exists());
+    PaperLedger::open(&path).unwrap();
+    for end in [0, -1] {
+        let invalid = weekly_score_command(&path, 0, end).output().unwrap();
+        assert!(!invalid.status.success());
+        assert!(String::from_utf8_lossy(&invalid.stderr)
+            .contains("--start must precede --end-exclusive"));
+    }
+}
+
+fn mark(ledger: &PaperLedger, account: &str, row: &DailyDayInput, open: i64, close: i64) {
+    ledger
+        .upsert_daily_stats(
+            account,
+            row,
+            open.into(),
+            close.into(),
+            open.max(close).into(),
+        )
+        .unwrap();
+}
+
+fn idle(i: i64) -> DailyDayInput {
+    DailyDayInput {
+        trade_count: 0,
+        win_count: 0,
+        realized_pnl_gbp: Decimal::ZERO,
+        fees_gbp: Decimal::ZERO,
+        slippage_gbp: Decimal::ZERO,
+        estimated_api_cost_gbp: Decimal::ZERO,
+        ..day(i)
+    }
+}
+
+#[test]
+fn score_weights_only_the_controls_by_equity_and_keeps_idle_weeks() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("controls.sqlite");
+    let ledger = PaperLedger::open(&path).unwrap();
+    for i in 0..21 {
+        // 100 + 900 opens. The first week gains 30 less 5 of API costs.
+        // The second loses 41 on carried wealth of 1025, with no new fills.
+        let mut a = idle(i);
+        let mut b = idle(i);
+        if i == 6 {
+            a = day(i);
+            b = day(i);
+            a.estimated_api_cost_gbp = 2.into();
+            b.estimated_api_cost_gbp = 3.into();
+        }
+        mark(
+            &ledger,
+            "strategy_a",
+            &a,
+            if i <= 6 { 100 } else { 110 },
+            if i < 6 { 100 } else { 110 },
+        );
+        let (open, close) = match i {
+            0..=5 => (900, 900),
+            6 => (900, 920),
+            7 => (920, 879),
+            _ => (879, 879),
+        };
+        mark(&ledger, "strategy_b", &b, open, close);
+        mark(&ledger, "strategy_a_shadow", &day(i), 500, 1500);
+        mark(&ledger, "strategy_b_shadow", &day(i), 500, 1500);
+    }
+    let report = score(&mut weekly_score_command(&path, 0, 21));
+    assert_eq!(
+        report["accounts"],
+        serde_json::json!(["strategy_a", "strategy_b"])
+    );
+    assert_eq!(report["complete_weeks"], 3);
+    assert_eq!(report["active_weeks"], 1);
+    assert_eq!(report["positive_weeks"], 1);
+    assert_eq!(report["negative_weeks"], 1);
+    assert_eq!(report["flat_weeks"], 1);
+    assert_eq!(report["known_positive_scheduled_pct"], "33.33");
+    let weeks = &report["weeks"];
+    assert_eq!(weeks[0]["active_days"], 1);
+    assert_eq!(weeks[0]["observed_net_after_api_gbp"], "25");
+    assert_eq!(weeks[0]["observed_api_cost_gbp"], "5");
+    assert_eq!(weeks[0]["observed_return_fraction"], "0.025");
+    assert_eq!(weeks[1]["observed_return_fraction"], "-0.04");
+    assert_eq!(weeks[1]["observed_opening_after_api_gbp"], "1025");
+    assert_eq!(weeks[1]["active_days"], 0);
+    assert_eq!(weeks[1]["outcome"], "negative");
+    assert_eq!(weeks[2]["outcome"], "flat");
+    assert_eq!(report["window"]["opening_gbp"], "1000");
+    assert_eq!(report["window"]["closing_after_api_gbp"], "984");
+    assert_eq!(report["window"]["return_fraction"], "-0.016");
+    assert_eq!(report["window"]["max_daily_drawdown_fraction"], "0.04");
+    assert_eq!(report["window"]["estimated_api_cost_gbp"], "5");
+}
+
+#[test]
+fn score_carries_daily_drawdown_across_monday_and_both_partial_tails() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("tails.sqlite");
+    let ledger = PaperLedger::open(&path).unwrap();
+    mark(&ledger, "solo", &idle(6), 100, 95);
+    mark(&ledger, "solo", &idle(7), 95, 90);
+    let report = score(weekly_score_command(&path, 6, 8).args(["--account", "solo"]));
+    assert_eq!(report["scheduled_full_weeks"], 0);
+    assert_eq!(report["partial_weeks"], 2);
+    assert_eq!(report["weeks"][0]["status"], "partial");
+    assert_eq!(report["weeks"][1]["observed_net_after_api_gbp"], "-5");
+    assert_eq!(report["negative_weeks"], 0);
+    assert_eq!(
+        report.get("downside_rms_fraction"),
+        Some(&serde_json::Value::Null)
+    );
+    assert_eq!(
+        report.get("worst_week_return_fraction"),
+        Some(&serde_json::Value::Null)
+    );
+    assert_eq!(
+        report["known_positive_scheduled_pct"],
+        serde_json::Value::Null
+    );
+    assert_eq!(report["window"]["net_after_api_gbp"], "-10");
+    assert_eq!(report["window"]["return_fraction"], "-0.1");
+    assert_eq!(report["window"]["max_daily_drawdown_fraction"], "0.1");
+}
+
+#[test]
+fn score_detects_offsetting_monday_capital_jumps_even_at_window_start() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("capital.sqlite");
+    let ledger = PaperLedger::open(&path).unwrap();
+    for i in 0..14 {
+        let a = if i < 7 { 100 } else { 90 };
+        mark(&ledger, "strategy_a", &idle(i), a, a);
+        mark(&ledger, "strategy_b", &idle(i), 200 - a, 200 - a);
+    }
+    for start in [0, 7] {
+        let report = score(&mut weekly_score_command(&path, start, 14));
+        assert_eq!(report["invalid_weeks"], 1);
+        assert_eq!(report["flat_weeks"], if start == 0 { 1 } else { 0 });
+        let week = report["weeks"].as_array().unwrap().last().unwrap();
+        assert_eq!(week["status"], "invalid");
+        assert_eq!(
+            week["discontinuous_days"],
+            serde_json::json!(["2025-01-13"])
+        );
+        assert!(week["outcome"].is_null());
+        assert!(week["observed_return_fraction"].is_null());
+        assert!(report["window"].is_null());
+    }
+    let solo = score(weekly_score_command(&path, 0, 14).args(["--account", "strategy_a"]));
+    assert_eq!(solo["weeks"][1]["observed_opening_after_api_gbp"], "90");
+    assert_eq!(solo["weeks"][1]["observed_net_after_api_gbp"], "0");
+    assert_eq!(solo["invalid_weeks"], 1);
+    assert!(solo["window"].is_null());
+}
+
+#[test]
+fn score_keeps_provisional_marks_visible_and_excludes_stale_partial_and_legacy_weeks() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("coverage.sqlite");
+    let ledger = PaperLedger::open(&path).unwrap();
+    for i in 0..28 {
+        let mut row = idle(i);
+        if i == 2 {
+            row.stale_feed_seconds = 1;
+        }
+        if i == 9 {
+            row.uptime_seconds = 86399;
+        }
+        mark(&ledger, "solo", &row, 100 + i, 101 + i);
+    }
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE daily_stats SET accounting_json=NULL WHERE utc_date='2025-01-22'",
+            [],
+        )
+        .unwrap();
+    let report = score(weekly_score_command(&path, 0, 28).args(["--account", "solo"]));
+    assert_eq!(report["complete_weeks"], 1);
+    assert_eq!(report["invalid_weeks"], 3);
+    assert_eq!(report["positive_weeks"], 1);
+    assert_eq!(report["known_positive_scheduled_pct"], "25");
+    let weeks = &report["weeks"];
+    assert_eq!(weeks[0]["observed_days"], 7);
+    assert_eq!(weeks[0]["stale_days"][0], "2025-01-08");
+    assert_eq!(weeks[0]["stale_feed_account_seconds"], 1);
+    assert_eq!(weeks[0]["observed_return_fraction"], "0.07");
+    assert!(weeks[0]["outcome"].is_null());
+    assert_eq!(weeks[1]["partial_days"][0], "2025-01-15");
+    assert_eq!(weeks[2]["legacy_days"][0], "2025-01-22");
+    assert_eq!(weeks[3]["outcome"], "positive");
+    assert!(report["window"].is_null());
+}
+
+#[test]
+fn score_withholds_ratios_on_unfunded_and_unobserved_accounts() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("undefined.sqlite");
+    let ledger = PaperLedger::open(&path).unwrap();
+    for i in 0..7 {
+        mark(&ledger, "strategy_a", &idle(i), 0, 0);
+        mark(&ledger, "strategy_a_shadow", &idle(i), 100, 100);
+    }
+    let control = score(&mut weekly_score_command(&path, 0, 7));
+    assert_eq!(control["missing_weeks"], 1);
+    assert_eq!(control["weeks"][0]["observed_days"], 0);
+    assert!(control["weeks"][0]["observed_net_after_api_gbp"].is_null());
+    let solo = score(weekly_score_command(&path, 0, 7).args(["--account", "strategy_a"]));
+    assert_eq!(solo["invalid_weeks"], 1);
+    assert_eq!(solo["missing_weeks"], 0);
+    assert_eq!(solo["weeks"][0]["invalid_capital_days"][0], "2025-01-06");
+    assert!(solo["weeks"][0]["observed_return_fraction"].is_null());
+    assert!(solo["window"].is_null());
+}
+
+#[test]
+fn score_is_accounting_only_even_with_complete_reports() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("accounting.sqlite");
+    let ledger = PaperLedger::open(&path).unwrap();
+    for i in 0..7 {
+        mark(&ledger, "solo", &idle(i), 100, 100);
+    }
+    let report = score(weekly_score_command(&path, 0, 7).args(["--account", "solo"]));
+    assert_eq!(report["flat_weeks"], 1);
+    assert_eq!(
+        report["basis"],
+        "daily_ledger_marks_after_estimated_api_costs"
+    );
+    assert_eq!(report["execution_coverage"], "unverified");
+    assert_eq!(report["downside_rms_fraction"], "0");
+    assert_eq!(
+        report.get("liquidation_return_fraction"),
+        Some(&serde_json::Value::Null)
+    );
+}
+
+fn week_of_marks(ledger: &PaperLedger, week: i64, open: i64, close: i64) {
+    for i in 0..7 {
+        mark(
+            ledger,
+            "solo",
+            &idle(week * 7 + i),
+            open,
+            if i == 6 { close } else { open },
+        );
+    }
+}
+
+#[test]
+fn score_measures_downside_against_all_complete_weeks_and_never_rolls_through_a_gap() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("downside.sqlite");
+    let ledger = PaperLedger::open(&path).unwrap();
+    // +25%, 0%, missing, -40%, 0% gives a downside RMS of 20% over four complete weeks.
+    week_of_marks(&ledger, 0, 100, 125);
+    week_of_marks(&ledger, 1, 125, 125);
+    week_of_marks(&ledger, 3, 125, 75);
+    week_of_marks(&ledger, 4, 75, 75);
+    let report = score(weekly_score_command(&path, 0, 35).args(["--account", "solo"]));
+    assert_eq!(report["downside_rms_fraction"], "0.2");
+    assert_eq!(report["worst_week_return_fraction"], "-0.4");
+    assert_eq!(report["worst_5pct_mean_return_fraction"], "-0.4");
+    assert_eq!(report["longest_nonpositive_run"], 2);
+    assert_eq!(
+        report.get("worst_four_week_return_fraction"),
+        Some(&serde_json::Value::Null)
+    );
+    assert_eq!(report["known_positive_scheduled_pct"], "20");
+    assert!(report["window"].is_null());
+}
+
+#[test]
+fn score_uses_the_worst_twentieth_rounded_up_and_links_four_consecutive_weeks() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("tail-risk.sqlite");
+    let ledger = PaperLedger::open(&path).unwrap();
+    week_of_marks(&ledger, 0, 100, 125);
+    week_of_marks(&ledger, 1, 125, 125);
+    week_of_marks(&ledger, 2, 125, 75);
+    week_of_marks(&ledger, 3, 75, 75);
+    week_of_marks(&ledger, 4, 75, 60);
+    for i in 5..21 {
+        week_of_marks(&ledger, i, 60, 60);
+    }
+    let report = score(weekly_score_command(&path, 0, 147).args(["--account", "solo"]));
+    // Two outcomes in the tail, -40% and -20%. The worst four-week stretch took 125 to 60.
+    assert_eq!(report["worst_5pct_mean_return_fraction"], "-0.3");
+    assert_eq!(report["worst_four_week_return_fraction"], "-0.52");
+    assert_eq!(report["longest_nonpositive_run"], 20);
+    assert_eq!(report["window"]["max_daily_drawdown_fraction"], "0.52");
+}
+
+#[test]
+fn score_rejects_an_opening_exhausted_by_prior_api_spend() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("untrusted.sqlite");
+    let ledger = PaperLedger::open(&path).unwrap();
+    for i in 0..21 {
+        let mut row = idle(i);
+        if i == 6 {
+            row.estimated_api_cost_gbp = 100.into();
+        }
+        mark(&ledger, "solo", &row, 100, 100);
+    }
+    let report = score(weekly_score_command(&path, 0, 21).args(["--account", "solo"]));
+    assert_eq!(report["weeks"][0]["observed_return_fraction"], "-1");
+    assert_eq!(report["weeks"][1]["invalid_capital_days"][0], "2025-01-13");
+    assert_eq!(report["invalid_weeks"], 2);
+    assert_eq!(report["flat_weeks"], 0);
+    assert!(report["window"].is_null());
+}
+
+#[test]
+fn score_excludes_marks_above_the_recorded_peak() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("mark.sqlite");
+    let ledger = PaperLedger::open(&path).unwrap();
+    week_of_marks(&ledger, 0, 100, 100);
+    ledger
+        .upsert_daily_stats("solo", &idle(1), 100.into(), 100.into(), 99.into())
+        .unwrap();
+    let corrupt = score(weekly_score_command(&path, 0, 7).args(["--account", "solo"]));
+    assert_eq!(corrupt["weeks"][0]["invalid_mark_days"][0], "2025-01-07");
+    assert_eq!(corrupt["invalid_weeks"], 1);
+    assert!(corrupt["window"].is_null());
+}
+
+#[test]
+fn score_keeps_a_subpenny_loss_in_both_sign_and_downside() {
+    let ledger = PaperLedger::open_in_memory().unwrap();
+    week_of_marks(&ledger, 0, 100, 100);
+    let mut row = idle(6);
+    row.estimated_api_cost_gbp = Decimal::new(1, 13);
+    mark(&ledger, "solo", &row, 100, 100);
+    let report =
+        ballast_engine::report::weekly_score(&ledger, Some("solo"), monday(), day(7).utc_date)
+            .unwrap();
+    let score = serde_json::to_value(report).unwrap();
+    assert_eq!(score["negative_weeks"], 1);
+    assert_eq!(score["worst_week_return_fraction"], "-0.000000000000001");
+    assert_eq!(score["downside_rms_fraction"], "0.000000000000001");
+}
+
+#[test]
+fn score_never_carries_an_invalid_cost_as_added_capital() {
+    let ledger = PaperLedger::open_in_memory().unwrap();
+    week_of_marks(&ledger, 0, 100, 100);
+    week_of_marks(&ledger, 1, 100, 110);
+    let mut row = idle(6);
+    row.estimated_api_cost_gbp = (-10).into();
+    mark(&ledger, "solo", &row, 100, 100);
+    let report =
+        ballast_engine::report::weekly_score(&ledger, Some("solo"), monday(), day(14).utc_date)
+            .unwrap();
+    let score = serde_json::to_value(report).unwrap();
+    assert_eq!(score["invalid_weeks"], 1);
+    assert_eq!(score["weeks"][1]["observed_opening_after_api_gbp"], "100");
+    assert_eq!(score["weeks"][1]["observed_return_fraction"], "0.1");
+    assert_eq!(score["weeks"][0]["invalid_cost_days"][0], "2025-01-12");
+    assert!(score["window"].is_null());
+}
