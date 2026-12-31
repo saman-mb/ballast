@@ -112,7 +112,7 @@ impl KrakenAdapter {
         #[derive(Debug, Deserialize)]
         struct KrakenOhlcRestResp {
             error: Vec<String>,
-            result: Option<BTreeMap<String, serde_json::Value>>,
+            result: Option<OhlcSeries>,
         }
 
         let resp: KrakenOhlcRestResp = serde_json::from_str(raw_json)
@@ -120,15 +120,14 @@ impl KrakenAdapter {
         if !resp.error.is_empty() {
             return Err(AdapterError::Transient(resp.error.join("; ")));
         }
-        let result = resp
+        let OhlcSeries { pair, rows } = resp
             .result
             .ok_or_else(|| AdapterError::Transient("missing result in kraken ohlc".to_owned()))?;
-        let rows = result
-            .iter()
-            .find_map(|(k, v)| if k == "last" { None } else { v.as_array() })
-            .ok_or_else(|| {
-                AdapterError::Transient("missing pair array in kraken ohlc".to_owned())
-            })?;
+        if !matches_ohlc_pair(&pair, symbol) {
+            return Err(AdapterError::Transient(format!(
+                "unexpected Kraken OHLC pair for {symbol}"
+            )));
+        }
 
         let now = Utc::now();
         let dur = chrono::Duration::seconds(interval.seconds());
@@ -220,6 +219,79 @@ impl KrakenAdapter {
                 "kraken book checksum mismatch: expected={expected_checksum} actual={actual}"
             )))
         }
+    }
+}
+
+fn matches_ohlc_pair(pair: &str, symbol: &Symbol) -> bool {
+    // Construct exact identifiers from the request. X and Z can be part of
+    // an asset name, so never trim prefixes from an arbitrary response key.
+    fn legacy(asset: &str) -> &str {
+        match asset {
+            "BTC" => "XXBT",
+            "ETH" => "XETH",
+            "XRP" => "XXRP",
+            "LTC" => "XLTC",
+            "GBP" => "ZGBP",
+            "USD" => "ZUSD",
+            "EUR" => "ZEUR",
+            "CAD" => "ZCAD",
+            "JPY" => "ZJPY",
+            other => other,
+        }
+    }
+    let (base, quote) = (symbol.base(), symbol.quote());
+    let native = asset_to_kraken(base);
+    pair == symbol.as_str()
+        || pair == format!("{native}/{quote}")
+        || pair == format!("{base}{quote}")
+        || pair == format!("{native}{quote}")
+        || pair == format!("{}{}", legacy(base), legacy(quote))
+}
+
+#[derive(Debug)]
+struct OhlcSeries {
+    pair: String,
+    rows: Vec<serde_json::Value>,
+}
+
+// Read entries directly so duplicate keys cannot collapse into one series.
+impl<'de> Deserialize<'de> for OhlcSeries {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SeriesVisitor;
+        impl<'de> serde::de::Visitor<'de> for SeriesVisitor {
+            type Value = OhlcSeries;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("one Kraken OHLC series and optional last cursor")
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> Result<Self::Value, M::Error> {
+                use serde::de::Error;
+                let mut series = None;
+                let mut seen_last = false;
+                while let Some(pair) = map.next_key::<String>()? {
+                    if pair == "last" {
+                        if seen_last {
+                            return Err(M::Error::duplicate_field("last"));
+                        }
+                        map.next_value::<u64>()?;
+                        seen_last = true;
+                    } else if series.is_some() {
+                        return Err(M::Error::custom("multiple Kraken OHLC series"));
+                    } else {
+                        series = Some(OhlcSeries {
+                            pair,
+                            rows: map.next_value()?,
+                        });
+                    }
+                }
+                series.ok_or_else(|| M::Error::custom("missing Kraken OHLC series"))
+            }
+        }
+        deserializer.deserialize_map(SeriesVisitor)
     }
 }
 
@@ -772,4 +844,72 @@ fn parse_raw_book_levels(
         levels.push((price, p_s, quantity, q_s));
     }
     Ok(levels)
+}
+
+#[cfg(test)]
+mod ohlc_tests {
+    use super::*;
+
+    const ROWS: &str =
+        r#"[[0,"10","12","9","11","10","2",1],[3600,"11","14","10","13","12","3",2]]"#;
+
+    fn parse(
+        symbol: &str,
+        fields: &str,
+    ) -> Result<Vec<crate::strategy::ClosedCandle>, AdapterError> {
+        KrakenAdapter::default().parse_ohlc_rest_json(
+            &Symbol::parse(symbol).unwrap(),
+            CandleInterval::H1,
+            &format!(r#"{{"error":[],"result":{{{fields}}}}}"#),
+            60,
+        )
+    }
+
+    #[test]
+    fn rejects_wrong_asset_or_quote() {
+        for pair in ["XETHZGBP", "XXBTZUSD", "ETHGBP", "XBTUSD"] {
+            assert!(
+                parse("BTC/GBP", &format!(r#""{pair}":{ROWS}"#)).is_err(),
+                "{pair}"
+            );
+        }
+        assert!(parse("RP/USD", &format!(r#""XRPUSD":{ROWS}"#)).is_err());
+    }
+
+    #[test]
+    fn rejects_ambiguous_or_invalid_results() {
+        for extra in ["ETHGBP", "XXBTZGBP", "XBTGBP", "last"] {
+            let fields = format!(r#""XBTGBP":{ROWS},"{extra}":{ROWS}"#);
+            assert!(parse("BTC/GBP", &fields).is_err(), "{extra}");
+        }
+        for fields in [
+            r#""last":3600"#,
+            r#""XBTGBP":null"#,
+            r#""XBTGBP":[],"extra":1"#,
+        ] {
+            assert!(parse("BTC/GBP", fields).is_err());
+        }
+    }
+
+    #[test]
+    fn trusted_pairs_exclude_uncommitted_tail() {
+        for (symbol, key) in [
+            ("BTC/GBP", "BTCGBP"),
+            ("BTC/GBP", "XBTGBP"),
+            ("BTC/GBP", "XXBTZGBP"),
+            ("ETH/GBP", "XETHZGBP"),
+            ("BTC/USD", "XXBTZUSD"),
+            ("ETH/USD", "XETHZUSD"),
+            ("SOL/USD", "SOLUSD"),
+            ("XRP/USD", "XRPUSD"),
+            ("XRP/USD", "XXRPZUSD"),
+        ] {
+            for last in ["", r#","last":3600"#] {
+                let bars = parse(symbol, &format!(r#""{key}":{ROWS}{last}"#)).unwrap();
+                assert_eq!(bars.len(), 1);
+                assert_eq!(bars[0].symbol.as_str(), symbol);
+                assert_eq!(bars[0].close, Decimal::from(11));
+            }
+        }
+    }
 }
