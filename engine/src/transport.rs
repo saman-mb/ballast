@@ -461,7 +461,7 @@ pub(crate) async fn run_ws(
                                 match msg {
                                     Some(Ok(Message::Text(text))) => {
                                         let received = chrono::Utc::now();
-                                        match adapter.parse_ws_message(&text) {
+                                        match adapter.parse_ws_message_at(&text, received) {
                                             Ok(events) => {
                                                 for ev in events {
                                                     if let MarketEvent::BookDelta { symbol, .. } = &ev {

@@ -158,6 +158,14 @@ async fn kraken_ws_crc32_desync_triggers_reconnect_resync() {
         let (stream2, _) = listener.accept().await.unwrap();
         let mut ws2 = accept_async(stream2).await.unwrap();
         let _ = ws2.next().await;
+        // Both frames pass the untimed parser. Only the second had closed on receipt.
+        for start in ["2099-12-12T18:00:00Z", "2020-12-12T18:00:00Z"] {
+            let mut bar = ws_ohlc(start, 102);
+            bar["closed"] = true.into();
+            ws2.send(Message::Text(ws_frame(&[bar]).into()))
+                .await
+                .unwrap();
+        }
         let trade = r#"{"channel":"trade","type":"update","data":[{"symbol":"BTC/GBP","price":"50005.0","qty":"0.1","side":"buy","timestamp":"2026-12-13T12:00:00Z"}]}"#;
         let _ = ws2.send(Message::Text(trade.into())).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -185,14 +193,28 @@ async fn kraken_ws_crc32_desync_triggers_reconnect_resync() {
     };
     let h = tokio::spawn(run_public_ws_loop(cfg, adapter, ev_tx, sd_rx));
 
-    let mut saw_trade = false;
-    for _ in 0..10 {
-        if let Some(MarketEvent::Trade { .. }) = ev_rx.recv().await {
-            saw_trade = true;
-            break;
+    let mut closes = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match ev_rx.recv().await.unwrap() {
+                MarketEvent::Candle {
+                    close_time,
+                    closed: true,
+                    ..
+                } => closes.push(close_time),
+                MarketEvent::Trade { .. } => break,
+                _ => {}
+            }
         }
-    }
-    assert!(saw_trade);
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        closes,
+        ["2020-12-12T18:05:00Z"
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap()]
+    );
     let _ = sd_tx.send(true);
     let _ = h.await;
     let _ = server.await;

@@ -266,7 +266,7 @@ impl KrakenAdapter {
                 close,
                 volume,
             };
-            crate::adapter::MarketIntegrity::default().seed_candle(&bar)?;
+            crate::adapter::MarketIntegrity::validate_candle(&bar)?;
             rows.push((bar, explicit_closed));
         }
         let mut out = Vec::with_capacity(rows.len());
