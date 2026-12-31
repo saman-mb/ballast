@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/readme-header.jpg" alt="Technical nautical illustration of a brass ship hull and weighted ballast keel cutting through dark slate waves beside the ballast wordmark" width="100%">
+</p>
+
 # Ballast
 
 **Ballast lets you test crypto trading strategies with real market prices and simulated money.** This is called *paper trading*.
