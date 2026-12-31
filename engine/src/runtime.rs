@@ -1569,6 +1569,7 @@ async fn run_daemon(
         let mut closed = false;
         {
             let tx = ledger.transaction().map_err(db)?;
+            let receipt = live_clock.then_some(received_at.unwrap_or(now));
             let bars = if let Some(ev) = &incoming {
                 let as_of = if !live_clock {
                     at
@@ -1628,7 +1629,7 @@ async fn run_daemon(
                     if !reporting {
                         // A newly enabled shadow needs an unbroken snapshot + delta chain.
                         if let Some(ev) = &incoming {
-                            if slot.settle(ev, &peer, &mut used, &ledger, &mut audit)? {
+                            if slot.settle(ev, receipt, &peer, &mut used, &ledger, &mut audit)? {
                                 return Err("unexpected inactive fill".into());
                             }
                         }
@@ -1667,7 +1668,7 @@ async fn run_daemon(
                         slot.risk.record_success();
                         slot.save(&ledger)?;
                     }
-                    let filled = slot.settle(ev, &peer, &mut used, &ledger, &mut audit)?;
+                    let filled = slot.settle(ev, receipt, &peer, &mut used, &ledger, &mut audit)?;
                     dirty |= filled;
                     pair.final_mark |= filled && !pair.enabled;
                     if !bars.is_empty() || crate::session::tick(ev).is_some() || dirty {

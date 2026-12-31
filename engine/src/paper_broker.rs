@@ -22,7 +22,7 @@ use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use rust_decimal::RoundingStrategy;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Mutex;
 
@@ -182,6 +182,7 @@ struct SimInner {
     inventory: HashMap<String, Decimal>,
     instruments: HashMap<String, InstrumentMeta>,
     books: HashMap<String, OrderBookState>,
+    quarantined: HashSet<String>,
     last_prices: HashMap<String, Decimal>,
     last_trades: HashMap<Symbol, MarketEvent>,
     /// EWMA of absolute print-to-print returns in bps, per symbol.
@@ -194,6 +195,11 @@ struct SimInner {
 }
 
 impl SimInner {
+    fn usable_depth(&self, sym: &str, at: UtcTimestamp) -> bool {
+        !self.quarantined.contains(sym)
+            && self.books.get(sym).is_some_and(|book| fresh_book(book, at))
+    }
+
     fn rate(&self, symbol: &Symbol) -> Option<Decimal> {
         self.fx_rates
             .rate(symbol)
@@ -238,6 +244,7 @@ impl PaperFillBroker {
                 inventory: HashMap::new(),
                 instruments: HashMap::new(),
                 books: HashMap::new(),
+                quarantined: HashSet::new(),
                 last_prices: HashMap::new(),
                 last_trades: HashMap::new(),
                 realized_vol_bps: HashMap::new(),
@@ -341,6 +348,7 @@ impl PaperFillBroker {
         st.quote_cash = quote_cash;
         st.inventory = positions;
         st.books.clear();
+        st.quarantined.clear();
         st.last_prices.clear();
         st.last_trades.clear();
         st.realized_vol_bps.clear();
@@ -426,13 +434,25 @@ impl PaperFillBroker {
     pub fn invalidate_market(&self) {
         let mut st = self.lock_inner();
         st.books.clear();
+        st.quarantined.clear();
         st.last_prices.clear();
         cancel_entries(&mut st, None);
     }
 
+    /// A ticker can confirm the spread but cannot refresh executable depth.
+    pub(crate) fn entry_depth_ready(&self, sym: &Symbol, at: UtcTimestamp) -> bool {
+        let st = self.lock_inner();
+        let name = sym.as_str();
+        st.usable_depth(name, at)
+            && st
+                .books
+                .get(name)
+                .is_some_and(|b| !b.bids.is_empty() && !b.asks.is_empty())
+    }
+
     /// Feed a normalized [`MarketEvent`] into the simulator.
     pub fn on_market_event(&self, event: &MarketEvent) -> Vec<PaperFill> {
-        self.receive(event, &mut Decimal::default())
+        self.receive(event, &mut Decimal::default(), None)
     }
 
     /// Allocate liquidity once across both slots, with deterministic slot priority.
@@ -441,8 +461,9 @@ impl PaperFillBroker {
         event: &MarketEvent,
         peer: &Self,
         used: &mut Decimal,
+        received: Option<UtcTimestamp>,
     ) -> Vec<PaperFill> {
-        let fills = self.receive(event, used);
+        let fills = self.receive(event, used, received);
         for fill in fills.iter().filter(|f| !f.is_maker) {
             if let Some(book) = peer.lock_inner().books.get_mut(&fill.symbol) {
                 consume_depth(book, fill.side, fill.quantity);
@@ -451,15 +472,26 @@ impl PaperFillBroker {
         fills
     }
 
-    fn receive(&self, event: &MarketEvent, used: &mut Decimal) -> Vec<PaperFill> {
+    fn receive(
+        &self,
+        event: &MarketEvent,
+        used: &mut Decimal,
+        received: Option<UtcTimestamp>,
+    ) -> Vec<PaperFill> {
         let mut st = self.lock_inner();
         let mut new_fills = Vec::new();
 
         match event {
             MarketEvent::BookSnapshot { symbol, .. } | MarketEvent::BookDelta { symbol, .. } => {
                 let sym = symbol.as_str();
+                // Apply all validated sequence changes. An invalid receipt time cannot
+                // become executable by waiting or receiving a newer ticker.
+                st.quarantined.remove(sym);
                 if update_book(&mut st.books, event).is_err() {
                     st.last_prices.remove(sym);
+                    cancel_entries(&mut st, Some(sym));
+                } else if received.is_some_and(|time| !fresh_book(&st.books[sym], time)) {
+                    st.quarantined.insert(sym.to_owned());
                     cancel_entries(&mut st, Some(sym));
                 } else if matches!(event, MarketEvent::BookSnapshot { .. }) {
                     let SimInner { books, orders, .. } = &mut *st;
@@ -700,12 +732,13 @@ fn try_fill_market_from_book(
 ) -> Option<PaperFill> {
     let ord = st.orders.get(oid)?.clone();
     let rem = ord.qty - ord.filled_qty;
-    let Some(book) = st.books.get(sym).filter(|b| fresh_book(b, ts)) else {
+    if !st.usable_depth(sym, ts) {
         if ord.req.time_in_force != TimeInForce::Gtc {
             mark_cancelled(st, oid);
         }
         return None;
-    };
+    }
+    let book = &st.books[sym];
     let levels = match ord.req.side {
         Side::Buy => &book.asks,
         Side::Sell => &book.bids,
@@ -768,7 +801,7 @@ fn try_fill_limit_on_trade(
 ) -> Option<PaperFill> {
     let ord = st.orders.get(oid)?.clone();
     let book = st.books.get(&ord.req.symbol)?;
-    if !fresh_book(book, ts) {
+    if !st.usable_depth(&ord.req.symbol, ts) {
         if ts >= book.timestamp {
             mark_cancelled(st, oid);
         }
@@ -1081,6 +1114,15 @@ impl Broker for PaperFillBroker {
                 "limit price must be positive".to_owned(),
             ));
         }
+        let created_at = req.created_at_utc.unwrap_or_else(Utc::now);
+        if req.side == Side::Buy
+            && st.books.contains_key(&req.symbol)
+            && !st.usable_depth(&req.symbol, created_at)
+        {
+            return Err(BrokerError::Rejected(
+                "entry requires timely depth".to_owned(),
+            ));
+        }
         if req.post_only && req.order_type == OrderType::Limit {
             let Some(book) = st.books.get(&req.symbol) else {
                 return Err(BrokerError::Rejected(
@@ -1115,7 +1157,6 @@ impl Broker for PaperFillBroker {
         } else {
             format!("paper-{}-{}-{seq}", st.account_id, st.venue_name)
         };
-        let created_at = req.created_at_utc.unwrap_or_else(Utc::now);
         let eligible_at = created_at + st.latency;
 
         // A resting limit order joins the queue behind the size already
@@ -1244,7 +1285,7 @@ mod portfolio_tests {
             }
             let mut used = Decimal::ZERO;
             for (i, broker) in brokers.iter().enumerate() {
-                broker.on_portfolio_event(&print, &brokers[1 - i], &mut used);
+                broker.on_portfolio_event(&print, &brokers[1 - i], &mut used, None);
             }
             assert_eq!(
                 brokers
@@ -1254,5 +1295,94 @@ mod portfolio_tests {
                 Decimal::ONE
             );
         }
+    }
+
+    #[test]
+    fn future_depth_cannot_mature_or_fill_and_the_next_delta_can_resume() {
+        let broker = PaperFillBroker::new("paper", 1000.into(), Default::default());
+        let peer = PaperFillBroker::new("peer", 1000.into(), Default::default());
+        let now = UtcTimestamp::from_timestamp(1_800_000_000, 0).unwrap();
+        let at = |secs| now + Duration::seconds(secs);
+        let sym = Symbol::parse("BTC/GBP").unwrap();
+        let level = |price: i64| BookLevel {
+            price: price.into(),
+            quantity: 2.into(),
+        };
+        let feed = |event, received| {
+            broker.on_portfolio_event(&event, &peer, &mut Decimal::default(), Some(received))
+        };
+        let tick = |time| MarketEvent::Tick {
+            symbol: sym.clone(),
+            timestamp: at(time),
+            bid: 99.into(),
+            ask: 101.into(),
+            last: 100.into(),
+        };
+        let depth = |seq, time| MarketEvent::BookDelta {
+            symbol: sym.clone(),
+            timestamp: at(time),
+            sequence: seq,
+            bids: vec![level(99)],
+            asks: vec![],
+        };
+        let bid = |id, time| {
+            let mut order = OrderRequest::market(id, "BTC/GBP", Side::Buy, "1");
+            order.created_at_utc = Some(at(time));
+            order.order_type = OrderType::Limit;
+            order.post_only = true;
+            order.limit_price = Some(100.into());
+            order.time_in_force = TimeInForce::Gtc;
+            order
+        };
+        feed(
+            MarketEvent::BookSnapshot {
+                symbol: sym.clone(),
+                timestamp: at(0),
+                sequence: 1,
+                bids: vec![level(99)],
+                asks: vec![level(101)],
+            },
+            at(0),
+        );
+        broker.submit(&bid("working", 0)).unwrap();
+        feed(depth(2, 2), at(1));
+        feed(tick(3), at(3));
+        let trade = MarketEvent::Trade {
+            symbol: sym.clone(),
+            timestamp: at(4),
+            price: 100.into(),
+            quantity: 2.into(),
+            is_buyer_maker: true,
+        };
+        assert!(
+            feed(trade, at(4)).is_empty(),
+            "future book let a maker fill"
+        );
+        assert!(broker.open_orders().unwrap().is_empty());
+        assert!(broker.submit(&bid("quarantined", 4)).is_err());
+        feed(depth(3, 5), at(5));
+        assert!(broker.submit(&bid("resumed", 5)).is_ok());
+        let trade = MarketEvent::Trade {
+            symbol: sym.clone(),
+            timestamp: at(6),
+            price: 100.into(),
+            quantity: 2.into(),
+            is_buyer_maker: true,
+        };
+        assert_eq!(feed(trade, at(6)).len(), 1);
+        let exit = |id, time| {
+            let mut order = OrderRequest::market(id, "BTC/GBP", Side::Sell, "1");
+            order.created_at_utc = Some(at(time));
+            order
+        };
+        feed(depth(4, 8), at(7));
+        broker.submit(&exit("protect", 8)).unwrap();
+        assert!(feed(tick(9), at(9)).is_empty());
+        assert_eq!(broker.position_qty(sym.as_str()), Decimal::ONE);
+        // The unfilled IOC can be retried while depth is quarantined.
+        broker.submit(&exit("retry", 9)).unwrap();
+        feed(depth(5, 10), at(10));
+        assert_eq!(feed(tick(11), at(11)).len(), 1);
+        assert_eq!(broker.position_qty(sym.as_str()), Decimal::ZERO);
     }
 }

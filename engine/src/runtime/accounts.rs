@@ -253,12 +253,13 @@ impl Slot {
     pub fn settle(
         &mut self,
         ev: &MarketEvent,
+        received: Option<UtcTimestamp>,
         peer: &PaperFillBroker,
         used: &mut Decimal,
         l: &PaperLedger,
         audit: &mut MemoryAuditLog,
     ) -> Result<bool, String> {
-        let fills = self.broker.on_portfolio_event(ev, peer, used);
+        let fills = self.broker.on_portfolio_event(ev, peer, used, received);
         for fill in &fills {
             tracing::info!(trace_id=%uuid::Uuid::new_v4(),account=self.id,fill_id=%fill.fill_id,"paper fill");
             if !l.record_fill_idempotent(self.id, fill, audit).map_err(db)? {

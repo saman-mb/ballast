@@ -503,6 +503,7 @@ pub fn run_deterministic_replay_with_audit(
             let permitted = intent.kind != IntentKind::EnterLong
                 || (snapshot.is_some()
                     && market.fresh(sym, at, rm.controls.stale_feed_halt_seconds)
+                    && broker.entry_depth_ready(sym, at)
                     && bar.regime.allows_new_entries()
                     && crate::runtime::cap_entry(
                         &[&broker],

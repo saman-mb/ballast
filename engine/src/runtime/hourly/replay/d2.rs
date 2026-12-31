@@ -352,7 +352,7 @@ impl World {
                 let peer = &pair.slots[1 - j].broker;
                 assert!(pair.slots[j]
                     .broker
-                    .on_portfolio_event(event, peer, &mut used)
+                    .on_portfolio_event(event, peer, &mut used, None)
                     .is_empty());
             }
         }
@@ -363,6 +363,19 @@ impl World {
         for (symbol, price) in symbols().into_iter().zip([px, 32]) {
             let last = Decimal::from(price);
             let half = Decimal::new(1, 2);
+            // Exercise the kill-switch gate with admissible depth on both paths.
+            let level = |price| crate::BookLevel {
+                price,
+                quantity: Decimal::ONE,
+            };
+            let book = MarketEvent::BookSnapshot {
+                symbol: symbol.clone(),
+                timestamp: at,
+                sequence: 0,
+                bids: vec![level(last - half)],
+                asks: vec![level(last + half)],
+            };
+            assert!(self.feed(&book).is_empty());
             let tick = MarketEvent::Tick {
                 symbol,
                 timestamp: at,

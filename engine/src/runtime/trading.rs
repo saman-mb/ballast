@@ -212,7 +212,8 @@ impl Execution<'_> {
                                 sym,
                                 decision_time,
                                 slot.risk.controls.stale_feed_halt_seconds,
-                            ) && bar.regime.allows_new_entries()
+                            ) && slot.broker.entry_depth_ready(sym, decision_time)
+                                && bar.regime.allows_new_entries()
                         }) {
                             let snapshot = FeatureSnapshotV1 {
                                 feature_schema_version: 1,
@@ -359,6 +360,7 @@ impl Execution<'_> {
                                 <= Duration::from_millis(agent.timeout_ms)
                             && at >= intent.candle_close_utc
                             && at - intent.candle_close_utc < chrono::Duration::minutes(2)
+                            && slot.broker.entry_depth_ready(sym, at)
                             && self.m.fresh(
                                 sym,
                                 at,

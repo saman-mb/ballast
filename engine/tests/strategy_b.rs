@@ -611,7 +611,6 @@ fn strategy_b_cost_gate_rejects_shallow_dip_and_accepts_deep_dip_at_2_5x() {
     use ballast_engine::risk::{DailyControlsConfig, RiskManager};
     use ballast_engine::strategy::{route_intent_to_paper_broker, Intent};
     use ballast_engine::{Allowlist, KillSwitch, MemoryAuditLog, RiskLimits};
-    use chrono::TimeZone;
 
     assert_eq!(
         DailyControlsConfig::default().cost_gate_multiplier_tenths,
@@ -666,12 +665,11 @@ fn strategy_b_cost_gate_rejects_shallow_dip_and_accepts_deep_dip_at_2_5x() {
     );
 
     let sym = Symbol::parse("BTC/GBP").unwrap();
-    let t0 = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
     let broker = PaperFillBroker::new("kraken", Decimal::new(1000, 0), fee);
     broker.set_latency_ms(0);
     broker.on_market_event(&MarketEvent::BookSnapshot {
         symbol: sym,
-        timestamp: t0,
+        timestamp: deep.candle_close_utc,
         bids: vec![BookLevel {
             price: Decimal::new(50, 0),
             quantity: Decimal::ONE,

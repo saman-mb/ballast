@@ -190,7 +190,9 @@ fn market_orders_use_each_level_once_and_wait_for_new_depth() {
         bids: vec![],
         asks: vec![level(101, 1)],
     });
-    brk.submit(&market("d", Side::Buy, "1")).unwrap();
+    let mut next = market("d", Side::Buy, "1");
+    next.created_at_utc = Some(time(4));
+    brk.submit(&next).unwrap();
     assert_eq!(
         brk.on_market_event(&print(5, false, 1))[0].quantity,
         Decimal::ONE
@@ -302,4 +304,16 @@ fn stale_and_out_of_order_book_updates_do_not_create_fills() {
     });
     assert!(brk.on_market_event(&print(3, false, 100)).is_empty());
     assert_eq!(brk.take_cancelled_orders().len(), 1);
+}
+
+#[test]
+fn a_new_post_only_bid_requires_timely_depth_at_submission() {
+    let limit_age = ballast_engine::risk::DailyControlsConfig::default().stale_feed_halt_seconds;
+    let mut order = limit("expired");
+    for at in [time(0), time(1 + limit_age)] {
+        order.created_at_utc = Some(at);
+        assert!(broker().submit(&order).is_err(), "unusable depth at {at}");
+    }
+    order.created_at_utc = Some(time(1 + limit_age) - chrono::Duration::nanoseconds(1));
+    assert!(broker().submit(&order).is_ok());
 }

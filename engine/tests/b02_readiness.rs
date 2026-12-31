@@ -107,6 +107,43 @@ fn range_readiness_and_paper_lifecycle() {
     )));
     assert_eq!(shallow.total_fills, 0);
 
+    // A fresh ticker cannot revive expired depth. Keep the existing warm-up
+    // so a timely in-sequence update can enable the same setup.
+    let age = ballast_engine::risk::DailyControlsConfig::default().stale_feed_halt_seconds;
+    let tick = MarketEvent::Tick {
+        symbol: symbol.clone(),
+        timestamp: end - Duration::seconds(1),
+        bid: 959.into(),
+        ask: 961.into(),
+        last: 960.into(),
+    };
+    for restored in [false, true] {
+        let mut tape = events.clone();
+        tape.extend([book(-age - 1, 960, 1), tick.clone()]);
+        if restored {
+            tape.push(MarketEvent::BookDelta {
+                symbol: symbol.clone(),
+                timestamp: end,
+                sequence: 2,
+                bids: vec![BookLevel {
+                    price: 959.into(),
+                    quantity: 9.into(),
+                }],
+                asks: vec![],
+            });
+        }
+        tape.push(candle(19, 960));
+        let (_, rows, audit) = replay(&tape);
+        assert_eq!(rows.iter().any(|r| r.accepted), restored);
+        assert_eq!(
+            audit.events().iter().any(|event| matches!(
+                event,
+                AuditEvent::SignalReceived { signal_id, .. } if signal_id.starts_with("strb-ent-")
+            )),
+            restored
+        );
+    }
+
     events = scenario(960);
     let mut gap = events.clone();
     gap.remove(10);
