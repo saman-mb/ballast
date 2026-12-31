@@ -2,7 +2,9 @@
 
 The production decision is to keep the controls operator-managed. The classifier imitates a rule on counts. Running the rule directly is cheaper and exact. A model earns a role only after a prospective comparison shows better results after costs and an acceptable downside. No such evidence exists yet.
 
-## How the harness works
+## Historical engine integration
+
+The following design describes the experiment at commit `a8db0a9`. Current builds keep model evaluation offline. The engine rejects the retired provider settings and the paper trial rejects `--adapter`. A model-free trial cannot certify the historical model experiment.
 
 1. The engine reads recent closed bars, deduplicated headlines, a sentiment reading and scheduled events. The reviewed [calendar](../config/macro-calendar.yaml) covers the Fed, Bank of England and US CPI and employment announcements. Its dates describe release windows. It has no announcement outcomes, surprises or forecasts. Outside its coverage the macro layer has no new evidence.
 2. [Neap](https://github.com/saman-mb/neap) packs the [catalog](../config/context.neap.toml) with seven aggregate fields. No headline text, keys, balances, tickers, sizing instructions or risk configuration go to the model. Rust checks exact JSON, one permitted action, no repairs and no extra fields.
@@ -44,20 +46,8 @@ PY="$CUTTER/.venv/bin/python"
 "$PY" research/context/serve.py --adapter "$ADAPTER"
 ```
 
-For a standalone probe, copy `config/agent.example.yaml` to a scratch location. Replace the provider list with the block below. Leave `mode: off` and `local_context: false` for the explicit benchmark. Run `ballast-engine benchmark-context --config PATH`. The loopback runner accepts only the canonical structured prompt. It does not offer general chat.
+## Interpreting the historical validation
 
-```yaml
-local_providers:
-  - kind: openai
-    base_url: "http://127.0.0.1:18751/v1"
-    model: "ballast-context-pilot"
-```
+The model-backed trial at `a8db0a9` used public Kraken data, an isolated paper ledger and an offline adapter. Its results apply only to the recorded engine and adapter hashes. The current paper-only trial cannot replace that evidence.
 
-Classification and replay can run disconnected. Fresh exchange quotes, RSS and sentiment readings require network access. The isolated paper trial below starts its own classifier and uses a new temporary ledger, a separate health port and public Kraken data. It never reads or clears the installed daemon's database.
-
-```sh
-cargo build --release --locked --manifest-path engine/Cargo.toml
-"$PY" ops/paper_validation.py --adapter "$ADAPTER"
-```
-
-The script prints the trial directory first. It records health samples, model state, binary and adapter hashes and a weekly report after graceful shutdown. For the local model to enter weekly comparisons, each full UTC day must contain at least 1,200 evaluations and usable model responses on at least 80% of evaluations. These are coverage requirements chosen for the once-per-minute sampler. They measure availability only. A short run with `--seconds 130` exercises startup and shutdown and can never pass the 24-hour duration gate. Check the final result and process log before interpreting any result. A quiet session with zero fills says nothing about fill quality or profitability. No run changes live eligibility.
+The historical script records health samples, model state, binary and adapter hashes and a weekly report after graceful shutdown. For the local model to enter weekly comparisons, each full UTC day must contain at least 1,200 evaluations and usable model responses on at least 80% of evaluations. These are coverage requirements chosen for the once-per-minute sampler. They measure availability only. A short run with `--seconds 130` exercises startup and shutdown and can never pass the 24-hour duration gate. Check the final result and process log before interpreting any result. A quiet session with zero fills says nothing about fill quality or profitability. No run changes live eligibility.

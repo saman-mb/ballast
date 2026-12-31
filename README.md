@@ -60,13 +60,12 @@ cargo build --locked --release --manifest-path tui/Cargo.toml
 python3 ops/paper_validation.py --seconds 130
 ```
 
-The script creates a new paper ledger under `engine/target/`, records a reason to clear that fixture only, and enables experimental portfolios there. Omit the duration for a 24-hour check. It stops its own processes and writes a report. Load a trained adapter with the [Cutter-LM instructions](docs/context-pilot.md).
+The script creates a new paper ledger under `engine/target/`, records a reason to clear that fixture only, and enables experimental portfolios there. Omit the duration for a 24-hour check. It stops its own processes and writes a report. This trial checks the paper daemon only. The [Cutter-LM experiment](docs/context-pilot.md) runs offline.
 
-Use the read-only commands below on a migrated paper ledger. The explicit benchmark checks resident local providers without changing runtime preferences.
+Read a weekly report from a migrated paper ledger.
 
 ```sh
 engine/target/release/ballast-engine weekly-report --db PATH
-engine/target/release/ballast-engine benchmark-context --config config/agent.example.yaml
 ```
 
 The daemon loads reviewed files under `config/`. Keep `BALLAST_MODE=paper`. Context steering defaults off and can only change shadow portfolios. Live routing remains disabled. The launchd helper prints instructions only.
