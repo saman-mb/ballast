@@ -1,6 +1,7 @@
 //! 24/7 paper-only runtime supervisor, recovery, and graceful shutdown.
 
 mod accounts;
+mod hourly;
 mod trading;
 use crate::adapter::{AdapterRegistry, MarketDataAdapter};
 use crate::agent_brain::{
@@ -399,6 +400,22 @@ pub(crate) fn event_timestamp(ev: &MarketEvent) -> Option<chrono::DateTime<Utc>>
             close_time, closed, ..
         } => closed.then_some(*close_time),
     }
+}
+
+fn advance_event_clock(
+    incoming: Option<&MarketEvent>,
+    live_clock: bool,
+    now: chrono::DateTime<Utc>,
+    at: &mut chrono::DateTime<Utc>,
+) -> Option<chrono::DateTime<Utc>> {
+    let event = incoming?;
+    // Transport statuses carry wall time even before the first replay book.
+    // Keep processing connectivity, but neither age bids nor advance replay.
+    if !live_clock && matches!(event, MarketEvent::Status { .. }) {
+        return None;
+    }
+    *at = event_timestamp(event)?;
+    Some(if live_clock { now } else { *at })
 }
 
 fn emit_alert(cfg: &ObservabilityConfig, kind: &'static str, message: String) {
@@ -1240,6 +1257,9 @@ pub async fn run_daemon_until_shutdown(
     let roll = matches!(cfg.venue.as_str(), "kraken" | "coinbase_advanced")
         && cfg.intervals.contains(&CandleInterval::H1);
     let max_age = controls.stale_feed_halt_seconds;
+    let recover_hours = hourly::enabled(&cfg);
+    let mut recovery = tokio::task::JoinSet::new();
+    let mut next_recovery = Instant::now() + hourly::POLL;
 
     for pair in &mut pairs {
         for slot in &mut pair.slots {
@@ -1283,6 +1303,21 @@ pub async fn run_daemon_until_shutdown(
         let mut timer = false;
         tokio::select! {
             result=shutdown_rx.changed()=>if result.is_err() || *shutdown_rx.borrow(){break;},
+            Some(result) = recovery.join_next(), if !recovery.is_empty() => {
+                next_recovery = Instant::now() + hourly::POLL;
+                match result {
+                    Ok(batch) => {
+                        let mut strategies: Vec<&mut (dyn Strategy + 'static)> = pairs.iter_mut()
+                            .flat_map(|pair| &mut pair.slots)
+                            .map(|slot| slot.strategy.as_mut()).collect();
+                        for (symbol, rows) in batch {
+                            hourly::apply(&mut market, &symbol, rows, Utc::now(), max_age, &mut strategies);
+                        }
+                    }
+                    Err(err) => tracing::warn!(error = %err, "Kraken hourly recovery task failed"),
+                }
+                continue;
+            }
             Some((fng,headlines))=intel_rx.recv()=>{
                 agent_brain.update_intel(fng,headlines,Utc::now().to_rfc3339());
                 last_eval=None;
@@ -1312,13 +1347,11 @@ pub async fn run_daemon_until_shutdown(
             }
         }
         let now = Utc::now();
-        if let Some(ts) = incoming.as_ref().and_then(event_timestamp) {
-            at = ts;
-        }
+        let expiry_at = advance_event_clock(incoming.as_ref(), live_clock, now, &mut at);
         let date = if live_clock {
             now.date_naive()
         } else {
-            at.date_naive()
+            expiry_at.map_or(day, |ts| ts.date_naive())
         };
         // Split a running session at actual UTC midnight, preserving fractional seconds.
         // Time away from the process, or with a cohort disabled, contributes no coverage.
@@ -1353,6 +1386,18 @@ pub async fn run_daemon_until_shutdown(
             }
         }
         if timer {
+            if recover_hours && recovery.is_empty() && Instant::now() >= next_recovery {
+                next_recovery = Instant::now() + hourly::POLL;
+                let missed: Vec<_> = cfg
+                    .symbols
+                    .iter()
+                    .filter(|sym| hourly::missed(&market, sym, now, max_age))
+                    .cloned()
+                    .collect();
+                if !missed.is_empty() {
+                    recovery.spawn(hourly::fetch(missed));
+                }
+            }
             let stale_now = market.disconnected
                 || (live_clock
                     && cfg
@@ -1503,9 +1548,8 @@ pub async fn run_daemon_until_shutdown(
                 let peers = [pair.slots[1].broker.clone(), pair.slots[0].broker.clone()];
                 let mut used = Decimal::ZERO;
                 for (slot, peer) in pair.slots.iter_mut().zip(peers) {
-                    if incoming.is_some() {
-                        slot.broker
-                            .expire_entries(if live_clock { now } else { at });
+                    if let Some(ts) = expiry_at {
+                        slot.broker.expire_entries(ts);
                     }
                     if kill.is_engaged()
                         || slot.local.is_engaged()
@@ -1673,6 +1717,7 @@ pub async fn run_daemon_until_shutdown(
             audit.retain_recent(10000);
         }
     }
+    recovery.shutdown().await;
     while let Some(result) = jobs.join_next().await {
         if let Ok(job) = result {
             let tx = ledger.transaction().map_err(db)?;
@@ -1813,5 +1858,68 @@ mod safety_tests {
             }
         }
         assert_eq!(ledger.recover().unwrap().open_orders.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod replay_clock_tests {
+    use super::*;
+    use crate::broker::{OrderRequest, OrderType, TimeInForce};
+    use crate::signal::Side;
+    use chrono::Duration as Delta;
+
+    #[test]
+    fn transport_status_cannot_age_replay_bid_or_roll_day() {
+        let created = chrono::DateTime::parse_from_rfc3339("2026-01-01T21:00:00Z")
+            .unwrap()
+            .to_utc();
+        let wall = created + Delta::hours(4);
+        let broker = PaperFillBroker::new_for_account(
+            "strategy_b",
+            "paper",
+            1000.into(),
+            Default::default(),
+        );
+        let mut bid = OrderRequest::market("resting", "ETH/GBP", Side::Buy, "1");
+        bid.order_type = OrderType::Limit;
+        bid.limit_price = Some(80.into());
+        bid.time_in_force = TimeInForce::Gtc;
+        bid.created_at_utc = Some(created);
+        broker.submit(&bid).unwrap();
+
+        let status = MarketEvent::Status {
+            timestamp: wall,
+            status: FeedStatus::Connected,
+            detail: "restart".into(),
+        };
+        let mut at = wall;
+        assert_eq!(
+            advance_event_clock(Some(&status), false, wall, &mut at),
+            None
+        );
+        at = created;
+        let process = |event: &MarketEvent, at: &mut chrono::DateTime<Utc>| {
+            if let Some(ts) = advance_event_clock(Some(event), false, wall, at) {
+                broker.expire_entries(ts);
+            }
+            broker.open_orders().unwrap().len()
+        };
+        assert_eq!(process(&status, &mut at), 1);
+        assert_eq!(at.date_naive(), created.date_naive());
+        let tick = |seconds| MarketEvent::Tick {
+            symbol: Symbol::parse("ETH/GBP").unwrap(),
+            timestamp: created + Delta::seconds(seconds),
+            bid: 81.into(),
+            ask: 83.into(),
+            last: 82.into(),
+        };
+        assert_eq!(process(&tick(70), &mut at), 1);
+        assert_eq!(at, created + Delta::seconds(70));
+        assert_eq!(process(&tick(300), &mut at), 0);
+        assert_eq!(
+            advance_event_clock(Some(&status), true, wall + Delta::seconds(1), &mut at),
+            Some(wall + Delta::seconds(1))
+        );
+        assert_eq!(at, wall);
     }
 }

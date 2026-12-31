@@ -108,6 +108,38 @@ impl Market {
         Ok(Vec::new())
     }
 
+    /// Require a known predecessor before advancing integrity. A desync would
+    /// consume the gap that live processing needs for reset and cancellation.
+    pub fn recover_hour(&mut self, candle: &ClosedCandle) -> bool {
+        if candle.interval != CandleInterval::H1
+            || self.last_hour(&candle.symbol) != Some(candle.open_time)
+            || self.integrity.seed_candle(candle).is_err()
+        {
+            return false;
+        }
+        self.append_history(candle);
+        true
+    }
+
+    pub fn last_hour(&self, symbol: &Symbol) -> Option<UtcTimestamp> {
+        self.history
+            .get(&(symbol.clone(), CandleInterval::H1))?
+            .last()
+            .map(|bar| bar.close_time)
+    }
+
+    fn append_history(&mut self, candle: &ClosedCandle) -> &[OhlcBar] {
+        let key = (candle.symbol.clone(), candle.interval);
+        let history = self.history.entry(key.clone()).or_default();
+        history.push(candle.clone());
+        if history.len() > 60 {
+            history.remove(0);
+        }
+        let bars = self.bars.entry(key).or_default();
+        push_capped(bars, candle.as_bar());
+        bars
+    }
+
     fn close(&mut self, candle: ClosedCandle, gap: bool, stale: bool) -> Bar {
         let key = (candle.symbol.clone(), candle.interval);
         if gap {
@@ -116,24 +148,19 @@ impl Market {
             self.history.remove(&key);
         }
         self.mark(&candle.symbol, candle.close_time, candle.close);
-        let history = self.history.entry(key.clone()).or_default();
-        history.push(candle.clone());
-        if history.len() > 60 {
-            history.remove(0);
-        }
-        let bars = self.bars.entry(key.clone()).or_default();
-        push_capped(bars, candle.as_bar());
+        let bars = self.append_history(&candle);
+        let trend = adx(bars, 14).unwrap_or(Decimal::from(20));
+        let volatility = atr_bps(bars, 14).unwrap_or_default();
         let spread = self
             .spreads
             .get(&candle.symbol)
             .copied()
             .unwrap_or_default();
-        let regime = self.routers.entry(key).or_default().update(
-            adx(bars, 14).unwrap_or(Decimal::from(20)),
-            atr_bps(bars, 14).unwrap_or_default(),
-            spread,
-            stale,
-        );
+        let regime = self
+            .routers
+            .entry(key)
+            .or_default()
+            .update(trend, volatility, spread, stale);
         Bar {
             candle,
             gap,
