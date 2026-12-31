@@ -19,6 +19,8 @@ pub(crate) struct Market {
     pub routers: HashMap<Key, RegimeRouter>,
     pub history: HashMap<Key, Vec<ClosedCandle>>,
     marked: HashMap<Symbol, UtcTimestamp>,
+    // A previous session's price is a replay boundary, never a current observation.
+    pub(crate) resumed: HashMap<Symbol, UtcTimestamp>,
     pub disconnected: bool,
 }
 
@@ -52,8 +54,27 @@ impl Market {
                 .is_some_and(|&ts| ts <= at && at - ts <= chrono::Duration::seconds(max_age))
     }
 
+    pub(crate) fn mark_times(&self) -> impl Iterator<Item = (&Symbol, &UtcTimestamp)> {
+        self.marked.iter()
+    }
+
+    pub(crate) fn replayed_price(&self, sym: &Symbol, at: UtcTimestamp) -> bool {
+        self.resumed.get(sym).is_some_and(|&last| at <= last)
+    }
+
+    pub(crate) fn obsolete(&self, ev: &MarketEvent) -> bool {
+        if let Some((sym, at, _)) = tick(ev) {
+            // Channels arrive independently. Distinct simultaneous trades in this
+            // session still reach the broker's print and volume checks.
+            return self.replayed_price(sym, at)
+                || self.marked.get(sym).is_some_and(|&last| at < last);
+        }
+        matches!(ev, MarketEvent::Candle {symbol, close_time, closed:true, ..}
+            if self.replayed_price(symbol, *close_time))
+    }
+
     fn mark(&mut self, sym: &Symbol, at: UtcTimestamp, px: Decimal) {
-        if self.marked.get(sym).is_none_or(|prev| *prev <= at) {
+        if !self.replayed_price(sym, at) && self.marked.get(sym).is_none_or(|prev| *prev <= at) {
             self.prices.insert(sym.as_str().to_owned(), px);
             self.marked.insert(sym.clone(), at);
         }

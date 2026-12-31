@@ -117,7 +117,8 @@ pub(super) fn prepare(l: &PaperLedger) -> Result<(), String> {
       CREATE INDEX IF NOT EXISTS context_by_time ON context_decisions(decided_at);
       CREATE TABLE IF NOT EXISTS strategy_changes(
       id INTEGER PRIMARY KEY, account_id TEXT NOT NULL, changed_at TEXT NOT NULL, previous TEXT NOT NULL, active TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS paper_marks(symbol TEXT PRIMARY KEY, price TEXT NOT NULL);").map_err(db)
+      CREATE TABLE IF NOT EXISTS paper_marks(symbol TEXT PRIMARY KEY, price TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS paper_price_clock(symbol TEXT PRIMARY KEY, observed_at_utc TEXT NOT NULL);").map_err(db)
 }
 
 pub(super) fn persist_strategy_states(
@@ -161,6 +162,14 @@ pub(super) fn checkpoint(
 }
 
 pub(super) fn save_marks(l: &PaperLedger, m: &Market) -> Result<(), String> {
+    for (sym, at) in m.mark_times() {
+        l.conn
+            .execute(
+                "INSERT OR REPLACE INTO paper_price_clock VALUES(?1,?2)",
+                params![sym.as_str(), at.to_rfc3339()],
+            )
+            .map_err(db)?;
+    }
     for (sym, px) in &m.prices {
         l.conn
             .execute(
@@ -367,6 +376,25 @@ pub(super) fn recover_pairs(
         }
     }
     for sym in &cfg.symbols {
+        // Upgrade existing ledgers using the last booked executions. A zero
+        // quantity also proves its closing print has already been used.
+        let mut times = l
+            .conn
+            .prepare(
+                "SELECT observed_at_utc FROM paper_price_clock WHERE symbol=?1
+             UNION ALL SELECT updated_at_utc FROM paper_positions WHERE symbol=?1",
+            )
+            .map_err(db)?;
+        let mut latest = None;
+        for row in times
+            .query_map([sym.as_str()], |r| r.get::<_, String>(0))
+            .map_err(db)?
+        {
+            latest = latest.max(Some(row.map_err(db)?.parse::<UtcTimestamp>().map_err(db)?));
+        }
+        if let Some(at) = latest {
+            m.resumed.insert(sym.clone(), at);
+        }
         let mark: Option<String> = l
             .conn
             .query_row(
@@ -764,6 +792,14 @@ mod b05_recovery {
     // The mode bit reaches recovery before any client construction. Only
     // instrument metadata is requested from the inert fixture adapter.
     fn restart(ledger: &PaperLedger, meta: bool) -> Result<(Vec<Pair>, KillSwitch), String> {
+        restart_with_market(ledger, meta, &mut Market::default())
+    }
+
+    fn restart_with_market(
+        ledger: &PaperLedger,
+        meta: bool,
+        market: &mut Market,
+    ) -> Result<(Vec<Pair>, KillSwitch), String> {
         let cfg = DaemonConfig {
             symbols: vec![Symbol::parse(SYMBOL).unwrap()],
             ..Default::default()
@@ -776,10 +812,40 @@ mod b05_recovery {
             &VenueFeeSchedule::default(),
             RiskLimits::scaffold_defaults(),
             DailyControlsConfig::default(),
-            &mut Market::default(),
+            market,
             Decimal::from(1000),
             meta,
         )
+    }
+
+    #[test]
+    fn recovery_keeps_a_price_cutoff_separate_from_current_valuation() {
+        let at = Utc::now() - chrono::Duration::minutes(1);
+        let later = at + chrono::Duration::microseconds(1);
+        let symbol = Symbol::parse(SYMBOL).unwrap();
+        let ledger = fixture(at, true);
+        let mut market = Market::default();
+        restart_with_market(&ledger, true, &mut market).unwrap();
+        // A legacy fill is evidence that its print was already consumed.
+        assert!(market.replayed_price(&symbol, at));
+        assert!(!market.replayed_price(&symbol, later));
+        assert!(!market.replayed_price(&Symbol::parse("ETH/GBP").unwrap(), at));
+        let tick = MarketEvent::Tick {
+            symbol: symbol.clone(),
+            timestamp: later,
+            bid: Decimal::from(100),
+            ask: Decimal::from(102),
+            last: Decimal::from(101),
+        };
+        market.observe(&tick, false).unwrap();
+        assert!(market.fresh_mark(&symbol, later, 1));
+        save_marks(&ledger, &market).unwrap();
+
+        let mut restored = Market::default();
+        restart_with_market(&ledger, true, &mut restored).unwrap();
+        assert!(restored.replayed_price(&symbol, later));
+        assert_eq!(restored.prices[SYMBOL], Decimal::from(101));
+        assert!(!restored.fresh_mark(&symbol, later, 1));
     }
 
     #[test]

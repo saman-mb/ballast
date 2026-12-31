@@ -330,6 +330,17 @@ async fn run_intraday_fixture(fault: Option<&'static str>) {
                 );
             }
         }
+        if fault.is_none() {
+            // Delayed quotes from before the maker fill must not trigger or
+            // execute a protective sale of the newly purchased position.
+            for secs in [11, 12] {
+                frames.push(serde_json::json!({
+                    "event_type":"tick","symbol":"BTC/GBP",
+                    "timestamp":(base+ChronoDur::hours(21)+ChronoDur::seconds(secs)).to_rfc3339(),
+                    "bid":"30000","ask":"30010","last":"30005"
+                }).to_string());
+            }
+        }
         // Crash through the hard stop between candle closes. Each crash tick
         // is preceded by a book collapse so the protective market exit prints
         // at the crash price, not at a stale pre-crash level.
@@ -525,6 +536,17 @@ async fn run_intraday_fixture(fault: Option<&'static str>) {
     assert!(
         reason.contains("intraday drawdown halt"),
         "unexpected trip reason: {reason}"
+    );
+
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM orders o JOIN fills f USING(order_id)
+             WHERE o.side='sell' AND unixepoch(o.created_at_utc) >=
+             (SELECT unixepoch(b.filled_at_utc) FROM orders a JOIN fills b USING(order_id)
+              WHERE a.side='buy') AND unixepoch(f.filled_at_utc) > unixepoch(o.created_at_utc)"
+        ),
+        1,
+        "the protective sale must follow the purchase"
     );
 
     // A resting bid earns maker pricing. The protective sale takes the

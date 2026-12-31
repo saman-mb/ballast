@@ -419,7 +419,8 @@ fn advance_event_clock(
     if !live_clock && matches!(event, MarketEvent::Status { .. }) {
         return None;
     }
-    *at = event_timestamp(event)?;
+    let ts = event_timestamp(event)?;
+    *at = if live_clock { ts } else { (*at).max(ts) };
     Some(if live_clock { now } else { *at })
 }
 
@@ -1294,8 +1295,17 @@ async fn run_daemon(
     let mut stuck_alerted = false;
     let mut clock = tokio::time::interval(Duration::from_secs(1));
     clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut at = Utc::now();
     let live_clock = cfg.ws_url_override.is_none();
+    let mut at = if live_clock {
+        Utc::now()
+    } else {
+        market
+            .resumed
+            .values()
+            .copied()
+            .max()
+            .unwrap_or(chrono::DateTime::<Utc>::MIN_UTC)
+    };
     let roll = matches!(cfg.venue.as_str(), "kraken" | "coinbase_advanced")
         && cfg.intervals.contains(&CandleInterval::H1);
     let max_age = controls.stale_feed_halt_seconds;
@@ -1321,7 +1331,7 @@ async fn run_daemon(
         for slot in &mut pair.slots {
             audit.append(strategy_configured_event(
                 slot.strategy.as_ref(),
-                at.to_rfc3339(),
+                Utc::now().to_rfc3339(),
             ));
         }
     }
@@ -1398,6 +1408,12 @@ async fn run_daemon(
                 let Some((arrived,ev))=event else {break;};
                 received_at=Some(arrived);
                 let Some(ts)=event_timestamp(&ev) else {continue;};
+                // Rebuild depth and connectivity, but never settle old prices
+                // against newer inventory or count them as a fresh valuation.
+                if market.obsolete(&ev) {
+                    evidence.out_of_order_frame(&ledger);
+                    continue;
+                }
                 if let Some(c)=crate::strategy::CandleAggregator::accept(&ev){
                     if !evidence.screen(&ledger,&market,&c,live_clock.then_some(arrived)){continue;}
                 }
@@ -1715,7 +1731,11 @@ async fn run_daemon(
                             kill: &kill,
                             audit: &mut audit,
                         }
-                        .protective(slot, ev)?;
+                        .protective(
+                            slot,
+                            ev,
+                            if live_clock { Utc::now() } else { at },
+                        )?;
                     }
                 }
             }
@@ -2047,6 +2067,12 @@ mod replay_clock_tests {
         };
         assert_eq!(process(&tick(70), &mut at), 1);
         assert_eq!(at, created + Delta::seconds(70));
+        assert_eq!(process(&tick(40), &mut at), 1);
+        assert_eq!(
+            at,
+            created + Delta::seconds(70),
+            "late events cannot rewind replay"
+        );
         assert_eq!(process(&tick(300), &mut at), 0);
         assert_eq!(
             advance_event_clock(Some(&status), true, wall + Delta::seconds(1), &mut at),

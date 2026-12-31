@@ -126,10 +126,15 @@ impl Execution<'_> {
         Ok(())
     }
 
-    pub fn protective(&mut self, slot: &mut Slot, ev: &MarketEvent) -> Result<(), String> {
+    pub fn protective(
+        &mut self,
+        slot: &mut Slot,
+        ev: &MarketEvent,
+        decision_time: UtcTimestamp,
+    ) -> Result<(), String> {
         if let Some((sym, at, px)) = crate::session::tick(ev) {
             let qty = slot.broker.position_qty(sym.as_str());
-            if let Some(intent) = slot.strategy.on_tick(sym, px, qty, at) {
+            if let Some(intent) = slot.strategy.on_tick(sym, px, qty, decision_time.max(at)) {
                 self.order(slot, &intent, px, Decimal::ZERO, None)?;
             }
         }
