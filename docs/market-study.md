@@ -4,6 +4,8 @@
 
 Hourly trend breakout produced 238 of the 240 qualifying signals. After removing overlaps, its average 24-hour price change less assumed costs was −197.26 basis points for BTC/GBP and −212.21 for ETH/GBP. Each of the two other qualifying signals came from a different strategy, so neither provides repeatable evidence. Squeeze had no qualifying signals. Keep any follow-up experiments in paper shadows.
 
+The separate [daily breakout comparison](#daily-breakout-comparison) tests a slower rule against passive exposure and cash over a longer calendar.
+
 ## Data and splits
 
 [Kraken's historical OHLCVT archive](https://support.kraken.com/articles/360047124832-downloadable-historical-ohlcvt-open-high-low-close-volume-trades-data) records candles for intervals in which trades occurred. The [manifest](../research/history/manifest.json) identifies the September 2026 release, the four selected CSV files and their SHA-256 digests. Kraken labels BTC as XBT in these files. HTTP range requests read the ZIP directory and the selected members from the five published parts. ZIP CRC checks and pinned member digests protect repeatability. We did not download or verify the full multipart archive.
@@ -71,3 +73,37 @@ cmp research/history/results.json engine/target/repeated-study.json
 ```
 
 If Kraken replaces the archive, verify its release and review new member hashes and part sizes before updating the pins. A change to strategies, costs or source data can change the output. Preserve the prior results for comparison.
+
+## Daily breakout comparison
+
+**Keep the slow breakout as an offline benchmark.** It gained 92.68% in the historical index, yet only 57 of 247 full weeks gained. It went 21 consecutive weeks without a gain. Just 2 of 61 non-overlapping four-week blocks starting on the first Monday gained in all four weeks. The rule fails the weekly consistency objective.
+
+This separate [index calculation](../research/daily_breakout.py) compares the same starting capital and calendar for cash, passive exposure and one fixed 55/20 rule. It reuses public history already examined in research. These are exploratory results. There is no independent confirmation or estimate of future profit.
+
+| Index | Charge per side | Delay | Full change | Daily drawdown | Positive / flat / negative weeks | Worst week |
+|---|---:|---:|---:|---:|---:|---:|
+| Cash | All | All | 0% | 0% | 0 / 247 / 0 | 0% |
+| Passive | 90 bps | 1 day | +23.27% | −64.69% | 125 / 0 / 122 | −25.72% |
+| Breakout | 90 bps | 1 day | +92.68% | −20.76% | 57 / 129 / 61 | −10.52% |
+| Passive | 135 bps | 1 day | +22.17% | −64.84% | 125 / 0 / 122 | −25.72% |
+| Breakout | 135 bps | 1 day | +73.86% | −21.72% | 56 / 129 / 62 | −10.50% |
+| Passive | 180 bps | 1 day | +21.07% | −65.00% | 125 / 0 / 122 | −25.72% |
+| Breakout | 180 bps | 1 day | +56.87% | −24.87% | 56 / 129 / 62 | −10.49% |
+| Passive | 90 bps | 2 days | +23.38% | −64.82% | 124 / 0 / 123 | −25.72% |
+| Breakout | 90 bps | 2 days | +51.67% | −25.77% | 54 / 126 / 67 | −11.54% |
+
+The base breakout lost 19.42% in 2022 and 4.03% in the 2026 portion. Its worst rolling four weeks lost 15.40%. Across full weeks its geometric mean was +0.27% and its downside RMS was 1.94%, counting every week and setting gains to zero for the latter measure. Setting just the five best weeks to zero instead leaves a compounded **4.19% loss** across full weeks. This sensitivity check shows how much depended on a few gains. Choosing those weeks requires hindsight.
+
+### Timing and limitations
+
+* The [manifest](../research/history/manifest.json) pins both hourly CSVs. Each UTC day uses the highest high, lowest low and last reported close, dated at the next midnight. From the 1 January 2021 warmup mark through the terminal mark, both markets had all 2,100 daily observations. There were 27 absent hours for BTC and 44 for ETH. One day per market lacked its final hour. No hours were filled in. A missing day or failed digest makes the comparison unscorable.
+* The index runs from 1 January 2022 to 1 October 2026 at 00:00 UTC. Full weeks run Monday to Monday from 3 January 2022 to 28 September 2026. Full change and daily peak-to-trough drawdown include the two leading and three trailing days. Positions and peaks carry across weeks and years. Daily marks can miss intraday losses.
+* Half the starting cash goes to each market. Their weights then drift. Passive exposure begins after the specified delay. The breakout switches from cash to long on a close strictly above the prior 55 daily highs and back to cash below the prior 20 lows. Each change uses the next daily mark or, under delay stress, the second following mark. Cash earns zero.
+* The base charge halves the earlier round-trip proxy. With one-way rate `c`, entry buys `cash / (mark × (1 + c))` units. Exit yields `units × mark × (1 − c)`. At the last mark all remaining units exit with costs and no new positions start. Intermediate marks value open units before exit costs. Last prints can be stale. Candles cannot establish executable prices, book depth, actual costs or fills. The index has no engine admission, sizing or stop checks.
+
+After [fetching the pinned files](#reproduce), run the offline comparison from the repository root. It accepts an optional directory containing the two hourly members. The JSON includes weekly changes indexed by starting Monday, annual changes, exposure, turnover and each charge and delay scenario. The tests use synthetic data only.
+
+```sh
+python3.12 -m unittest discover -s research -p test_daily_breakout.py
+python3.12 research/daily_breakout.py
+```
