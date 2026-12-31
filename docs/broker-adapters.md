@@ -10,6 +10,10 @@ A resting limit joins behind displayed size at its price or better. Only an oppo
 
 Accepted exits cancel outstanding buys for the same symbol and reserve sell quantity against long inventory. Only an exact paper market close of the available balance may sell a residual below venue lot or minimum size. It still needs executable bids. Feed loss removes cached depth and cancels working entries. The runtime drains broker cancellations into the strategy and ledger.
 
+A new strategy entry needs both a current quote and timely two-sided book depth. This also applies to a deferred shadow decision. Ticker messages can update the displayed quote and marks. They cannot restore executable depth. A future or expired book event at receipt invalidates the affected depth for fills and cancels bids. The engine still tracks validated sequence updates so that a later timely update can restore the book.
+
+Protective sales can still be submitted and retried. They can fill only against usable depth. A missing fill leaves the exposure open. The [decision journal](observability-and-tax.md#decision-journal) reports quote freshness separately from the order outcome.
+
 ## Public feed integrity
 
 `MarketIntegrity` applies deltas by price to a per-symbol snapshot. A zero size removes a level. A crossed book or sequence gap invalidates depth until resynchronization. Kraken uses book checksums, Coinbase checks the level2 channel sequence, and Binance checks each update range against the previous update ID. WebSocket heartbeats and ping responses indicate transport activity. Only valid quotes or trades renew market freshness.
