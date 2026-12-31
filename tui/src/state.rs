@@ -24,6 +24,31 @@ pub enum FeedState {
 }
 
 impl FeedState {
+    fn from_health(report: &HealthReport) -> Self {
+        let journal_fault = report.decisions.journal_fault == Some(true);
+        let stale = match report.feed_stale {
+            Some(stale) => stale,
+            None if journal_fault || report.decisions.session_id.is_some() => {
+                return Self::Unknown("feed status unavailable".to_owned());
+            }
+            // Older engines only identify feed state through the overall status.
+            None => match report.status {
+                HealthStatus::Halt => return Self::Unknown("not reported while halted".to_owned()),
+                HealthStatus::Ok | HealthStatus::Stuck => false,
+                HealthStatus::Stale => true,
+            },
+        };
+        if !stale {
+            return Self::Fresh;
+        }
+        let reason = report
+            .reason
+            .as_deref()
+            .filter(|_| !journal_fault && report.status == HealthStatus::Stale)
+            .unwrap_or("feed stale");
+        Self::Stale(reason.to_owned())
+    }
+
     #[must_use]
     pub fn label(&self) -> &'static str {
         match self {
@@ -104,6 +129,7 @@ impl ChartTimeframe {
 pub struct ViewState {
     pub mode: String,
     pub kill_switch_engaged: bool,
+    pub health_kill_switch_engaged: Option<bool>,
     pub kill_switch_reason: String,
     pub feed: FeedState,
     pub health_status: String,
@@ -160,6 +186,7 @@ impl ViewState {
         Self {
             mode: "paper".to_owned(),
             kill_switch_engaged: true,
+            health_kill_switch_engaged: None,
             kill_switch_reason: "kill switch engaged by default".to_owned(),
             feed: FeedState::Unknown("not polled yet".to_owned()),
             health_status: "unknown".to_owned(),
@@ -454,27 +481,21 @@ impl ViewState {
                 self.stuck_orders = report.stuck_orders;
                 self.health_regimes = report.regimes.clone();
                 self.feed_latency_ms = report.feed_latency_ms;
-                self.feed = match report.status {
-                    HealthStatus::Stale => FeedState::Stale(
-                        report
-                            .reason
-                            .clone()
-                            .unwrap_or_else(|| "feed stale".to_owned()),
-                    ),
-                    HealthStatus::Halt => {
-                        FeedState::Unknown("not reported while halted".to_owned())
-                    }
-                    HealthStatus::Ok | HealthStatus::Stuck => FeedState::Fresh,
-                };
+                self.feed = FeedState::from_health(report);
                 let health_engaged = report
                     .kill_switch_engaged
                     .or_else(|| (report.status == HealthStatus::Halt).then_some(true));
-                if !self.ledger_loaded && health_engaged == Some(true) {
-                    self.kill_switch_engaged = true;
-                    self.kill_switch_reason = report
-                        .reason
-                        .clone()
-                        .unwrap_or_else(|| "kill switch engaged".to_owned());
+                self.health_kill_switch_engaged = health_engaged;
+                if !self.ledger_loaded {
+                    self.kill_switch_engaged = health_engaged.unwrap_or(true);
+                    self.kill_switch_reason = match health_engaged {
+                        Some(true) => report
+                            .reason
+                            .clone()
+                            .unwrap_or_else(|| "kill switch engaged".to_owned()),
+                        Some(false) => "reported clear by health endpoint".to_owned(),
+                        None => "unavailable".to_owned(),
+                    };
                 }
                 self.health_ledger_mismatch = match (self.ledger_loaded, health_engaged) {
                     (true, Some(health)) if health != self.kill_switch_engaged => Some(format!(
@@ -486,6 +507,11 @@ impl ViewState {
             }
             Err(err) => {
                 self.health_reachable = false;
+                self.health_kill_switch_engaged = None;
+                if !self.ledger_loaded {
+                    self.kill_switch_engaged = true;
+                    self.kill_switch_reason = "unavailable".to_owned();
+                }
                 self.health_status = "unreachable".to_owned();
                 self.health_reason = Some(err.clone());
                 self.decisions = DecisionCoverage::default();
@@ -499,11 +525,19 @@ impl ViewState {
     }
 
     #[must_use]
+    pub fn observed_kill_switch(&self) -> Option<bool> {
+        self.ledger_loaded
+            .then_some(self.kill_switch_engaged)
+            .or(self.health_kill_switch_engaged)
+    }
+
+    #[must_use]
     pub fn kill_switch_label(&self) -> &'static str {
-        if self.kill_switch_engaged {
-            "ENGAGED"
-        } else {
-            "CLEAR"
+        match self.observed_kill_switch() {
+            _ if self.health_ledger_mismatch.is_some() => "MISMATCH",
+            Some(true) => "ENGAGED",
+            Some(false) => "CLEAR",
+            None => "UNKNOWN",
         }
     }
 
@@ -940,6 +974,7 @@ mod tests {
             .into_iter()
             .collect(),
             feed_latency_ms: Some(42),
+            feed_stale: None,
             telemetry: false,
             decisions: DecisionCoverage::default(),
         };

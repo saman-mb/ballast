@@ -207,6 +207,8 @@ pub struct HealthReport {
     pub regimes: BTreeMap<String, RegimeState>,
     /// Optional adapter feed latency in milliseconds.
     pub feed_latency_ms: Option<u64>,
+    /// Independent of journal faults on engines that report it.
+    pub feed_stale: Option<bool>,
     /// True when `/telemetry` is served on the same loopback listener.
     pub telemetry: bool,
     pub decisions: DecisionCoverage,
@@ -432,10 +434,33 @@ struct RawHealthPayload {
     feed_latency_ms: Option<u64>,
     #[serde(default)]
     telemetry: bool,
-    session_id: Option<String>,
-    journal_fault: Option<bool>,
+    // A malformed optional field must not hide a halt from older clients.
+    #[serde(default)]
+    feed_stale: serde_json::Value,
+    #[serde(default)]
+    session_id: serde_json::Value,
+    #[serde(default)]
+    journal_fault: serde_json::Value,
     #[serde(default)]
     decision_intervals: serde_json::Value,
+}
+
+fn parse_decision_intervals(value: serde_json::Value) -> Option<Vec<DecisionInterval>> {
+    let rows: Vec<DecisionInterval> = serde_json::from_value(value).ok()?;
+    let mut seen = std::collections::BTreeSet::new();
+    for row in &rows {
+        if row.symbol.is_empty()
+            || row.interval_seconds == 0
+            || !seen.insert((&row.symbol, row.interval_seconds))
+            || (row.state == "evaluated"
+                && (row.history_bars == 0
+                    || row.history_close_utc.is_none()
+                    || row.evaluated_close_utc != row.history_close_utc))
+        {
+            return None;
+        }
+    }
+    Some(rows)
 }
 
 /// Parse the `/health` JSON body and refuse anything other than paper mode.
@@ -471,13 +496,15 @@ pub fn parse_health_json(body: &str) -> Result<HealthReport, String> {
         stuck_orders: raw.stuck_orders.unwrap_or(0),
         regimes,
         feed_latency_ms: raw.feed_latency_ms,
+        feed_stale: raw.feed_stale.as_bool(),
         telemetry: raw.telemetry,
         decisions: DecisionCoverage {
-            session_id: raw.session_id,
-            journal_fault: raw.journal_fault,
+            session_id: raw.session_id.as_str().map(str::to_owned),
+            journal_fault: raw.journal_fault.as_bool(),
             // Reject the whole denominator on incomplete evidence. An optional
             // interval must never suppress the health or kill-switch report.
-            decision_intervals: serde_json::from_value(raw.decision_intervals).unwrap_or_default(),
+            decision_intervals: parse_decision_intervals(raw.decision_intervals)
+                .unwrap_or_default(),
         },
     })
 }

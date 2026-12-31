@@ -288,13 +288,8 @@ fn render_header(
         .selected_account
         .clone()
         .unwrap_or_else(|| "controls".to_owned());
-    let (ks_label, ks_tone) = if state.health_ledger_mismatch.is_some() {
-        ("MISMATCH", Tone::Danger)
-    } else if state.kill_switch_engaged {
-        (state.kill_switch_label(), Tone::Danger)
-    } else {
-        (state.kill_switch_label(), Tone::Ok)
-    };
+    let ks_label = state.kill_switch_label();
+    let ks_tone = kill_switch_tone(state);
     if area.height < 3 || area.width < 90 {
         let mut header = Line::from(vec![
             Span::styled(format!("Kill switch: {ks_label}"), theme.bold(ks_tone)),
@@ -688,6 +683,16 @@ fn decision_token(value: Option<&str>) -> &str {
         .unwrap_or("unknown")
 }
 
+// One engine result per applicable control. Preserve the individual tokens.
+fn decision_outcomes(value: Option<&str>, separator: &str) -> String {
+    value
+        .unwrap_or_default()
+        .split(", ")
+        .map(|v| decision_token(Some(v)))
+        .collect::<Vec<_>>()
+        .join(separator)
+}
+
 fn decision_state(row: &DecisionInterval) -> &str {
     match row.state.as_str() {
         "evaluated" if decision_token(row.evaluated_close_utc.as_deref()) != "unknown" => {
@@ -761,12 +766,12 @@ fn decision_lines(
         let status = decision_state(row);
         let (label, close, tone) = if status == "evaluated" {
             (
-                decision_token(row.last_outcome.as_deref().or(Some(status))),
+                decision_outcomes(row.last_outcome.as_deref().or(Some(status)), ", "),
                 &row.evaluated_close_utc,
                 Tone::Text,
             )
         } else {
-            (status, &row.history_close_utc, Tone::Warn)
+            (status.to_owned(), &row.history_close_utc, Tone::Warn)
         };
         let mut line = Line::from(Span::styled(
             format!("{symbol} {interval} {}", label.replace('_', " ")),
@@ -832,16 +837,20 @@ fn status_panel(state: &ViewState, theme: &Theme, width: usize) -> Panel {
     }
 }
 
+fn kill_switch_tone(state: &ViewState) -> Tone {
+    match state.observed_kill_switch() {
+        Some(false) if state.health_ledger_mismatch.is_none() => Tone::Ok,
+        None => Tone::Warn,
+        _ => Tone::Danger,
+    }
+}
+
 fn kill_switch_panel(state: &ViewState, theme: &Theme, width: usize) -> Panel {
     let mut lines = vec![Line::from(vec![
         Span::styled("Kill switch: ", theme.style(Tone::Muted)),
         Span::styled(
             state.kill_switch_label().to_owned(),
-            theme.bold(if state.kill_switch_engaged {
-                Tone::Danger
-            } else {
-                Tone::Ok
-            }),
+            theme.bold(kill_switch_tone(state)),
         ),
     ])];
     let chunks = wrap_text(&state.kill_switch_reason, width.saturating_sub(8));
@@ -2039,7 +2048,9 @@ pub fn render_plain(state: &ViewState) -> String {
     out.push_str(&format!("mode={}\n", state.mode));
     out.push_str(&format!(
         "kill_switch_engaged={}\n",
-        state.kill_switch_engaged
+        state
+            .observed_kill_switch()
+            .map_or_else(|| "unknown".to_owned(), |v| v.to_string())
     ));
     out.push_str(&format!(
         "kill_switch_reason=\"{}\"\n",
@@ -2061,25 +2072,31 @@ pub fn render_plain(state: &ViewState) -> String {
     out.push_str(&format!("open_paper_orders={}\n", state.open_orders));
     out.push_str(&format!("stuck_orders={}\n", state.stuck_orders));
     let decisions = &state.decisions;
+    // A fault latches immediately, independently of the interval refresh.
+    let fault = decisions.journal_fault == Some(true);
     out.push_str(&format!(
         "session_id={}\njournal_fault={}\ndecision_coverage={}\n",
         decision_token(decisions.session_id.as_deref()),
         decisions
             .journal_fault
             .map_or_else(|| "unknown".to_owned(), |v| v.to_string()),
-        decision_coverage(&decisions.decision_intervals)
+        if fault {
+            "unknown".to_owned()
+        } else {
+            decision_coverage(&decisions.decision_intervals)
+        }
     ));
     for row in &decisions.decision_intervals {
         out.push_str(&format!(
             "decision_interval=symbol={} interval_seconds={} state={} history_bars={} history_close_utc={} evaluated_close_utc={} regime={} last_outcome={}\n",
             decision_token(Some(&row.symbol)),
             row.interval_seconds,
-            decision_state(row),
+            if fault { "journal_fault" } else { decision_state(row) },
             row.history_bars,
             decision_token(row.history_close_utc.as_deref()),
             decision_token(row.evaluated_close_utc.as_deref()),
             decision_token(row.regime.as_deref()),
-            decision_token(row.last_outcome.as_deref()),
+            decision_outcomes(row.last_outcome.as_deref(), ","),
         ));
     }
 

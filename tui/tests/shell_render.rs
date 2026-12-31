@@ -395,3 +395,105 @@ fn health_status_and_theme_resolve_without_panicking() {
     let ansi = Theme::from_depth(ColorDepth::Ansi256);
     assert_eq!(ansi.color(Tone::Ok), ratatui::style::Color::Indexed(72));
 }
+
+#[test]
+fn poll_losing_both_switch_sources_clears_the_previous_label_and_reason() {
+    let mut state = fixture_state(HEALTH_DECISIONS, 0, false);
+    for health in [Err("offline".into()), parse_health_json(HEALTH_OK)] {
+        state.apply_poll(&PollOutcome {
+            ledger: Err("offline".into()),
+            health,
+        });
+        for screen in [dashboard(&state, 40, 12), dashboard(&state, 112, 36)] {
+            assert!(screen.contains("Kill switch: UNKNOWN"), "{screen}");
+            assert!(!screen.contains("Kill switch: CLEAR"));
+        }
+        let plain = render_plain(&state);
+        assert!(plain.contains("kill_switch_engaged=unknown"), "{plain}");
+        assert!(
+            plain.contains("kill_switch_reason=\"unavailable\""),
+            "{plain}"
+        );
+    }
+    state.apply_health(&parse_health_json(HEALTH_HALT));
+    assert!(dashboard(&state, 40, 12).contains("Kill switch: ENGAGED"));
+    state.apply_health(&parse_health_json(HEALTH_STALE));
+    assert!(dashboard(&state, 40, 12).contains("Kill switch: CLEAR"));
+}
+
+#[test]
+fn switch_mismatch_is_visible_in_the_panel_as_well_as_the_header() {
+    let screen = dashboard(&fixture_state(HEALTH_HALT, 0, false), 112, 36);
+    assert!(screen.contains("Kill switch: MISMATCH"));
+    assert!(!screen.contains("Kill switch: CLEAR"), "{screen}");
+}
+
+#[test]
+fn journal_fault_uses_feed_evidence_independently() {
+    for (stale, expected) in [
+        (None, "unknown"),
+        (Some(false), "fresh"),
+        (Some(true), "stale"),
+    ] {
+        let body = serde_json::json!({
+            "status":"stale", "mode":"paper", "journal_fault":true,
+            "reason":"decision journal unavailable, entries suspended", "feed_stale":stale
+        });
+        let state = fixture_state(&body.to_string(), 0, false);
+        assert_eq!(state.feed.label(), expected);
+        assert_ne!(state.feed.detail(), state.health_reason.as_deref());
+        let screen = dashboard(&state, 40, 12);
+        assert!(screen.contains("JOURNAL FAULT"), "{screen}");
+    }
+}
+
+#[test]
+fn malformed_optional_fields_never_hide_a_halt() {
+    let mut state = ViewState::new();
+    state.apply_health(&parse_health_json(
+        r#"{"mode":"paper","status":"halt","session_id":5,"journal_fault":"fault","feed_stale":1}"#,
+    ));
+    assert_eq!(state.health_status, "halt");
+    assert!(dashboard(&state, 40, 12).contains("Kill switch: ENGAGED"));
+    assert!(render_plain(&state).contains("journal_fault=unknown"));
+}
+
+#[test]
+fn multiple_control_outcomes_survive_terminal_sanitisation() {
+    let mut body: serde_json::Value = serde_json::from_str(HEALTH_DECISIONS).unwrap();
+    body["decision_intervals"][0]["last_outcome"] = "entry_refused_cost_gate, no_setup".into();
+    let state = fixture_state(&body.to_string(), 0, false);
+    assert!(render_plain(&state).contains("last_outcome=entry_refused_cost_gate,no_setup"));
+    assert!(dashboard(&state, 112, 24).contains("entry refused cost gate, no setup"));
+}
+
+#[test]
+fn impossible_coverage_cannot_report_all_intervals_evaluated() {
+    let mut body: serde_json::Value = serde_json::from_str(HEALTH_DECISIONS).unwrap();
+    let row = body["decision_intervals"][0].clone();
+    for rows in [
+        serde_json::json!([row, row]),
+        serde_json::json!([{ "symbol":"BTC/GBP", "interval_seconds":300, "history_bars":1,
+            "history_close_utc":"2026-12-31T09:55:00Z", "evaluated_close_utc":"2026-12-31T09:50:00Z", "state":"evaluated" }]),
+    ] {
+        body["decision_intervals"] = rows;
+        let state = fixture_state(&body.to_string(), 0, false);
+        assert!(render_plain(&state).contains("decision_coverage=unknown"));
+        assert!(dashboard(&state, 40, 12).contains("Strategy: unknown"));
+    }
+}
+
+#[test]
+fn startup_cannot_infer_connected_feed_from_ok_status() {
+    let body = r#"{"mode":"paper","status":"ok","session_id":"boot","feed_stale":null}"#;
+    assert_eq!(fixture_state(body, 0, false).feed.label(), "unknown");
+}
+
+#[test]
+fn journal_fault_supersedes_rows_pending_the_next_engine_refresh() {
+    let mut body: serde_json::Value = serde_json::from_str(HEALTH_DECISIONS).unwrap();
+    body["journal_fault"] = true.into();
+    let plain = render_plain(&fixture_state(&body.to_string(), 0, false));
+    assert!(plain.contains("decision_coverage=unknown"));
+    assert!(!plain.contains("state=evaluated"));
+}

@@ -2,6 +2,7 @@
   "status": "ok",
   "mode": "paper",
   "kill_switch_engaged": false,
+  "feed_stale": false,
   "session_id": "session-1",
   "journal_fault": false,
   "decision_intervals": [
