@@ -442,6 +442,10 @@
       .spaced {
         margin-top: 9px;
       }
+      #screen-rows td:nth-child(2),
+      #screens th:nth-child(2) {
+        text-align: left;
+      }
       #orders {
         max-height: 325px;
         overscroll-behavior: contain;
@@ -697,6 +701,7 @@
             Selections affect only this replay. Every entry still faces the same data, volume and portfolio
             checks.
           </p>
+          <p class="spaced" id="screen-link" hidden><a href="#screens">Check entry screens ↓</a></p>
           <p class="spaced"><a href="#method">How this works ↓</a></p>
         </aside>
         <div class="maincol">
@@ -813,6 +818,41 @@
           <section class="card" id="sample" hidden>
             <h2>Forward paper observations</h2>
             <div id="samplebody"></div>
+            <div id="screens">
+              <hr />
+              <div class="controls">
+                <h2>Entry screens</h2>
+                <select id="screen-time" aria-label="Observation time and entry rule in UTC"></select>
+              </div>
+              <p class="spaced" id="screen-note" aria-live="polite"></p>
+              <div class="scroll spaced">
+                <table aria-label="Entry screens for selected markets">
+                  <thead>
+                    <tr>
+                      <th>Pair</th>
+                      <th>Entry check</th>
+                      <th>Missing data</th>
+                      <th>Vs prior high</th>
+                      <th>Spread (bps)</th>
+                      <th>Median turnover</th>
+                      <th>Volatility</th>
+                      <th>Score</th>
+                    </tr>
+                  </thead>
+                  <tbody id="screen-rows"></tbody>
+                </table>
+              </div>
+              <p class="note spaced">
+                Read across for the first failed check. Eligible pairs still face portfolio and fill checks.
+                Turnover and volatility use the last 30 periods. A score alone cannot qualify a trade.
+                Your list filters this table. The four balances above stay fixed.
+              </p>
+              <details>
+                <summary>Replay my selection on these public observations</summary>
+                <p>Run from the repository root with the original tape under <code>$work/tape</code>.</p>
+                <p><code id="paper-cmd"></code></p>
+              </details>
+            </div>
           </section>
           <section class="card" id="method">
             <h2>How to read the comparison</h2>

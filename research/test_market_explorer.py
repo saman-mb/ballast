@@ -56,6 +56,31 @@ class ExplorerTests(unittest.TestCase):
         self.assertEqual(summary["start"], 1798732800)
         self.assertEqual(summary["daily"]["original"]["fills"], 1)
 
+    def test_forward_screen_preserves_utc_boundary_and_first_failure_per_pair(self):
+        pool = {"original": {"book": {"trades": 0}, "latest_value_gbp": 1000}}
+        at = 1798732800
+        btc = dict(at=at, reason="depth", spread_bps=7.1, score=2, breakout=0.1,
+                   volatility=0.03, turnover=80000, raw="private note")
+        alt = dict(btc, at=at - 16 * 3600, reason="no breakout", breakout=-0.01)
+        sample = explorer.summary(dict(
+            start=at, rounds=2, hours=3, full_coverage=False, hourly=pool, daily=pool,
+            observations=[
+                dict(at=at, candidates={"BTC/GBP": btc}, daily_candidates={"BTC/GBP": alt},
+                     issues=[dict(phase="fill", symbol="BTC/GBP", reason="private note")]),
+                dict(at=at + 3600, candidates={"BTC/GBP": dict(btc, at=at + 3600)}, issues=[]),
+            ],
+        ))
+        screens = sample["screens"]
+        self.assertEqual([(r["at"], r["cadence"]) for r in screens],
+                         [(at, "hourly"), (at, "daily"), (at + 3600, "hourly")])
+        row = screens[0]["pairs"]["BTC/GBP"]
+        self.assertEqual(row["reason"], "depth")
+        self.assertEqual(row["spread_bps"], 7.1)
+        self.assertEqual(row["missing"], ["fill"])
+        self.assertEqual(screens[1]["pairs"]["BTC/GBP"]["at"], at - 16 * 3600)
+        self.assertEqual(screens[2]["pairs"]["BTC/GBP"]["missing"], [])
+        self.assertNotIn("private note", json.dumps(sample))
+
     @unittest.skipUnless(shutil.which("node"), "optional JS parity check requires Node")
     def test_both_mark_policies_match_fee_turnover_and_calendar(self):
         start = 80 * DAY

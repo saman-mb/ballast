@@ -64,6 +64,25 @@ def summary(current):
             k: {"fills": v["book"]["trades"], "value": v["latest_value_gbp"]}
             for k, v in current[key].items()
         }
+    sample["screens"] = []
+    pairs = catalog.eligible()
+    fields = ("at", "reason", "spread_bps", "turnover", "volatility", "breakout", "score")
+    for obs in current["observations"]:
+        for cadence, key in (("hourly", "candidates"), ("daily", "daily_candidates")):
+            if key not in obs:
+                continue
+            bar_phase = "60" if cadence == "hourly" else "1440"
+            rows = {}
+            for symbol, candidate in obs[key].items():
+                if symbol not in pairs:
+                    continue
+                rows[symbol] = {k: candidate[k] for k in fields}
+                rows[symbol]["missing"] = [
+                    issue["phase"] for issue in obs["issues"]
+                    if issue["symbol"] == symbol
+                    and issue["phase"] in (bar_phase, "rank", "fill", "mark")
+                ]
+            sample["screens"].append(dict(at=obs["at"], cadence=cadence, pairs=rows))
     return sample
 
 

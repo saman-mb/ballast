@@ -265,11 +265,25 @@ function update() {
   $('count').textContent = choice.length + ' of ' + pairs.length
   $('empty').hidden = !!choice.length
   document.querySelectorAll('.computed').forEach((n) => (n.hidden = !choice.length))
+  const selection = chosen === 'custom' ? '--pairs ' + choice.join(',') : '--auto --scope ' + chosen
   $('cmd').textContent = choice.length
     ? 'python3 -m research.market_lab backtest "$work/history" ' +
-      (chosen === 'custom' ? '--pairs ' + choice.join(',') : '--auto --scope ' + chosen) +
+      selection +
       ' --output "$work/selection.json"'
     : 'Choose a pair first'
+  if (bundle.sample) {
+    const { start, hours, rounds } = bundle.sample
+    $('paper-cmd').textContent = choice.length
+      ? 'python3 -m research.market_lab paper "$work/tape" --start ' +
+        new Date(start * 1000).toISOString().replace('.000Z', 'Z') +
+        ' --hours ' +
+        hours +
+        (rounds < hours ? ' --partial ' : ' ') +
+        selection +
+        ' --output "$work/paper-selection.json"'
+      : 'Choose a pair first'
+    showScreen()
+  }
   if (!choice.length) {
     computed = null
     return
@@ -382,11 +396,73 @@ function update() {
     )
     .join('')
 }
+const hour = (t) => new Date(t * 1000).toISOString().slice(0, 16).replace('T', ' ')
+const screenReason = {
+  depth: 'Too little depth',
+  turnover: 'Low turnover',
+  spread: 'Wide spread',
+  eligible: 'Eligible',
+  'no breakout': 'No breakout',
+  'short or gapped history': 'Incomplete history',
+  'no closed bar': 'No recent print',
+  'no ranking book': 'Missing quote',
+  'invalid book': 'Invalid quote',
+  'no variation': 'No variation',
+}
+function showScreen() {
+  const screen = bundle.sample.screens[$('screen-time').value]
+  const rows = $('screen-rows')
+  rows.replaceChildren()
+  const list = Object.entries(screen.pairs).filter(([symbol]) => picked.has(symbol))
+  if (!list.length) {
+    $('screen-note').textContent = 'Select at least one available pair.'
+    return
+  }
+  const passed = ([, c]) => c.reason === 'eligible'
+  list.sort(
+    (a, b) =>
+      Number(passed(b)) - Number(passed(a)) ||
+      (b[1].score || 0) - (a[1].score || 0) ||
+      (a[0] < b[0] ? -1 : 1),
+  )
+  $('screen-note').textContent =
+    nice(chosen) +
+    ' · ' +
+    list.filter(passed).length +
+    ' of ' +
+    list.length +
+    ' eligible before portfolio checks · Period ended ' +
+    hour(list[0][1].at) +
+    ' UTC'
+  for (const [symbol, c] of list) {
+    const row = rows.insertRow()
+    const missing = c.missing.map((k) => (k === '60' || k === '1440' ? 'bars' : k))
+    const values = [
+      symbol,
+      missing.includes('bars') ? 'Bars unavailable' : screenReason[c.reason] || c.reason,
+      missing.join(', ') || '—',
+      c.breakout == null ? '—' : pct(c.breakout),
+      c.spread_bps == null ? '—' : number(c.spread_bps, 1),
+      c.turnover == null ? '—' : gbp(c.turnover),
+      c.volatility == null ? '—' : formatDip(c.volatility),
+      c.score == null ? '—' : number(c.score, 3),
+    ]
+    if (c.reason === 'eligible') row.className = 'picked'
+    for (const value of values) row.insertCell().textContent = value
+  }
+}
 function observations() {
   const sample = bundle.sample
   if (!sample) return
   $('sample').hidden = false
-  const hour = (t) => new Date(t * 1000).toISOString().slice(0, 16).replace('T', ' ')
+  $('screen-link').hidden = false
+  const picker = $('screen-time')
+  sample.screens.forEach((r, i) => {
+    const label = r.cadence === 'daily' ? 'Daily' : 'Hourly'
+    picker.add(new Option(label + ' · ' + hour(r.at) + ' UTC', i))
+  })
+  picker.selectedIndex = sample.screens.length - 1
+  picker.addEventListener('change', showScreen)
   $('samplebody').innerHTML =
     '<p class="spaced">' +
     hour(sample.start) +
@@ -468,5 +544,5 @@ function weekTip(e) {
 $('calendar').addEventListener('pointerover', weekTip)
 $('calendar').addEventListener('click', weekTip)
 window.addEventListener('resize', () => plot(Number($('scrub').value)))
-setGroup(chosen)
 observations()
+setGroup(chosen)
