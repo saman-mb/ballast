@@ -1,5 +1,6 @@
 """Run a time-bounded paper trial on a new ledger. Never targets an installed service."""
 import argparse
+from collections import Counter
 import datetime as dt
 import hashlib
 import json
@@ -59,6 +60,61 @@ def model_is_off(status):
     return status.get("mode") == "off" and not status.get("error")
 
 
+def decision_rows(health):
+    rows = health.get("decision_intervals")
+    return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
+
+def journal_fault(health):
+    return health.get("journal_fault") is True or any(
+        row.get("state") == "journal_fault" for row in decision_rows(health))
+
+
+def session_id(health):
+    session = health.get("session_id")
+    return session if isinstance(session, str) and session.strip() else None
+
+
+def decision_sample(health, elapsed, previous):
+    """Compare consecutive, same-session observations, never chart or model activity."""
+    session = session_id(health)
+    current = {}
+    intervals = []
+    for row in decision_rows(health):
+        symbol, period = row.get("symbol"), row.get("interval_seconds")
+        if not isinstance(symbol, str) or not symbol or type(period) is not int or period <= 0:
+            continue
+        progress = row.get("state")
+        if progress == "evaluated":
+            try:
+                close = dt.datetime.fromisoformat(str(row.get("evaluated_close_utc")).replace("Z", "+00:00"))
+            except ValueError:
+                close = None
+            if not close or not close.tzinfo:
+                progress = "missing"
+            elif session:
+                key = (session, symbol, period)
+                last, since = previous.get(key, (close, elapsed))
+                if close > last:
+                    progress = "advancing"
+                    last, since = close, elapsed
+                elif close < last or elapsed - since > period:
+                    progress = "stuck"
+                current[key] = (last, since)
+        elif progress not in ("history_only", "overdue", "awaiting_history", "stale_quote", "journal_fault"):
+            progress = "missing"
+        intervals.append(dict(symbol=symbol, interval_seconds=period, progress=progress,
+                              last_outcome=row.get("last_outcome"),
+                              history_close_utc=row.get("history_close_utc"),
+                              evaluated_close_utc=row.get("evaluated_close_utc")))
+    previous.clear()
+    previous.update(current)
+    fault = journal_fault(health)
+    summary = ", ".join(f"{r['symbol']} {r['interval_seconds']}s {r['progress']}" for r in intervals)
+    return dict(session_id=session, journal_fault=fault or health.get("journal_fault"),
+                summary="journal fault" if fault else summary or "missing", intervals=intervals)
+
+
 def run(args, folder, log):
     engine = folder / "ballast-engine"
     shutil.copy2(ROOT / "engine/target/release/ballast-engine", engine)
@@ -81,7 +137,13 @@ def run(args, folder, log):
         daemon = subprocess.Popen(command("run", "--symbols", "BTC/GBP,ETH/GBP",
                                            "--health-bind", f"127.0.0.1:{port}", "--report-dir", "reports"),
                                   stdout=log, **options)
-        wait_for(daemon, port, "health")
+        startup = wait_for(daemon, port, "health")
+        fault_seen = journal_fault(startup)
+        info["session_id"] = session_id(startup)
+        closes = {}
+        sessions = [info["session_id"]] if info["session_id"] else []
+        observations = Counter()
+        missing = 0
         clock = time.monotonic()
         start = dt.datetime.now(dt.timezone.utc)
         info.update(daemon_pid=daemon.pid, health_port=port, started=start.isoformat(),
@@ -98,7 +160,18 @@ def run(args, folder, log):
                 now = time.monotonic()
                 elapsed = now - clock
                 health = fetch(port, "health")
-                telemetry = fetch(port, "telemetry")
+                coverage = decision_sample(health, elapsed, closes)
+                fault_seen |= coverage["journal_fault"] is True
+                if coverage["session_id"] and coverage["session_id"] not in sessions:
+                    sessions.append(coverage["session_id"])
+                missing += int(not coverage["intervals"])
+                observations.update(row["progress"] for row in coverage["intervals"])
+                try:
+                    telemetry = fetch(port, "telemetry")
+                except (OSError, ValueError):
+                    # Retain this health sample, but never pass a failed observation.
+                    errors.append([round(elapsed), "telemetry unavailable"])
+                    telemetry = {}
                 brain = telemetry.get("agent_brain") or {}
                 local = brain.get("local_model") or {}
                 valid = local.get("mode") == "local" and not local.get("error")
@@ -118,7 +191,7 @@ def run(args, folder, log):
                         elapsed > 120 and health["status"] != "ok"):
                     errors.append([round(elapsed), health["status"], round(now - last)])
                 last = now
-                print(json.dumps(dict(seconds=round(elapsed), health=health, model=local,
+                print(json.dumps(dict(seconds=round(elapsed), health=health, model=local, decision_coverage=coverage,
                                       shadows=brain.get("auto_steer_enabled"))), file=output, flush=True)
                 if elapsed >= args.seconds:
                     break
@@ -140,6 +213,10 @@ def run(args, folder, log):
                 errors.append("incomplete daily coverage")
         if seen_model:
             errors.append("unexpected local model activity in model-free trial")
+        if fault_seen:
+            errors.append("decision journal fault")
+        info["decision_coverage"] = dict(session_ids=sessions, observations=observations, missing_samples=missing,
+                                         journal_fault_seen=fault_seen, latest=coverage)
         info.update(trial_kind="paper_only", issues=errors, elapsed_seconds=elapsed, quotes_seen=seen_quotes, model_seen=seen_model,
                     samples=samples, usable_model_samples=usable,
                     passed_24h=not errors and elapsed >= 86400)

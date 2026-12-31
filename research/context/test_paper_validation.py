@@ -1,15 +1,134 @@
-"""The retired adapter must fail before a paper ledger or process is created."""
+"""Offline trials with synthetic health samples and no child processes."""
+import contextlib
+import io
+import json
 from pathlib import Path
 import runpy
+import sqlite3
 import subprocess
 import sys
+import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 
 SCRIPT = Path(__file__).resolve().parents[2] / "ops/paper_validation.py"
 
 
+def interval(state, close=None, seconds=300):
+    return dict(symbol="BTC/GBP", interval_seconds=seconds, history_bars=12,
+                history_close_utc=close, evaluated_close_utc=close if state == "evaluated" else None,
+                state=state, regime=None, last_outcome="no_setup" if state == "evaluated" else None)
+
+
 class PaperValidationTests(unittest.TestCase):
+    def trial(self, snapshots, *, startup=None, model=None, telemetry_failure=False, decisions=1):
+        run = runpy.run_path(str(SCRIPT))["run"]
+        daemon = SimpleNamespace(pid=42, poll=lambda: None, terminate=lambda: None,
+                                 wait=lambda timeout: None, returncode=0)
+        processes = SimpleNamespace(check_output=lambda *a, **kw: "test",
+                                    run=lambda *a, **kw: None, Popen=lambda *a, **kw: daemon)
+        elapsed = iter([0, *range(0, len(snapshots) * 60, 60)])
+        clock = SimpleNamespace(monotonic=lambda: next(elapsed), sleep=lambda _: None)
+        health = iter(snapshots)
+
+        def fetch(port, route):
+            if route == "health":
+                return dict(mode="paper", status="ok", **next(health))
+            tick = next(ticks)
+            if tick == 0 and telemetry_failure:
+                raise TimeoutError("telemetry unavailable")
+            return dict(markets=[dict(bid="1", ask="2")] * 2,
+                        updated_at_utc=str(tick), agent_brain=dict(
+                            auto_steer_enabled=True, local_model=model or {"mode": "off"}))
+
+        ticks = iter(range(len(snapshots)))
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+            run.__globals__, subprocess=processes, time=clock, available_port=lambda: 1,
+            fetch=fetch, wait_for=lambda *a: startup or {}, shutil=SimpleNamespace(copy2=lambda *a: None)
+        ):
+            folder = Path(tmp)
+            (folder / "ballast-engine").write_bytes(b"fixture")
+            with sqlite3.connect(folder / "trial.sqlite") as db:
+                db.executescript("CREATE TABLE fills(id); CREATE TABLE context_decisions(id);")
+                db.executemany("INSERT INTO context_decisions VALUES (?)", ((n,) for n in range(decisions)))
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                code = run(SimpleNamespace(seconds=60 * (len(snapshots) - 1)), folder, None)
+            result = json.loads((folder / "result.json").read_text())
+            self.assertEqual(json.loads(stdout.getvalue()), result)
+            samples = [json.loads(line) for line in (folder / "samples.jsonl").read_text().splitlines()]
+            return code, result, samples
+
+    def test_fresh_quotes_do_not_imply_advancing_strategy_closes(self):
+        cold = interval("history_only", "2026-12-31T04:00:00Z", 3600)
+
+        def sample(close, session="A"):
+            return dict(session_id=session, journal_fault=False,
+                        decision_intervals=[interval("evaluated", close), cold])
+        first = sample("2026-12-31T09:00:00Z")
+        second = sample("2026-12-31T09:05:00Z")
+        code, result, samples = self.trial([first, first, *([second] * 7),
+                                            sample("2026-12-31T09:10:00Z", "B"), {}])
+        self.assertEqual(code, 0)
+        self.assertTrue(result["quotes_seen"])
+        self.assertEqual(result["fills"], 0)
+        self.assertFalse(result["passed_24h"])
+        self.assertIn("decision_coverage", samples[0])
+        coverage = [s["decision_coverage"] for s in samples]
+        self.assertEqual([coverage[i]["intervals"][0]["progress"] for i in [0, 1, 2, 8, 9]],
+                         ["evaluated", "evaluated", "advancing", "stuck", "evaluated"])
+        self.assertEqual(coverage[2]["intervals"][1]["progress"], "history_only")
+        self.assertEqual(coverage[2]["intervals"][0]["last_outcome"], "no_setup")
+        summary = result["decision_coverage"]
+        self.assertEqual(summary["session_ids"], ["A", "B"])
+        self.assertEqual(summary["missing_samples"], 1)
+        self.assertEqual(summary["observations"]["advancing"], 1)
+        self.assertGreaterEqual(summary["observations"]["stuck"], 1)
+        self.assertEqual(summary["latest"]["summary"], "missing")
+
+    def test_journal_fault_fails_the_trial_even_if_it_recovers(self):
+        for startup, sample in [({"journal_fault": True}, {}), ({}, {"journal_fault": True}),
+                                ({}, {"decision_intervals": [interval("journal_fault")]})]:
+            with self.subTest(startup=startup, sample=sample):
+                code, result, samples = self.trial([sample, {}], startup=startup)
+                self.assertEqual(code, 1)
+                self.assertIn("decision journal fault", result["issues"])
+                self.assertTrue(result["decision_coverage"]["journal_fault_seen"])
+                self.assertEqual(len(samples), 2)
+
+    def test_legacy_health_does_not_weaken_model_checks(self):
+        code, result, _ = self.trial([{}, {}], model={"mode": "off", "error": "failed"})
+        self.assertEqual(code, 1)
+        self.assertTrue(result["model_seen"])
+        self.assertIn("unexpected local model activity in model-free trial", result["issues"])
+        self.assertIn("decision_coverage", result)
+        self.assertEqual(result["decision_coverage"]["missing_samples"], 2)
+
+    def test_legacy_daily_score_and_missing_strategy_evidence_are_separate(self):
+        code, result, _ = self.trial([{}] * 1441, decisions=1200)
+        self.assertEqual(code, 0)
+        self.assertTrue(result["passed_24h"])
+        self.assertEqual(result["decision_coverage"]["missing_samples"], 1441)
+        self.assertEqual(result["decision_coverage"]["observations"], {})
+
+    def test_initial_session_and_later_session_are_both_recorded(self):
+        code, result, _ = self.trial([{"session_id": "next"}, {}], startup={"session_id": "first"})
+        self.assertEqual(code, 0)
+        self.assertEqual(result["decision_coverage"]["session_ids"], ["first", "next"])
+
+    def test_failed_model_observation_keeps_health_samples_but_fails_trial(self):
+        overdue = interval("overdue", "2026-12-31T04:00:00Z", 3600)
+        health = dict(session_id="A", decision_intervals=[overdue])
+        code, result, samples = self.trial([health, health], telemetry_failure=True)
+        self.assertEqual(code, 1)
+        self.assertIn([0, "telemetry unavailable"], result["issues"])
+        self.assertEqual(len(samples), 2)
+        self.assertEqual(result["decision_coverage"]["observations"], {"overdue": 2})
+        self.assertIn("overdue", result["decision_coverage"]["latest"]["summary"])
+        self.assertTrue(result["quotes_seen"])
+
     def test_paper_only_requires_explicitly_disabled_model(self):
         is_off = runpy.run_path(str(SCRIPT))["model_is_off"]
         self.assertTrue(is_off({"mode": "off", "error": None}))
