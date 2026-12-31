@@ -133,6 +133,9 @@ impl Execution<'_> {
         decision_time: UtcTimestamp,
     ) -> Result<(), String> {
         if let Some((sym, at, px)) = crate::session::tick(ev) {
+            if !self.m.current_price(sym, at) {
+                return Ok(());
+            }
             let qty = slot.broker.position_qty(sym.as_str());
             if let Some(intent) = slot.strategy.on_tick(sym, px, qty, decision_time.max(at)) {
                 self.order(slot, &intent, px, Decimal::ZERO, None)?;

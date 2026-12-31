@@ -407,6 +407,16 @@ pub(crate) fn event_timestamp(ev: &MarketEvent) -> Option<chrono::DateTime<Utc>>
     }
 }
 
+fn warm_bar(pairs: &mut [Pair], bar: &crate::session::Bar) {
+    for slot in pairs.iter_mut().flat_map(|p| &mut p.slots) {
+        if bar.gap {
+            slot.strategy
+                .reset_history(&bar.candle.symbol, bar.candle.interval);
+        }
+        slot.strategy.warmup_candle(&bar.candle);
+    }
+}
+
 fn advance_event_clock(
     incoming: Option<&MarketEvent>,
     live_clock: bool,
@@ -1229,15 +1239,7 @@ async fn run_daemon(
                         Ok(candles) => {
                             for c in candles {
                                 if let Some(bar) = market.seed(c) {
-                                    for slot in pairs.iter_mut().flat_map(|p| &mut p.slots) {
-                                        if bar.gap {
-                                            slot.strategy.reset_history(
-                                                &bar.candle.symbol,
-                                                bar.candle.interval,
-                                            );
-                                        }
-                                        slot.strategy.warmup_candle(&bar.candle);
-                                    }
+                                    warm_bar(&mut pairs, &bar);
                                 }
                             }
                         }
@@ -1408,14 +1410,16 @@ async fn run_daemon(
                 let Some((arrived,ev))=event else {break;};
                 received_at=Some(arrived);
                 let Some(ts)=event_timestamp(&ev) else {continue;};
-                // Rebuild depth and connectivity, but never settle old prices
-                // against newer inventory or count them as a fresh valuation.
-                if market.obsolete(&ev) {
-                    evidence.out_of_order_frame(&ledger);
-                    continue;
-                }
                 if let Some(c)=crate::strategy::CandleAggregator::accept(&ev){
                     if !evidence.screen(&ledger,&market,&c,live_clock.then_some(arrived)){continue;}
+                    if !live_clock && at>ts && (at.date_naive()!=ts.date_naive() || at-ts>chrono::Duration::seconds(max_age)) {
+                        // Rebuild indicators from old tape without quoting, marking or trading it.
+                        evidence.checked(&ledger,evidence.missed(&ledger,&c,at,at,"late"));
+                        if let Some(bar)=market.seed_history(c) {
+                            warm_bar(&mut pairs,&bar);
+                        }
+                        continue;
+                    }
                 }
                 // Always apply validated depth and connectivity changes, including
                 // stragglers around midnight. Only eligible economic events may trade.
@@ -1438,11 +1442,19 @@ async fn run_daemon(
             }
         }
         let now = Utc::now();
-        let expiry_at = advance_event_clock(incoming.as_ref(), live_clock, now, &mut at);
+        let mut proposed_at = at;
+        let expiry_at = advance_event_clock(incoming.as_ref(), live_clock, now, &mut proposed_at);
         let date = if live_clock {
             now.date_naive()
         } else {
-            expiry_at.map_or(day, |ts| ts.date_naive())
+            expiry_at
+                .filter(|t| {
+                    t.date_naive() <= day
+                        || incoming
+                            .as_ref()
+                            .is_some_and(|ev| market.permits_rollover(ev))
+                })
+                .map_or(day, |ts| ts.date_naive())
         };
         let (prior, current) =
             Coverage::sample(checkpoint_at, now, date > day, &cfg, &market, max_age);
@@ -1596,7 +1608,7 @@ async fn run_daemon(
             let receipt = live_clock.then_some(received_at.unwrap_or(now));
             let bars = if let Some(ev) = &incoming {
                 let as_of = if !live_clock {
-                    at
+                    proposed_at
                 } else if matches!(ev, MarketEvent::Candle { .. }) {
                     Utc::now()
                 } else {
@@ -1619,6 +1631,8 @@ async fn run_daemon(
             } else {
                 Vec::new()
             };
+            // Invalid market frames cannot age or expire a resting replay bid.
+            at = proposed_at;
             if let Some(MarketEvent::Status { status, .. }) = &incoming {
                 health.set_feed_status(*status);
                 if *status == FeedStatus::Stale && !stale_alerted {
@@ -1633,6 +1647,17 @@ async fn run_daemon(
                 health.set_feed_latency_ms(Some((now - at).num_milliseconds().max(0) as u64));
             }
             for pair in &mut pairs {
+                if incoming
+                    .as_ref()
+                    .and_then(crate::session::tick)
+                    .is_some_and(|(sym, ts, _)| {
+                        pair.settled_before_restart
+                            .get(sym.as_str())
+                            .is_some_and(|last| ts <= *last)
+                    })
+                {
+                    continue;
+                }
                 let control = pair.name == "control";
                 let reporting = pair.report();
                 let peers = [pair.slots[1].broker.clone(), pair.slots[0].broker.clone()];
@@ -1778,13 +1803,7 @@ async fn run_daemon(
                         &ledger,
                         evidence.missed(&ledger, &bar.candle, arrival, decision_time, "late"),
                     )?;
-                    for slot in pairs.iter_mut().flat_map(|p| &mut p.slots) {
-                        if bar.gap {
-                            slot.strategy
-                                .reset_history(&bar.candle.symbol, bar.candle.interval);
-                        }
-                        slot.strategy.warmup_candle(&bar.candle);
-                    }
+                    warm_bar(&mut pairs, bar);
                     continue;
                 }
                 if matches!(
@@ -1796,13 +1815,7 @@ async fn run_daemon(
                 ) {
                     // A fresh Market can accept an already owned close after a restart.
                     // Keep strategy and router history aligned, never place a second order.
-                    for slot in pairs.iter_mut().flat_map(|p| &mut p.slots) {
-                        if bar.gap {
-                            slot.strategy
-                                .reset_history(&bar.candle.symbol, bar.candle.interval);
-                        }
-                        slot.strategy.warmup_candle(&bar.candle);
-                    }
+                    warm_bar(&mut pairs, bar);
                     continue;
                 }
                 execution.bar(

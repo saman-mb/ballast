@@ -305,6 +305,7 @@ impl World {
                 slots.push(slot);
             }
             pairs.push(Pair {
+                settled_before_restart: Default::default(),
                 name,
                 slots,
                 enabled: p < 2,

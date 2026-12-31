@@ -174,10 +174,6 @@ impl Session {
         false
     }
 
-    pub fn out_of_order_frame(&self, l: &PaperLedger) -> bool {
-        self.reject_frame(l,"UPDATE decision_sessions SET out_of_order_frames=out_of_order_frames+1 WHERE session_id=?")
-    }
-
     pub fn invalid_frame(&self, l: &PaperLedger) -> bool {
         self.reject_frame(
             l,
@@ -211,7 +207,7 @@ impl Session {
                 return self.reject_frame(l,"UPDATE decision_sessions SET duplicate_frames=duplicate_frames+1 WHERE session_id=?");
             }
             if c.close_time < prev.close_time {
-                return self.out_of_order_frame(l);
+                return self.reject_frame(l,"UPDATE decision_sessions SET out_of_order_frames=out_of_order_frames+1 WHERE session_id=?");
             }
         }
         true

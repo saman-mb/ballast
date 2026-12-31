@@ -102,6 +102,7 @@ pub(super) struct Pair {
     pub slots: Vec<Slot>,
     pub enabled: bool,
     pub final_mark: bool,
+    pub settled_before_restart: HashMap<String, UtcTimestamp>,
 }
 
 pub(super) fn db(e: impl std::fmt::Display) -> String {
@@ -376,24 +377,18 @@ pub(super) fn recover_pairs(
         }
     }
     for sym in &cfg.symbols {
-        // Upgrade existing ledgers using the last booked executions. A zero
-        // quantity also proves its closing print has already been used.
-        let mut times = l
+        let source: Option<String> = l
             .conn
-            .prepare(
-                "SELECT observed_at_utc FROM paper_price_clock WHERE symbol=?1
-             UNION ALL SELECT updated_at_utc FROM paper_positions WHERE symbol=?1",
+            .query_row(
+                "SELECT observed_at_utc FROM paper_price_clock WHERE symbol=?1",
+                [sym.as_str()],
+                |row| row.get(0),
             )
+            .optional()
             .map_err(db)?;
-        let mut latest = None;
-        for row in times
-            .query_map([sym.as_str()], |r| r.get::<_, String>(0))
-            .map_err(db)?
-        {
-            latest = latest.max(Some(row.map_err(db)?.parse::<UtcTimestamp>().map_err(db)?));
-        }
-        if let Some(at) = latest {
-            m.resumed.insert(sym.clone(), at);
+        if let Some(raw) = source {
+            m.resumed
+                .insert(sym.clone(), raw.parse::<UtcTimestamp>().map_err(db)?);
         }
         let mark: Option<String> = l
             .conn
@@ -410,7 +405,30 @@ pub(super) fn recover_pairs(
         }
     }
     let mut pairs = Vec::new();
+    // Only the two accounts sharing printed volume share a restart cutoff.
+    // A flat position's closing print is already used too.
+    let mut fills = l
+        .conn
+        .prepare("SELECT symbol,updated_at_utc FROM paper_positions WHERE account_id IN (?1,?2)")
+        .map_err(db)?;
     for (name, ids) in PAIRS {
+        let mut settled_before_restart = HashMap::<String, UtcTimestamp>::new();
+        let rows = fills
+            .query_map(ids, |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(db)?;
+        for row in rows {
+            let (symbol, raw) = row.map_err(db)?;
+            if let Some(sym) = cfg.symbols.iter().find(|s| s.as_str() == symbol) {
+                let at = raw.parse::<UtcTimestamp>().map_err(db)?;
+                let cutoff = settled_before_restart.entry(symbol).or_insert(at);
+                *cutoff = (*cutoff).max(at);
+                // Legacy ledgers have untimed marks, but fills still date their source prints.
+                let price = m.resumed.entry(sym.clone()).or_insert(at);
+                *price = (*price).max(at);
+            }
+        }
         let mut slots = Vec::new();
         let budget = Arc::new(SharedOrderBudget::new());
         for (index, id) in ids.into_iter().enumerate() {
@@ -579,6 +597,7 @@ pub(super) fn recover_pairs(
             slots.push(slot);
         }
         pairs.push(Pair {
+            settled_before_restart,
             name,
             slots,
             final_mark: false,

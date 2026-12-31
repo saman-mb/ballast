@@ -209,7 +209,16 @@ async fn journal_failure_does_not_stop_position_protection() {
     run_intraday_fixture(Some("holding")).await;
 }
 
+#[tokio::test]
+async fn a_later_ticker_does_not_consume_a_seller_print_or_expire_a_valid_bid() {
+    run_intraday_case(None, true).await;
+}
+
 async fn run_intraday_fixture(fault: Option<&'static str>) {
+    run_intraday_case(fault, false).await;
+}
+
+async fn run_intraday_case(fault: Option<&'static str>, interleaved: bool) {
     use ballast_engine::ledger::PaperLedger;
     use chrono::{Duration as ChronoDur, Utc};
     use futures_util::SinkExt;
@@ -315,6 +324,17 @@ async fn run_intraday_fixture(fault: Option<&'static str>) {
                 );
             }
             if i == 20 {
+                if interleaved {
+                    // A crossed quote must not advance the replay clock. A
+                    // legitimate ticker can arrive before an earlier trade.
+                    for (secs, ask) in [(600, close - 10), (31, close + 5)] {
+                        frames.push(serde_json::json!({
+                            "event_type":"tick","symbol":"BTC/GBP",
+                            "timestamp":(t_close+ChronoDur::seconds(secs)).to_rfc3339(),
+                            "bid":(close-5).to_string(),"ask":ask.to_string(),"last":close.to_string()
+                        }).to_string());
+                    }
+                }
                 // The breakout entry is a post-only limit at the close; a trade
                 // at that price fills it.
                 frames.push(
@@ -543,10 +563,10 @@ async fn run_intraday_fixture(fault: Option<&'static str>) {
             "SELECT count(*) FROM orders o JOIN fills f USING(order_id)
              WHERE o.side='sell' AND unixepoch(o.created_at_utc) >=
              (SELECT unixepoch(b.filled_at_utc) FROM orders a JOIN fills b USING(order_id)
-              WHERE a.side='buy') AND unixepoch(f.filled_at_utc) > unixepoch(o.created_at_utc)"
+              WHERE a.side='buy') + 31 AND unixepoch(f.filled_at_utc) > unixepoch(o.created_at_utc)"
         ),
         1,
-        "the protective sale must follow the purchase"
+        "the protective sale must wait for the genuine crash tick"
     );
 
     // A resting bid earns maker pricing. The protective sale takes the

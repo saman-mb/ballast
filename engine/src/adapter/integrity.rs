@@ -7,7 +7,7 @@ use chrono::Duration;
 use rust_decimal::Decimal;
 use std::collections::HashMap;
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct MarketIntegrity {
     books: HashMap<String, OrderBookState>,
     quotes: HashMap<Symbol, (Decimal, Decimal, UtcTimestamp)>,
@@ -148,7 +148,7 @@ impl MarketIntegrity {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct OrderBookState {
     pub bids: Vec<BookLevel>,
     pub asks: Vec<BookLevel>,

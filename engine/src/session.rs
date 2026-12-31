@@ -62,15 +62,10 @@ impl Market {
         self.resumed.get(sym).is_some_and(|&last| at <= last)
     }
 
-    pub(crate) fn obsolete(&self, ev: &MarketEvent) -> bool {
-        if let Some((sym, at, _)) = tick(ev) {
-            // Channels arrive independently. Distinct simultaneous trades in this
-            // session still reach the broker's print and volume checks.
-            return self.replayed_price(sym, at)
-                || self.marked.get(sym).is_some_and(|&last| at < last);
-        }
-        matches!(ev, MarketEvent::Candle {symbol, close_time, closed:true, ..}
-            if self.replayed_price(symbol, *close_time))
+    // An older print can still fill a resting order on its own channel. It
+    // must never trigger a new stop against a more recent valuation.
+    pub(crate) fn current_price(&self, sym: &Symbol, at: UtcTimestamp) -> bool {
+        self.marked.get(sym) == Some(&at)
     }
 
     fn mark(&mut self, sym: &Symbol, at: UtcTimestamp, px: Decimal) {
@@ -80,7 +75,19 @@ impl Market {
         }
     }
 
+    pub(crate) fn permits_rollover(&self, ev: &MarketEvent) -> bool {
+        // Closed candles have passed the journal screen. For the first
+        // replay frame of a new day, validate without mutating yesterday.
+        matches!(ev, MarketEvent::Candle { .. }) || self.integrity.clone().observe(ev).is_ok()
+    }
+
     pub fn seed(&mut self, candle: ClosedCandle) -> Option<Bar> {
+        let bar = self.seed_history(candle)?;
+        self.mark(&bar.candle.symbol, bar.candle.close_time, bar.candle.close);
+        Some(bar)
+    }
+
+    pub(crate) fn seed_history(&mut self, candle: ClosedCandle) -> Option<Bar> {
         let gap = match self.integrity.seed_candle(&candle) {
             Ok(()) => false,
             Err(AdapterError::Desync(_)) => true,
@@ -134,6 +141,7 @@ impl Market {
                 Err(AdapterError::Desync(_)) => true,
                 Err(e) => return Err(e),
             };
+            self.mark(&candle.symbol, candle.close_time, candle.close);
             let hour = roll_hour.then(|| self.rollup.push_m5(&candle)).flatten();
             let own_spread = spread.filter(|_| candle.open_time >= cutover);
             let mut out = vec![self.close(candle, gap, self.disconnected, own_spread)];
@@ -148,6 +156,18 @@ impl Market {
                 }
             }
             return Ok(out);
+        }
+        if let (Some((received, _)), Some((symbol, at, _))) = (clock, tick(ev)) {
+            if at > received {
+                if matches!(ev, MarketEvent::Tick { .. }) {
+                    self.integrity.forget_quote(symbol);
+                    self.quotes.remove(symbol.as_str());
+                    self.spreads.remove(symbol);
+                }
+                return Err(AdapterError::Transient(format!(
+                    "future price for {symbol}"
+                )));
+            }
         }
         let result = self.integrity.observe(ev);
         match ev {
@@ -405,9 +425,10 @@ mod tests {
             .observe_at(&tick(now), false, Some((now, ttl)))
             .unwrap();
         let later = now + Duration::seconds(1);
-        market
+        assert!(market
             .observe_at(&tick(later), false, Some((now, ttl)))
-            .unwrap();
+            .is_err());
+        assert_eq!(market.marked[&symbol], now);
         assert!(!market.fresh(&symbol, later, ttl));
         assert!(!market.quotes.contains_key(symbol.as_str()));
         market
