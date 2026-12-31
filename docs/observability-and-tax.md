@@ -1,6 +1,6 @@
 # Observability and UK CGT records
 
-The audit trail is the operational record and the tax record. `engine/src/audit.rs` holds it in memory. `db/schema.sql` is the SQLite shape the engine opens and migrates. `schemas/audit-event.schema.json` is the document shape.
+The audit trail is the operational record and the tax record. `engine/src/audit.rs` holds it in memory. `db/schema.sql` defines the base tables and the ledger applies versioned migrations. `schemas/audit-event.schema.json` is the document shape.
 
 Nothing in the scaffold opens the database or sends an alert. Callers can append to `MemoryAuditLog` and read the events back. `run_scaffold` does not append.
 
@@ -17,6 +17,27 @@ Nothing in the scaffold opens the database or sends an alert. Callers can append
 
 Quantities, prices, fees, and sterling amounts are `TEXT` decimal strings. Timestamps are UTC ISO-8601. Indexes exist on each event time column. Foreign keys tie rejections and orders to signals, and fills to orders.
 
+## Decision journal
+
+Use the **same database** as the process under investigation. This command opens it read-only. Version 9 adds three tables from [decision_evidence.sql](../db/decision_evidence.sql) on normal writable open. Older databases remain readable and report unavailable decision history. Opening one for a report does not migrate it or reconstruct reasons for silent periods.
+
+```sh
+ballast-engine decision-report --db "$DB" \
+  --from 2026-12-07T00:00:00Z --until 2026-12-14T00:00:00Z
+```
+
+* `ledger_all_time` reconciles entry signals, cost and other refusals, paper orders, fills and the first and last marks across the **whole ledger**. These totals include exits in orders and fills and can include additional accounts. The legacy cost refusal may be stored under a generic risk code. A mark is evidence of accounting activity only.
+* With both dates set, the report groups closes **after** the first instant and **through** the second. Omit both for all recorded history. Each scheduled close belongs to a single venue, market and interval, even across restarts. An interval without a durable observation is missing. Missing can mean downtime, unavailable market data or lost evidence. It does not establish an empty market or a deliberate strategy choice. The denominator is unknown before instrumented coverage or when the declared schedule is inconsistent.
+* `decision_sessions` records start and optional clean stop, a session ID, starting controls, binary and configuration digests, clock source, validation counters and a fault flag. Reported session counters span the entire session. A null stop alone does not prove that the daemon is running. A test using a simulated event clock is separate from a wall-clock observation.
+* `decision_closes` links the scheduled time to the transport receipt, processing and optional evaluation. Queue delay and publication delay refer to the most recent recorded slot. The last actual evaluation can be older. An evaluated slot can still be warming up, have a stale quote or lack a strategy setup. A recovered or late slot is history only. Malformed frames rejected by the adapter before the runtime are visible in transport diagnostics, outside the session counters.
+* `decision_evaluations` identifies each control and active strategy, its result and, for proposals, the account-scoped signal and estimated costs when applicable. The report follows linked rejections, orders and fills to their current states. Later fills can update a past proposal's outcome. Protective exits between closes and experimental accounts belong to the ledger. A missing evaluation or an unreconciled action is an evidence failure. Never infer a fill, cost or profit from a candidate.
+
+A journal fault latches for the session. New entries are suspended and pending bids are cancelled. Risk-reducing exits remain available while the accounting transaction is valid. If SQLite rolls back the transaction itself, the process fails before further paper writes. Check the health response and logs as well as the database. Storage failure can prevent a fault from recording itself.
+
+## Reading the operator display
+
+A healthy feed, an advancing strategy and a profitable account are separate questions. In an instrumented session, `/health` returns `session_id`, `kill_switch_engaged`, `feed_stale`, `journal_fault` and `decision_intervals`. Feed status is unknown until observed. A journal problem can make the overall status stale while the feed remains connected. Each interval reports history depth, history close, last evaluated close, regime and latest control outcome where known. A later recovery can advance history without advancing the evaluation. Outcomes in the display describe the evaluation at that point in time. Use the report to reconcile fills and final order status.
+
 ## Alerting hooks
 
 The intended hooks, once a writer exists, are new rows of three kinds:
@@ -31,7 +52,7 @@ Logs from a future launchd job go to `~/Library/Logs/ballast/`, outside the repo
 
 ## Daily Consistency Report & Health Endpoint
 
-- Structured JSON logs include a `trace_id` linking market event, intent, risk decision, and paper fill.
+- Structured JSON logs include a `trace_id` for a processing step. Use persisted signal and order IDs to join decisions and later fills.
 - Localhost-only health endpoint (`/health`, `/metrics`) refuses non-loopback bind addresses.
 - UTC-daily consistency reports are emitted in JSON and Markdown (including both UTC and `Europe/London` civil dates).
 - Per-account report fields include `net_pnl_after_fees_gbp`, `estimated_api_cost_gbp`, and `net_pnl_after_api_cost_gbp` as decimal text; flat days remain counted separately.

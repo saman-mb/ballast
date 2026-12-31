@@ -16,6 +16,25 @@
    `ballast-engine run --db data/ballast.sqlite --venue kraken --symbols BTC/GBP`
 5. Live `halt` (`ballast-engine halt --db data/ballast.sqlite --reason "..."` or `ballast-tui`) takes effect on the running daemon within 1 second. To resume after a manual or error-streak halt, stop the daemon, run `ballast-engine clear --db data/ballast.sqlite --reason "..."`, and restart (note: daily-loss halts and profit locks reset automatically at UTC midnight rollover).
 
+## Investigate a quiet run
+
+1. Identify the process, build, ledger path, UTC start and loopback port for the intended run. Match the session ID to its decision report. A different process on another port cannot establish the health of a stopped service. Keep trial results and historical ledgers separate.
+2. Read status, close timing, then calendar returns. Set `DB` and `HEALTH_URL` to the existing ledger and its loopback health URL. The dates below illustrate one UTC week.
+
+   ```sh
+   ballast-tui --plain --db "$DB" --health-url "$HEALTH_URL"
+   ballast-engine decision-report --db "$DB" \
+     --from 2026-12-07T00:00:00Z --until 2026-12-14T00:00:00Z
+   ballast-engine weekly-score --db "$DB" \
+     --start 2026-12-07 --end-exclusive 2026-12-14
+   ```
+
+3. Start with the earliest gap. Check the process log, sleep or reboot history, connection resets and last synchronized book. Compare each interval with its own schedule. If quotes advance while history or evaluations are overdue, inspect late arrivals, gaps, independently [observed Kraken closes](kraken-clocks.md) and resets. A full history vector can be old.
+4. For advancing evaluations, distinguish a warm-up or no setup from a cost refusal, a blocked entry, an open order and a fill. Follow the [decision journal](observability-and-tax.md#decision-journal) into the paper ledger. Keep flat weeks, missing weeks and partial weeks distinct in the [weekly score](paper-reports.md).
+5. Preserve a failed run, including its original errors. Resolve the underlying issue before any restart. Verify the new session ID, ledger path, inventory, switch state, feed and per-interval progress. A chart, shadow heartbeat or successful observation alone cannot confirm those checks.
+
+For a separate disposable validation, `ops/paper_validation.py` records interval states alongside samples, carries forward any observed journal fault to the result and resets its progress comparison across breaks. Read the sample coverage next to the pass flag. This is an operational test. It can finish without a trade and does not demonstrate a weekly return.
+
 ## Mac mini Unattended 24/7 Notes
 - Disable system sleep (`sudo pmset -a sleep 0 disablesleep 1` or System Settings → Energy) so the WebSocket loop and health endpoint are not suspended.
 - If using `ops/launchd/dev.ballast.engine.plist`, copy it outside the repo, replace the `__BALLAST_*__` placeholders, and set `RunAtLoad` to `true` only on your local installed copy (`KeepAlive` remains `true`, `BALLAST_MODE=paper`, no secrets).
