@@ -455,6 +455,13 @@ fn rune_review_is_modal_and_a_command_needs_an_audited_reason() {
     events.send(Event::Snapshot(data)).unwrap();
     rt.frame(1. / 60.);
     assert!(rt.state.pending.is_none());
+    // Flush the session change's deferred preference save deterministically.
+    // On slow runners it can already be queued by the time we confirm Halt.
+    if let Some(saved) = &mut rt.state.pending_save {
+        *saved -= Duration::from_secs(1);
+        rt.frame(1. / 60.);
+    }
+    assert!(matches!(recv.try_recv(), Ok(Job::Save(_))));
     assert!(recv.try_recv().is_err());
     tap(&mut rt, "halt-paper");
     key(&mut rt, Key::Text(" Session check ".into()));
