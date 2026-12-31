@@ -1308,10 +1308,7 @@ async fn run_daemon(
         Utc::now()
     } else {
         market
-            .resumed
-            .values()
-            .copied()
-            .max()
+            .recorded_at
             .unwrap_or(chrono::DateTime::<Utc>::MIN_UTC)
     };
     let roll = matches!(cfg.venue.as_str(), "kraken" | "coinbase_advanced")

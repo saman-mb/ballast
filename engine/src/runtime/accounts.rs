@@ -387,8 +387,9 @@ pub(super) fn recover_pairs(
             .optional()
             .map_err(db)?;
         if let Some(raw) = source {
-            m.resumed
-                .insert(sym.clone(), raw.parse::<UtcTimestamp>().map_err(db)?);
+            let observed = raw.parse::<UtcTimestamp>().map_err(db)?;
+            m.recorded_at = m.recorded_at.max(Some(observed));
+            m.resumed.insert(sym.clone(), observed);
         }
         let mark: Option<String> = l
             .conn
@@ -846,6 +847,10 @@ mod b05_recovery {
         let mut market = Market::default();
         let (pairs, _) = restart_with_market(&ledger, true, &mut market).unwrap();
         assert!(pairs[0].settled_before_restart.is_empty());
+        assert_eq!(
+            market.recorded_at, None,
+            "a prior shadow fill cannot advance the whole tape"
+        );
         assert_eq!(pairs[1].settled_before_restart.get(SYMBOL), Some(&at));
         // A legacy fill is evidence that its print was already consumed.
         assert!(market.replayed_price(&symbol, at));
@@ -865,6 +870,7 @@ mod b05_recovery {
         let mut restored = Market::default();
         restart_with_market(&ledger, true, &mut restored).unwrap();
         assert!(restored.replayed_price(&symbol, later));
+        assert_eq!(restored.recorded_at, Some(later));
         assert_eq!(restored.prices[SYMBOL], Decimal::from(101));
         assert!(!restored.fresh_mark(&symbol, later, 1));
     }

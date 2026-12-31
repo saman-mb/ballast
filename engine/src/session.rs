@@ -21,6 +21,8 @@ pub(crate) struct Market {
     marked: HashMap<Symbol, UtcTimestamp>,
     // A previous session's price is a replay boundary, never a current observation.
     pub(crate) resumed: HashMap<Symbol, UtcTimestamp>,
+    // Only a recorded feed observation can advance the common replay clock.
+    pub(crate) recorded_at: Option<UtcTimestamp>,
     pub disconnected: bool,
 }
 
