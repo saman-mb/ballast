@@ -55,6 +55,10 @@ def finish(child):
             raise
 
 
+def model_is_off(status):
+    return status.get("mode") == "off" and not status.get("error")
+
+
 def run(args, folder, log):
     engine = folder / "ballast-engine"
     shutil.copy2(ROOT / "engine/target/release/ballast-engine", engine)
@@ -98,7 +102,7 @@ def run(args, folder, log):
                 brain = telemetry.get("agent_brain") or {}
                 local = brain.get("local_model") or {}
                 valid = local.get("mode") == "local" and not local.get("error")
-                seen_model |= valid
+                seen_model |= not model_is_off(local)
                 if elapsed >= 120:
                     samples += 1
                     usable += int(valid)
