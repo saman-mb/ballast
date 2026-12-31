@@ -588,3 +588,87 @@ fn independent_hour_survives_a_missing_five_minute_close() {
     assert_eq!(replay.status, ClockStatus::Duplicate);
     assert!(replay.candidate_at(at(7500)).is_none());
 }
+
+fn ws_ohlc(start: &str, close: i64) -> serde_json::Value {
+    serde_json::json!({
+        "symbol":"BTC/GBP", "interval":5, "interval_begin":start,
+        "open":100, "high":103, "low":98, "close":close, "volume":1.5, "trades":2
+    })
+}
+
+fn ws_frame(rows: &[serde_json::Value]) -> String {
+    serde_json::json!({"channel":"ohlc", "type":"update", "data":rows}).to_string()
+}
+
+#[test]
+fn invalid_kraken_close_cannot_consume_the_valid_replacement() {
+    let mut valid = ws_ohlc("2026-12-12T18:00:00Z", 102);
+    valid["closed"] = true.into();
+    let correction = ws_frame(std::slice::from_ref(&valid));
+    for (key, bad) in [
+        ("high", 99.into()),
+        ("low", 0.into()),
+        ("close", 105.into()),
+        ("volume", (-1).into()),
+        ("closed", "true".into()),
+        ("interval_begin", "2026-12-12T18:00:00.001Z".into()),
+        ("interval_begin", "2026-12-12T18:00:01Z".into()),
+    ] {
+        let a = KrakenAdapter::default();
+        let mut malformed = valid.clone();
+        malformed[key] = bad;
+        let rejected = a.parse_ws_message(&ws_frame(&[malformed]));
+        let events = a.parse_ws_message(&correction).unwrap();
+        assert!(
+            matches!(events.as_slice(),
+                [MarketEvent::Candle { closed: true, close, .. }] if *close == Decimal::from(102)
+            ),
+            "{key}"
+        );
+        assert!(rejected.is_err(), "{key}");
+        assert!(a.parse_ws_message(&correction).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn rejected_kraken_batch_does_not_roll_pending_history() {
+    let a = KrakenAdapter::default();
+    let first = ws_frame(&[ws_ohlc("2026-12-12T18:00:00Z", 101)]);
+    a.parse_ws_message(&first).unwrap();
+    let next = ws_ohlc("2026-12-12T18:05:00Z", 102);
+    let batch = ws_frame(&[next.clone(), serde_json::json!({"interval": 5})]);
+    assert!(a.parse_ws_message(&batch).is_err());
+    let corrected = ws_frame(&[ws_ohlc("2026-12-12T18:00:00Z", 103)]);
+    a.parse_ws_message(&corrected).unwrap();
+    let events = a.parse_ws_message(&ws_frame(&[next])).unwrap();
+    assert!(matches!(events.as_slice(), [
+        MarketEvent::Candle { closed: true, close, .. },
+        MarketEvent::Candle { closed: false, .. },
+    ] if *close == Decimal::from(103)));
+}
+
+#[test]
+fn a_future_kraken_update_cannot_close_or_replace_the_pending_bar() {
+    let a: Box<dyn MarketDataAdapter> = Box::new(KrakenAdapter::default());
+    let boundary = "2099-12-12T18:05:00Z"
+        .parse::<chrono::DateTime<chrono::Utc>>()
+        .unwrap();
+    let before = boundary - chrono::Duration::nanoseconds(1);
+    let mut current = ws_ohlc("2099-12-12T18:00:00Z", 101);
+    let next = ws_frame(&[ws_ohlc("2099-12-12T18:05:00Z", 102)]);
+    a.parse_ws_message_at(&ws_frame(&[current.clone()]), before)
+        .unwrap();
+    let early_roll = a.parse_ws_message_at(&next, before);
+    current["closed"] = true.into();
+    let early_close = a.parse_ws_message_at(&ws_frame(&[current]), before);
+    let corrected = ws_frame(&[ws_ohlc("2099-12-12T18:00:00Z", 103)]);
+    a.parse_ws_message_at(&corrected, before).unwrap();
+    let events = a.parse_ws_message_at(&next, boundary).unwrap();
+    assert!(matches!(events.as_slice(), [
+        MarketEvent::Candle { closed: true, close, close_time, .. },
+        MarketEvent::Candle { closed: false, .. },
+    ] if *close == Decimal::from(103) && *close_time == boundary));
+    assert!(early_roll.is_err() && early_close.is_err());
+    // A replay without recorded arrival times must not use the host's current clock.
+    assert!(KrakenAdapter::default().parse_ws_message(&next).is_ok());
+}

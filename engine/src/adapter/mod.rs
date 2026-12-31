@@ -99,6 +99,15 @@ pub trait MarketDataAdapter: Send + Sync {
 
     fn parse_ws_message(&self, raw: &str) -> Result<Vec<MarketEvent>, AdapterError>;
 
+    /// The socket stamps a frame before parsing or enqueueing any of its rows.
+    fn parse_ws_message_at(
+        &self,
+        raw: &str,
+        _received: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<MarketEvent>, AdapterError> {
+        self.parse_ws_message(raw)
+    }
+
     fn parse_instrument_meta(&self, raw_json: &str) -> Result<Vec<InstrumentMeta>, AdapterError>;
 
     /// Venue-shaped default instrument filter metadata for `symbol` when live

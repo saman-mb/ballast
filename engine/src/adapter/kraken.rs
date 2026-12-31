@@ -6,6 +6,7 @@
 use crate::adapter::{AdapterError, Capabilities, MarketDataAdapter, QuotePolicy};
 use crate::domain::{BookLevel, CandleInterval, InstrumentMeta, MarketEvent, Symbol};
 use crate::signal::Venue;
+use crate::strategy::ClosedCandle;
 use chrono::{DateTime, TimeZone, Utc};
 use crc32fast::Hasher;
 use rust_decimal::Decimal;
@@ -34,22 +35,26 @@ struct LocalKrakenBook {
     bids: BTreeMap<Reverse<Decimal>, (String, String)>,
 }
 
-#[derive(Debug, Clone)]
-struct PendingKrakenCandle {
-    open_time: DateTime<Utc>,
-    close_time: DateTime<Utc>,
-    open: Decimal,
-    high: Decimal,
-    low: Decimal,
-    close: Decimal,
-    volume: Decimal,
+fn candle_event(bar: &ClosedCandle, closed: bool) -> MarketEvent {
+    MarketEvent::Candle {
+        symbol: bar.symbol.clone(),
+        interval: bar.interval,
+        open_time: bar.open_time,
+        close_time: bar.close_time,
+        open: bar.open,
+        high: bar.high,
+        low: bar.low,
+        close: bar.close,
+        volume: bar.volume,
+        closed,
+    }
 }
 
 #[derive(Debug)]
 pub struct KrakenAdapter {
     pub book_depth: KrakenBookDepth,
     books: Mutex<HashMap<String, LocalKrakenBook>>,
-    pending_candles: Mutex<HashMap<(String, CandleInterval), PendingKrakenCandle>>,
+    pending_candles: Mutex<HashMap<(String, CandleInterval), ClosedCandle>>,
     last_closed_open_time: Mutex<HashMap<(String, CandleInterval), DateTime<Utc>>>,
 }
 
@@ -194,6 +199,114 @@ impl KrakenAdapter {
             volume,
         };
         Ok(bar)
+    }
+
+    fn parse_ws_ohlc(
+        &self,
+        items: Vec<serde_json::Value>,
+        received: DateTime<Utc>,
+    ) -> Result<Vec<MarketEvent>, AdapterError> {
+        // The caller discards a failed frame, so validate all rows before moving either cursor.
+        let mut rows = Vec::with_capacity(items.len());
+        for item in items {
+            let sym_str = item["symbol"].as_str().unwrap_or_default();
+            let symbol = self.from_native_symbol(sym_str)?;
+            let open_time = parse_ts(item["interval_begin"].as_str().unwrap_or_default())?;
+            let interval = match item["interval"].as_u64().unwrap_or_default() {
+                1 => CandleInterval::M1,
+                5 => CandleInterval::M5,
+                15 => CandleInterval::M15,
+                60 => CandleInterval::H1,
+                240 => CandleInterval::H4,
+                1440 => CandleInterval::D1,
+                _ => {
+                    return Err(AdapterError::Unsupported(
+                        "invalid Kraken interval".to_owned(),
+                    ))
+                }
+            };
+            // The deprecated timestamp also denotes the interval start.
+            let close_time = open_time
+                .checked_add_signed(chrono::Duration::seconds(interval.seconds()))
+                .ok_or_else(|| {
+                    AdapterError::Transient("Kraken OHLC timestamp overflow".to_owned())
+                })?;
+            let open = parse_dec(item["open"].to_string().trim_matches('"'))?;
+            let high = parse_dec(item["high"].to_string().trim_matches('"'))?;
+            let low = parse_dec(item["low"].to_string().trim_matches('"'))?;
+            let close = parse_dec(item["close"].to_string().trim_matches('"'))?;
+            let volume = parse_dec(item["volume"].to_string().trim_matches('"'))?;
+            let explicit_closed = match item.get("closed") {
+                None => false,
+                Some(v) => v.as_bool().ok_or_else(|| {
+                    AdapterError::Transient("invalid Kraken OHLC closed flag".to_owned())
+                })?,
+            };
+            let earliest = if explicit_closed {
+                close_time
+            } else {
+                open_time
+            };
+            if earliest > received
+                || open_time.timestamp_subsec_nanos() != 0
+                || open_time.timestamp().rem_euclid(interval.seconds()) != 0
+            {
+                return Err(AdapterError::Transient(
+                    "future or unaligned Kraken OHLC update".to_owned(),
+                ));
+            }
+            let bar = ClosedCandle {
+                symbol,
+                interval,
+                open_time,
+                close_time,
+                open,
+                high,
+                low,
+                close,
+                volume,
+            };
+            crate::adapter::MarketIntegrity::default().seed_candle(&bar)?;
+            rows.push((bar, explicit_closed));
+        }
+        let mut out = Vec::with_capacity(rows.len());
+        let mut pending = self
+            .pending_candles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut last_closed = self
+            .last_closed_open_time
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (bar, closed) in rows {
+            let key = (bar.symbol.to_string(), bar.interval);
+            if last_closed.get(&key).is_some_and(|lc| bar.open_time <= *lc) {
+                continue;
+            }
+            if closed {
+                last_closed.insert(key.clone(), bar.open_time);
+                if pending
+                    .get(&key)
+                    .is_some_and(|p| p.open_time <= bar.open_time)
+                {
+                    pending.remove(&key);
+                }
+                out.push(candle_event(&bar, true));
+                continue;
+            }
+            if let Some(prev) = pending.get(&key) {
+                if bar.open_time < prev.open_time {
+                    continue;
+                }
+                if bar.open_time > prev.open_time {
+                    last_closed.insert(key.clone(), prev.open_time);
+                    out.push(candle_event(prev, true));
+                }
+            }
+            out.push(candle_event(&bar, false));
+            pending.insert(key, bar);
+        }
+        Ok(out)
     }
 
     /// Fetch recent closed candles from Kraken's public REST `/0/public/OHLC`.
@@ -496,6 +609,15 @@ impl MarketDataAdapter for KrakenAdapter {
     }
 
     fn parse_ws_message(&self, raw: &str) -> Result<Vec<MarketEvent>, AdapterError> {
+        // Untimed offline replay has no external receipt cutoff.
+        self.parse_ws_message_at(raw, DateTime::<Utc>::MAX_UTC)
+    }
+
+    fn parse_ws_message_at(
+        &self,
+        raw: &str,
+        received: DateTime<Utc>,
+    ) -> Result<Vec<MarketEvent>, AdapterError> {
         let env: KrakenWsEnvelope = serde_json::from_str(raw)
             .map_err(|e| AdapterError::Transient(format!("invalid kraken json: {e}")))?;
 
@@ -626,6 +748,9 @@ impl MarketDataAdapter for KrakenAdapter {
         }
 
         let data = env.data.unwrap_or_default();
+        if channel == "ohlc" {
+            return self.parse_ws_ohlc(data, received);
+        }
         let mut out = Vec::new();
 
         for item in data {
@@ -671,113 +796,6 @@ impl MarketDataAdapter for KrakenAdapter {
                         quantity,
                         is_buyer_maker,
                     });
-                }
-                "ohlc" => {
-                    let sym_str = item["symbol"].as_str().unwrap_or_default();
-                    let symbol = self.from_native_symbol(sym_str)?;
-                    let open_time = parse_ts(item["interval_begin"].as_str().unwrap_or_default())?;
-                    let interval = match item["interval"].as_u64().unwrap_or_default() {
-                        1 => CandleInterval::M1,
-                        5 => CandleInterval::M5,
-                        15 => CandleInterval::M15,
-                        60 => CandleInterval::H1,
-                        240 => CandleInterval::H4,
-                        1440 => CandleInterval::D1,
-                        _ => {
-                            return Err(AdapterError::Unsupported(
-                                "invalid Kraken interval".to_owned(),
-                            ))
-                        }
-                    };
-                    // The deprecated timestamp also denotes the interval start.
-                    let close_time = open_time
-                        .checked_add_signed(chrono::Duration::seconds(interval.seconds()))
-                        .ok_or_else(|| {
-                            AdapterError::Transient("Kraken OHLC timestamp overflow".to_owned())
-                        })?;
-                    let open = parse_dec(item["open"].to_string().trim_matches('"'))?;
-                    let high = parse_dec(item["high"].to_string().trim_matches('"'))?;
-                    let low = parse_dec(item["low"].to_string().trim_matches('"'))?;
-                    let close = parse_dec(item["close"].to_string().trim_matches('"'))?;
-                    let volume = parse_dec(item["volume"].to_string().trim_matches('"'))?;
-                    let explicit_closed = item["closed"].as_bool() == Some(true);
-                    let key = (symbol.as_str().to_owned(), interval);
-                    let mut pending = self
-                        .pending_candles
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    let mut last_closed = self
-                        .last_closed_open_time
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-
-                    if last_closed.get(&key).is_some_and(|lc| open_time <= *lc) {
-                        continue;
-                    }
-
-                    if explicit_closed {
-                        last_closed.insert(key.clone(), open_time);
-                        if pending.get(&key).is_some_and(|p| p.open_time <= open_time) {
-                            pending.remove(&key);
-                        }
-                        out.push(MarketEvent::Candle {
-                            symbol,
-                            interval,
-                            open_time,
-                            close_time,
-                            open,
-                            high,
-                            low,
-                            close,
-                            volume,
-                            closed: true,
-                        });
-                    } else {
-                        if let Some(prev) = pending.get(&key) {
-                            if open_time < prev.open_time {
-                                continue;
-                            }
-                            if open_time > prev.open_time {
-                                last_closed.insert(key.clone(), prev.open_time);
-                                out.push(MarketEvent::Candle {
-                                    symbol: symbol.clone(),
-                                    interval,
-                                    open_time: prev.open_time,
-                                    close_time: prev.close_time,
-                                    open: prev.open,
-                                    high: prev.high,
-                                    low: prev.low,
-                                    close: prev.close,
-                                    volume: prev.volume,
-                                    closed: true,
-                                });
-                            }
-                        }
-                        pending.insert(
-                            key,
-                            PendingKrakenCandle {
-                                open_time,
-                                close_time,
-                                open,
-                                high,
-                                low,
-                                close,
-                                volume,
-                            },
-                        );
-                        out.push(MarketEvent::Candle {
-                            symbol,
-                            interval,
-                            open_time,
-                            close_time,
-                            open,
-                            high,
-                            low,
-                            close,
-                            volume,
-                            closed: false,
-                        });
-                    }
                 }
                 _ => {}
             }
