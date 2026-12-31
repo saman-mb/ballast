@@ -632,6 +632,12 @@ fn invalid_kraken_close_cannot_consume_the_valid_replacement() {
         ("low", 0.into()),
         ("close", 105.into()),
         ("volume", (-1).into()),
+        ("volume", 0.into()),
+        ("trades", 0.into()),
+        ("trades", (-1).into()),
+        ("trades", 1.5.into()),
+        ("trades", "2".into()),
+        ("trades", serde_json::Value::Null),
         ("closed", "true".into()),
         ("interval_begin", "2026-12-12T18:00:00.001Z".into()),
         ("interval_begin", "2026-12-12T18:00:01Z".into()),
@@ -660,7 +666,7 @@ fn rejected_kraken_batch_does_not_roll_pending_history() {
     let next = ws_ohlc("2026-12-12T18:05:00Z", 102);
     let batch = ws_frame(&[next.clone(), serde_json::json!({"interval": 5})]);
     assert!(a.parse_ws_message(&batch).is_err());
-    let corrected = ws_frame(&[ws_ohlc("2026-12-12T18:00:00Z", 103)]);
+    let corrected = ws_frame(&[advanced_ohlc("2026-12-12T18:00:00Z", 103)]);
     a.parse_ws_message(&corrected).unwrap();
     let events = a.parse_ws_message(&ws_frame(&[next])).unwrap();
     assert!(matches!(events.as_slice(), [
@@ -683,7 +689,7 @@ fn a_future_kraken_update_cannot_close_or_replace_the_pending_bar() {
     let early_roll = a.parse_ws_message_at(&next, before);
     current["closed"] = true.into();
     let early_close = a.parse_ws_message_at(&ws_frame(&[current]), before);
-    let corrected = ws_frame(&[ws_ohlc("2099-12-12T18:00:00Z", 103)]);
+    let corrected = ws_frame(&[advanced_ohlc("2099-12-12T18:00:00Z", 103)]);
     a.parse_ws_message_at(&corrected, before).unwrap();
     let events = a.parse_ws_message_at(&next, boundary).unwrap();
     assert!(matches!(events.as_slice(), [
@@ -693,4 +699,111 @@ fn a_future_kraken_update_cannot_close_or_replace_the_pending_bar() {
     assert!(early_roll.is_err() && early_close.is_err());
     // A replay without recorded arrival times must not use the host's current clock.
     assert!(KrakenAdapter::default().parse_ws_message(&next).is_ok());
+}
+
+fn advanced_ohlc(start: &str, close: i64) -> serde_json::Value {
+    let mut bar = ws_ohlc(start, close);
+    bar["volume"] = 2.into();
+    bar["trades"] = 3.into();
+    bar
+}
+
+#[test]
+fn kraken_ignores_delayed_same_bucket_updates_and_stale_explicit_closes() {
+    let start = "2026-12-12T18:00:00Z";
+    for legacy in [false, true] {
+        let a = KrakenAdapter::default();
+        let mut earlier = ws_ohlc(start, 101);
+        let mut later = advanced_ohlc(start, 102);
+        if legacy {
+            for row in [&mut earlier, &mut later] {
+                row.as_object_mut().unwrap().remove("trades");
+            }
+        }
+        a.parse_ws_message(&ws_frame(&[earlier.clone(), later]))
+            .unwrap();
+        for closed in [false, true] {
+            earlier["closed"] = closed.into();
+            let stale = ws_frame(std::slice::from_ref(&earlier));
+            assert!(a.parse_ws_message(&stale).unwrap().is_empty());
+        }
+        let next = ws_frame(&[ws_ohlc("2026-12-12T18:05:00Z", 101)]);
+        let events = a.parse_ws_message(&next).unwrap();
+        assert!(matches!(events.as_slice(), [
+            MarketEvent::Candle { closed:true, close, volume,.. },
+            MarketEvent::Candle { closed:false, .. },
+        ] if *close == Decimal::from(102) && *volume == Decimal::from(2)));
+    }
+}
+
+#[test]
+fn a_contradictory_kraken_bucket_cannot_become_a_decision_on_rollover() {
+    let start = "2026-12-12T18:00:00Z";
+    for (field, value) in [
+        ("trades", 1.into()), // more volume but fewer trades
+        ("trades", 2.into()), // same count but different values
+        ("volume", 1.into()), // more trades but less volume
+        ("volume", 1.5.into()),
+        ("open", 99.into()),
+        ("high", 102.into()),
+        ("low", 99.into()),
+        ("trades", serde_json::Value::Null), // dropping a known counter
+        ("close", 102.into()),               // same count and volume, conflicting close
+    ] {
+        let a = KrakenAdapter::default();
+        let first = ws_ohlc(start, 101);
+        a.parse_ws_message(&ws_frame(std::slice::from_ref(&first)))
+            .unwrap();
+        let mut bad = if field == "close" {
+            first
+        } else {
+            advanced_ohlc(start, 102)
+        };
+        if value.is_null() {
+            bad.as_object_mut().unwrap().remove(field);
+        } else {
+            bad[field] = value;
+        }
+        bad["closed"] = true.into();
+        assert!(
+            a.parse_ws_message(&ws_frame(&[bad])).unwrap().is_empty(),
+            "{field}"
+        );
+        let next = ws_frame(&[ws_ohlc("2026-12-12T18:05:00Z", 101)]);
+        let events = a.parse_ws_message(&next).unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [MarketEvent::Candle { closed: false, .. }]
+        ));
+        let following = ws_frame(&[ws_ohlc("2026-12-12T18:10:00Z", 101)]);
+        assert!(matches!(
+            a.parse_ws_message(&following).unwrap().as_slice(),
+            [
+                MarketEvent::Candle { closed: true, .. },
+                MarketEvent::Candle { closed: false, .. }
+            ]
+        ));
+    }
+}
+
+#[test]
+fn kraken_zero_trade_buckets_cannot_trigger_or_reserve_a_close() {
+    let start = "2026-12-12T18:00:00Z";
+    for closed in [false, true] {
+        let a = KrakenAdapter::default();
+        let mut empty = ws_ohlc(start, 100);
+        empty["high"] = 100.into();
+        empty["low"] = 100.into();
+        empty["trades"] = 0.into();
+        empty["volume"] = 0.into();
+        empty["closed"] = closed.into();
+        assert!(a.parse_ws_message(&ws_frame(&[empty])).unwrap().is_empty());
+        let mut occupied = ws_ohlc(start, 102);
+        occupied["closed"] = true.into();
+        let events = a.parse_ws_message(&ws_frame(&[occupied])).unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [MarketEvent::Candle { closed: true, .. }]
+        ));
+    }
 }

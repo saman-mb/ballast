@@ -50,12 +50,31 @@ fn candle_event(bar: &ClosedCandle, closed: bool) -> MarketEvent {
     }
 }
 
+#[derive(Debug, PartialEq)]
+struct PendingCandle {
+    bar: ClosedCandle,
+    trades: Option<u64>,
+}
+
+impl PendingCandle {
+    /// A cumulative update can extend the range but cannot erase a trade.
+    fn precedes(&self, later: &Self) -> bool {
+        self.bar.open == later.bar.open
+            && self.bar.low >= later.bar.low
+            && self.bar.high <= later.bar.high
+            && self.bar.volume < later.bar.volume
+            && self
+                .trades
+                .is_none_or(|n| later.trades.is_some_and(|m| n < m))
+    }
+}
+
 #[derive(Debug)]
 pub struct KrakenAdapter {
     pub book_depth: KrakenBookDepth,
     books: Mutex<HashMap<String, LocalKrakenBook>>,
-    pending_candles: Mutex<HashMap<(String, CandleInterval), ClosedCandle>>,
-    last_closed_open_time: Mutex<HashMap<(String, CandleInterval), DateTime<Utc>>>,
+    pending_candles: Mutex<HashMap<(String, CandleInterval), PendingCandle>>,
+    last_retired_open_time: Mutex<HashMap<(String, CandleInterval), DateTime<Utc>>>,
 }
 
 impl Clone for KrakenAdapter {
@@ -64,7 +83,7 @@ impl Clone for KrakenAdapter {
             book_depth: self.book_depth,
             books: Mutex::new(HashMap::new()),
             pending_candles: Mutex::new(HashMap::new()),
-            last_closed_open_time: Mutex::new(HashMap::new()),
+            last_retired_open_time: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -82,7 +101,7 @@ impl KrakenAdapter {
             book_depth,
             books: Mutex::new(HashMap::new()),
             pending_candles: Mutex::new(HashMap::new()),
-            last_closed_open_time: Mutex::new(HashMap::new()),
+            last_retired_open_time: Mutex::new(HashMap::new()),
         }
     }
 
@@ -267,44 +286,66 @@ impl KrakenAdapter {
                 volume,
             };
             crate::adapter::MarketIntegrity::validate_candle(&bar)?;
-            rows.push((bar, explicit_closed));
+            let trades = item
+                .get("trades")
+                .map(|value| {
+                    value.as_u64().ok_or_else(|| {
+                        AdapterError::Transient("invalid Kraken OHLC trade count".into())
+                    })
+                })
+                .transpose()?;
+            if trades.is_some_and(|n| (n == 0) != volume.is_zero()) {
+                return Err(AdapterError::Transient(
+                    "inconsistent Kraken OHLC count and volume".into(),
+                ));
+            }
+            // Empty intervals may warm REST history, never the WS decision path.
+            if !volume.is_zero() {
+                rows.push((PendingCandle { bar, trades }, explicit_closed));
+            }
         }
         let mut out = Vec::with_capacity(rows.len());
         let mut pending = self
             .pending_candles
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut last_closed = self
-            .last_closed_open_time
+        let mut retired = self
+            .last_retired_open_time
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        for (bar, closed) in rows {
+        for (row, closed) in rows {
+            let bar = &row.bar;
             let key = (bar.symbol.to_string(), bar.interval);
-            if last_closed.get(&key).is_some_and(|lc| bar.open_time <= *lc) {
-                continue;
-            }
-            if closed {
-                last_closed.insert(key.clone(), bar.open_time);
-                if pending
-                    .get(&key)
-                    .is_some_and(|p| p.open_time <= bar.open_time)
-                {
-                    pending.remove(&key);
-                }
-                out.push(candle_event(&bar, true));
+            if retired.get(&key).is_some_and(|lc| bar.open_time <= *lc) {
                 continue;
             }
             if let Some(prev) = pending.get(&key) {
-                if bar.open_time < prev.open_time {
+                if bar.open_time < prev.bar.open_time {
                     continue;
                 }
-                if bar.open_time > prev.open_time {
-                    last_closed.insert(key.clone(), prev.open_time);
-                    out.push(candle_event(prev, true));
+                if bar.open_time == prev.bar.open_time {
+                    if row.precedes(prev) {
+                        continue;
+                    }
+                    if prev != &row && !prev.precedes(&row) {
+                        tracing::warn!(symbol = %bar.symbol, interval = ?bar.interval, open = %bar.open_time,
+                            "conflicting cumulative Kraken OHLC updates, skipping bucket");
+                        pending.remove(&key);
+                        retired.insert(key, bar.open_time);
+                        continue;
+                    }
+                } else if !closed {
+                    retired.insert(key.clone(), prev.bar.open_time);
+                    out.push(candle_event(&prev.bar, true));
                 }
             }
-            out.push(candle_event(&bar, false));
-            pending.insert(key, bar);
+            out.push(candle_event(bar, closed));
+            if closed {
+                pending.remove(&key);
+                retired.insert(key, bar.open_time);
+            } else {
+                pending.insert(key, row);
+            }
         }
         Ok(out)
     }
