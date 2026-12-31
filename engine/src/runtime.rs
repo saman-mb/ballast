@@ -13,7 +13,6 @@ use crate::agent_brain::{
 };
 use crate::agent_client::{
     estimate_api_cost_gbp, filtered_quantity, FeatureSnapshotV1, OpenAiMetaFilterClient,
-    SignalDocumentV1, SpoolQueue,
 };
 use crate::audit::{AuditEvent, MemoryAuditLog};
 use crate::broker::Broker;
@@ -39,6 +38,7 @@ use crate::regime::Regime;
 use crate::report::{daily_report, render_markdown, DailyDayInput};
 use crate::risk::{Allowlist, DailyControlsConfig, ProfitLockMode, RiskManager, SharedOrderBudget};
 use crate::session::Market;
+use crate::signal_spool::{SignalDocumentV1, SpoolQueue};
 use crate::strategy::library::{
     build_strategy, default_strategy_for_account, normalize_strategy_id, resolve_strategy_spec,
     strategy_catalog,
@@ -1243,9 +1243,6 @@ async fn run_daemon(
         "Built-in Market & News Analyst".to_owned()
     };
     let mut agent_brain = AgentBrain::for_db(&cfg.db_path, analyst_mode);
-    if cfg.ws_url_override.is_none() {
-        agent_brain.start_local_model(&agent_cfg);
-    }
     let (intel_tx, mut intel_rx) =
         mpsc::channel::<(Option<FearGreedReading>, Vec<NewsHeadline>)>(4);
     if cfg.ws_url_override.is_none() {

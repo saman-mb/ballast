@@ -55,6 +55,10 @@ def finish(child):
             raise
 
 
+def model_is_off(status):
+    return status.get("mode") == "off" and not status.get("error")
+
+
 def run(args, folder, log):
     engine = folder / "ballast-engine"
     shutil.copy2(ROOT / "engine/target/release/ballast-engine", engine)
@@ -67,26 +71,9 @@ def run(args, folder, log):
     options = dict(cwd=folder, env=ENV, stderr=log)
     info = dict(head=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
                 sha256=hashlib.sha256(engine.read_bytes()).hexdigest(), seconds=args.seconds)
-    model = daemon = None
+    daemon = None
     errors = []
     try:
-        if args.adapter:
-            adapter = args.adapter.resolve(strict=True)
-            port = available_port()
-            model = subprocess.Popen([sys.executable, str(ROOT / "research/context/serve.py"),
-                                      "--adapter", str(adapter), "--port", str(port)], stdout=log, **options)
-            wait_for(model, port, "v1/models")
-            info.update(adapter_sha256=hashlib.sha256((adapter / "adapters.safetensors").read_bytes()).hexdigest(),
-                        model_pid=model.pid)
-            path = config / "agent.example.yaml"
-            prefix = path.read_text().split("local_context:")[0]
-            path.write_text(prefix + f"""local_context: true
-local_providers:
-  - kind: openai
-    base_url: "http://127.0.0.1:{port}/v1"
-    model: "ballast-context-pilot"
-""")
-            subprocess.run([engine, "benchmark-context"], stdout=log, check=True, **options)
         subprocess.run(command("clear", "--reason", "Isolated paper validation on new fixture"),
                        check=True, stdout=log, **options)
         subprocess.run(command("set-autonomy", "--enabled", "true"), check=True, stdout=log, **options)
@@ -106,7 +93,7 @@ local_providers:
         last = clock
         with (folder / "samples.jsonl").open("w") as output:
             while True:
-                if daemon.poll() is not None or (model and model.poll() is not None):
+                if daemon.poll() is not None:
                     raise RuntimeError("Unexpected process exit")
                 now = time.monotonic()
                 elapsed = now - clock
@@ -115,7 +102,7 @@ local_providers:
                 brain = telemetry.get("agent_brain") or {}
                 local = brain.get("local_model") or {}
                 valid = local.get("mode") == "local" and not local.get("error")
-                seen_model |= valid
+                seen_model |= not model_is_off(local)
                 if elapsed >= 120:
                     samples += 1
                     usable += int(valid)
@@ -146,24 +133,21 @@ local_providers:
             info["decisions"] = con.execute("select count(*) from context_decisions").fetchone()[0]
         with (folder / "weekly.json").open("w") as output:
             subprocess.run(command("weekly-report"), check=True, stdout=output, **options)
-        if not seen_quotes or not info["decisions"] or (model and not seen_model):
-            errors.append("missing quote, decision or model evidence")
+        if not seen_quotes or not info["decisions"]:
+            errors.append("missing quote or decision evidence")
         if elapsed >= 86400:
             if samples < 1400 or info["decisions"] < 1200:
                 errors.append("incomplete daily coverage")
-            if model and usable * 5 < samples * 4:
-                errors.append("insufficient local model observations")
-        info.update(issues=errors, elapsed_seconds=elapsed, quotes_seen=seen_quotes, model_seen=seen_model,
+        if seen_model:
+            errors.append("unexpected local model activity in model-free trial")
+        info.update(trial_kind="paper_only", issues=errors, elapsed_seconds=elapsed, quotes_seen=seen_quotes, model_seen=seen_model,
                     samples=samples, usable_model_samples=usable,
                     passed_24h=not errors and elapsed >= 86400)
         (folder / "result.json").write_text(json.dumps(info, indent=2))
         print(json.dumps(info), flush=True)
         return int(bool(errors))
     finally:
-        try:
-            finish(daemon)
-        finally:
-            finish(model)
+        finish(daemon)
 
 
 def stop(signum, frame):
@@ -172,8 +156,7 @@ def stop(signum, frame):
 
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, stop)
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--adapter", type=Path)
+    parser = argparse.ArgumentParser(description="Run an isolated paper trial without a model adapter.")
     parser.add_argument("--seconds", type=int, default=86400)
     args = parser.parse_args()
     if args.seconds <= 0:

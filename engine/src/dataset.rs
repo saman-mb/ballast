@@ -7,7 +7,7 @@
 //! sockets, writes no database rows, calls no model, and downloads no weights.
 //! Decimal values stay decimal text and basis points stay integers.
 
-use crate::agent_client::FeatureSnapshotV1;
+use crate::feature::FeatureSnapshotV1;
 use crate::ledger::{LedgerError, PaperLedger};
 use crate::regime::Regime;
 use serde::{Deserialize, Serialize};

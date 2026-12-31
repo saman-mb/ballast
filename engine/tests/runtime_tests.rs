@@ -74,7 +74,13 @@ async fn supervisor_restarts_failed_task_and_daemon_flushes_on_shutdown() {
         async move { run_daemon_until_shutdown(cfg, rx).await }
     });
 
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while hits.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("supervisor did not restart the failed task");
     let _ = tx.send(true);
     let _ = handle.await;
     daemon.await.unwrap().unwrap();

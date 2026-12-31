@@ -536,9 +536,114 @@ pub fn load_canary_config_yaml(path: &Path) -> Result<CanaryConfig, ConfigError>
 pub fn load_agent_config_yaml(path: &Path) -> Result<AgentConfig, ConfigError> {
     let raw = std::fs::read_to_string(path)
         .map_err(|e| ConfigError::InvalidFile(format!("{}: {e}", path.display())))?;
-    let cfg: AgentConfig = serde_yaml::from_str(&raw)
-        .map_err(|e| ConfigError::InvalidFile(format!("{}: {e}", path.display())))?;
-    cfg.validate()
-        .map_err(|e| ConfigError::InvalidFile(format!("{}: {e}", path.display())))?;
+    parse_agent_config_yaml(&raw).map_err(ConfigError::InvalidFile)
+}
+
+// Inspect only top-level YAML keys. The legacy library still accepts JSON providers.
+struct AgentKeys;
+
+impl<'de> serde::de::Visitor<'de> for AgentKeys {
+    type Value = Option<String>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("an agent configuration mapping")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut obsolete = None;
+        while let Some(key) = map.next_key::<String>()? {
+            if obsolete.is_none() && matches!(key.as_str(), "local_context" | "local_providers") {
+                obsolete = Some(key);
+            }
+            map.next_value::<serde::de::IgnoredAny>()?;
+        }
+        Ok(obsolete)
+    }
+}
+
+fn parse_agent_config_yaml(raw: &str) -> Result<AgentConfig, String> {
+    use serde::Deserializer;
+    let obsolete = serde_yaml::Deserializer::from_str(raw)
+        .deserialize_map(AgentKeys)
+        .map_err(|_| "invalid agent YAML")?;
+    if let Some(key) = obsolete {
+        return Err(format!("obsolete agent setting: {key}"));
+    }
+    // Decode the original input so duplicate and unknown fields still fail.
+    let cfg: AgentConfig = serde_yaml::from_str(raw).map_err(|e| e.to_string())?;
+    cfg.validate()?;
     Ok(cfg)
+}
+
+#[cfg(test)]
+mod local_disconnect {
+    use super::*;
+
+    fn rejects_key(key: &str, values: &[&str]) {
+        for value in values {
+            let raw = format!("mode: off\n{key}: {value}\n");
+            let err = parse_agent_config_yaml(&raw).expect_err("obsolete key accepted");
+            assert_eq!(err, format!("obsolete agent setting: {key}"));
+        }
+    }
+
+    #[test]
+    fn local_context_is_rejected_by_presence() {
+        rejects_key(
+            "local_context",
+            &["false", "true", "", "null", "''", "private_marker"],
+        );
+    }
+
+    #[test]
+    fn local_providers_is_rejected_by_presence() {
+        rejects_key(
+            "local_providers",
+            &["[]", "false", "", "null", "{}", "[{kind: private_marker}]"],
+        );
+    }
+
+    #[test]
+    fn obsolete_keys_precede_typed_errors_without_echoing_values() {
+        let raw = "mode: invalid_marker\n'local_context': private_marker\nlocal_providers: []";
+        assert_eq!(
+            parse_agent_config_yaml(raw).unwrap_err(),
+            "obsolete agent setting: local_context"
+        );
+    }
+
+    #[test]
+    fn strict_mapping_and_off_spool_defaults_survive() {
+        let defaults = AgentConfig::default();
+        assert_eq!(defaults.mode, AgentMode::Off);
+        assert_eq!(parse_agent_config_yaml("{}").unwrap(), defaults);
+        assert_eq!(parse_agent_config_yaml("mode: off").unwrap(), defaults);
+        assert_eq!(
+            parse_agent_config_yaml("mode: spool").unwrap(),
+            AgentConfig {
+                mode: AgentMode::Spool,
+                ..defaults
+            }
+        );
+        let spool = parse_agent_config_yaml("mode: spool\nspool_dir: synthetic").unwrap();
+        assert_eq!(spool.spool_dir, "synthetic");
+        for bad in [
+            "unrecognized: false",
+            "mode: off\nmode: spool",
+            "mode: invalid",
+        ] {
+            assert!(parse_agent_config_yaml(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn library_json_retains_legacy_fields() {
+        let cfg: AgentConfig = serde_json::from_value(serde_json::json!({
+            "local_context": true,
+            "local_providers": [{"kind": "omlx", "base_url": "http://127.0.0.1:8000/v1"}]
+        }))
+        .unwrap();
+        assert!(cfg.local_context);
+        assert_eq!(cfg.local_providers.len(), 1);
+    }
 }
