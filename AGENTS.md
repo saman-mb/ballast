@@ -29,10 +29,11 @@ These rules apply to every change in this repository, including agent-assisted e
 - `config/.env.example` contains labels only. Do not paste real key material into it, into docs, or into fixtures.
 - Store future broker keys as trade-only credentials with withdrawals disabled at the exchange. Store them in the macOS Keychain under the `ballast` service.
 
-## Review workflow
+## Trunk-based workflow
 
-- Do all work on a branch. Open a pull request into `main`.
-- Do not push directly to `main`. Do not merge your own pull request without review.
+- Use `main` as trunk. Work in small, independently tested increments. Use short-lived local branches or worktrees when isolation helps.
+- Fetch the latest `origin/main`, integrate each verified increment into `main` locally and push `main` normally. Do not open pull requests unless the user explicitly asks for one.
+- Never force-push `main`. Preserve unrelated work and remove temporary branches and worktrees once their changes are safely on the remote.
 - CI must be green: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --all-targets`, the schema check, and gitleaks.
 
 ## Live credential boundary
