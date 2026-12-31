@@ -36,13 +36,14 @@ def calendar(levels):
             weekly[stamp(at)] = levels[at + WEEK] / level - 1 if covered else None
     valid = [x for x in weekly.values() if x is not None]
     usable = valid and len(valid) == len(weekly)
+    downside = math.sqrt(fmean(min(0, x)**2 for x in valid)) if usable else None
     total = levels[end] / levels[start] - 1 if levels[end] is not None else None
     return dict(start=stamp(start), end=stamp(end), total=total, missing_days=missing,
                 drawdown=None if missing else worst, weeks=len(weekly),
                 green=sum(x > 0 for x in valid), red=sum(x < 0 for x in valid),
                 flat=valid.count(0), unscored=len(weekly) - len(valid),
                 worst=min(valid) if usable else None,
-                downside_rms=math.sqrt(fmean(min(0, x)**2 for x in valid)) if usable else None,
+                downside_rms=downside, sortino=fmean(valid) / downside if downside else None,
                 geometric=math.prod(1 + x for x in valid)**(1 / len(valid)) - 1 if usable else None,
                 returns=weekly)
 

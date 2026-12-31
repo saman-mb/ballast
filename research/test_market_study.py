@@ -13,14 +13,23 @@ class StudyTests(unittest.TestCase):
         self.assertEqual(report["weeks"], 4)
         self.assertEqual([report[k] for k in ("green", "flat", "red")], [1, 2, 1])
         self.assertAlmostEqual(report["downside_rms"], .05)
+        self.assertAlmostEqual(report["sortino"], 0)
         self.assertAlmostEqual(report["drawdown"], -.1)
         self.assertAlmostEqual(report["total"], -.01)
         levels[start + 10 * DAY] = None
         missing = calendar(levels)
         self.assertEqual(missing["unscored"], 1)
         self.assertIsNone(missing["downside_rms"])
+        self.assertIsNone(missing["sortino"])
         self.assertIsNone(missing["drawdown"])
         self.assertEqual(len(missing["returns"]), 4)
+
+    def test_sortino_uses_all_weeks_and_does_not_divide_by_zero(self):
+        x = {i * DAY:100 for i in range(4,26)}
+        self.assertIsNone(calendar(x)["sortino"])
+        x[18 * DAY] = 120
+        x[25 * DAY] = 108
+        self.assertAlmostEqual(calendar(x)["sortino"], (0 + .2 - .1) / 3 / (.1 / 3**.5))
 
     def test_no_week_claim_for_short_runs(self):
         stats = calendar({0: 100, DAY: 101})

@@ -1,0 +1,862 @@
+<!doctype html>
+<html lang="en-GB">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'"
+    />
+    <meta name="color-scheme" content="light" />
+    <title>Ballast · GBP market lab</title>
+    <style>
+      :root {
+        --ink: #112f43;
+        --sea: #046f69;
+        --mint: #caf0df;
+        --dim: #4d6574;
+        --line: #d2dedf;
+        --red: #a84330;
+        --light: #f3f7f6;
+        --paper: white;
+        --blue: #476696;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: var(--light);
+        color: var(--ink);
+        font:
+          15px/1.45 -apple-system,
+          BlinkMacSystemFont,
+          system-ui,
+          sans-serif;
+        font-variant-numeric: tabular-nums;
+      }
+      main,
+      header > div {
+        max-width: 1328px;
+        margin: auto;
+        padding: 0 30px;
+      }
+      header {
+        background: #113448;
+        color: #f2fbfb;
+      }
+      header > div,
+      .row,
+      nav,
+      .cover,
+      .actions {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 14px;
+      }
+      header > div {
+        height: 68px;
+      }
+      .brand {
+        font-weight: 660;
+        display: flex;
+        align-items: center;
+        gap: 11px;
+        font-size: 20px;
+        letter-spacing: -0.5px;
+      }
+      .brand svg {
+        width: 34px;
+      }
+      .brand span {
+        font-weight: 400;
+        color: #c4dfe4;
+        font-size: 15px;
+        letter-spacing: 0;
+        border-left: 1px solid #5d7c86;
+        padding-left: 14px;
+        margin-left: 6px;
+      }
+      a {
+        color: var(--sea);
+        text-decoration-thickness: 1px;
+        text-underline-offset: 3px;
+      }
+      header a {
+        color: #eff9ff;
+        font-size: 14px;
+        font-weight: 500;
+      }
+      small,
+      .note,
+      .sub {
+        color: var(--dim);
+        font-size: 13px;
+      }
+      h1,
+      h2,
+      h3,
+      p {
+        margin: 0;
+      }
+      h1 {
+        font-size: clamp(30px, 3vw, 43px);
+        line-height: 1.11;
+        letter-spacing: -1.6px;
+        font-weight: 650;
+      }
+      h2 {
+        font-size: 21px;
+        letter-spacing: -0.55px;
+      }
+      h3 {
+        font-size: 15px;
+      }
+      .cover {
+        padding: 33px 0 25px;
+        align-items: end;
+      }
+      .cover p {
+        margin-top: 9px;
+        color: var(--dim);
+      }
+      .label {
+        display: block;
+        font-size: 11px;
+        letter-spacing: 1.2px;
+        font-weight: 650;
+        text-transform: uppercase;
+        color: var(--dim);
+      }
+      label {
+        font-weight: 580;
+        font-size: 13px;
+      }
+      label span {
+        display: block;
+        margin-bottom: 5px;
+      }
+      button,
+      select,
+      input {
+        font: inherit;
+        color: inherit;
+      }
+      button,
+      select {
+        background: var(--paper);
+        border-radius: 7px;
+        border: 1px solid #bfcccc;
+        min-height: 38px;
+        padding: 7px 12px;
+        font-weight: 540;
+        cursor: pointer;
+      }
+      button:hover,
+      select:hover {
+        border-color: var(--sea);
+        background: #edf9f6;
+      }
+      button:focus-visible,
+      select:focus-visible,
+      input:focus-visible,
+      a:focus-visible {
+        outline: 3px solid #3d9ef0;
+        outline-offset: 3px;
+      }
+      select {
+        font-size: 14px;
+        padding-right: 13px;
+        max-width: 100%;
+      }
+      button[aria-pressed='true'],
+      .primary {
+        background: var(--ink);
+        border-color: var(--ink);
+        color: white;
+      }
+      main {
+        padding-bottom: 30px;
+      }
+      .card {
+        background: white;
+        border-radius: 12px;
+        border: 1px solid var(--line);
+        padding: 21px 23px;
+        min-width: 0;
+      }
+      .rail {
+        display: grid;
+        grid-template-columns: minmax(235px, 278px) minmax(0, 1fr);
+        gap: 18px;
+        align-items: start;
+      }
+      .maincol {
+        display: grid;
+        gap: 16px;
+        min-width: 0;
+      }
+      #scope {
+        display: grid;
+        gap: 6px;
+        margin: 14px 0;
+      }
+      #scope button {
+        font-size: 14px;
+        text-align: left;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        width: 100%;
+        padding: 10px;
+      }
+      #scope button span {
+        font-size: 12px;
+        color: var(--dim);
+      }
+      #scope button[aria-pressed='true'] {
+        background: #e1f3ed;
+        color: #07594e;
+        border-color: #56a694;
+      }
+      #scope button[aria-pressed='true'] span {
+        color: var(--sea);
+      }
+      hr {
+        border: none;
+        border-top: 1px solid var(--line);
+        margin: 18px 0;
+      }
+      .coins {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 5px 8px;
+        margin: 9px 0;
+      }
+      .coins label {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        cursor: pointer;
+        min-height: 30px;
+        letter-spacing: 0.15px;
+      }
+      .coins input {
+        margin: 0;
+        width: 17px;
+        height: 17px;
+        accent-color: var(--sea);
+        cursor: pointer;
+      }
+      .coins label:has(:disabled) {
+        text-decoration: line-through;
+        color: #6b7b83;
+        cursor: default;
+      }
+      .smallbtn {
+        font-size: 12px;
+        min-height: 28px;
+        padding: 3px 8px;
+      }
+      select {
+        outline-offset: 3px;
+      }
+      .stack {
+        display: flex;
+        align-items: end;
+        gap: 10px;
+        flex-wrap: wrap;
+      }
+      .controls {
+        display: flex;
+        justify-content: space-between;
+        gap: 12px;
+        align-items: center;
+        flex-wrap: wrap;
+      }
+      .metrics {
+        border-block: 1px solid var(--line);
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        margin-top: 18px;
+      }
+      .metrics > div {
+        padding: 15px 10px 14px 16px;
+        border-left: 1px solid var(--line);
+      }
+      .metrics > div:first-child {
+        padding-left: 0;
+        border: 0;
+      }
+      .metrics b {
+        font-size: clamp(22px, 2.1vw, 32px);
+        line-height: 1.2;
+        display: block;
+        margin: 5px 0;
+        font-weight: 640;
+        letter-spacing: -0.9px;
+      }
+      .metrics small {
+        font-size: 12px;
+      }
+      .negative,
+      .loss {
+        color: var(--red);
+      }
+      .positive,
+      .gain {
+        color: #086e59;
+      }
+      .figure {
+        position: relative;
+        margin-top: 12px;
+      }
+      #plot {
+        display: block;
+        width: 100%;
+        height: 265px;
+        touch-action: pan-y;
+      }
+      .legend {
+        display: flex;
+        gap: 13px;
+        align-items: center;
+        flex-wrap: wrap;
+        font-size: 12px;
+        color: var(--dim);
+        margin-top: 18px;
+      }
+      .dot {
+        display: inline-block;
+        width: 18px;
+        height: 3px;
+        vertical-align: middle;
+        margin-right: 5px;
+        background: var(--sea);
+        border-radius: 2px;
+      }
+      .dot.b {
+        background: var(--blue);
+      }
+      #position {
+        font-weight: 600;
+        color: var(--ink);
+        margin-left: auto;
+      }
+      .range {
+        width: 100%;
+        accent-color: var(--sea);
+        margin: 6px 0;
+        cursor: ew-resize;
+      }
+      .flag {
+        background: #f8f0e3;
+        border-left: 3px solid #bc7e34;
+        color: #6d4822;
+        padding: 11px 14px;
+        font-size: 13px;
+        margin-top: 13px;
+      }
+      #calendar {
+        display: grid;
+        grid-template-columns: repeat(26, 1fr);
+        gap: 3px;
+        margin: 15px 0 10px;
+      }
+      #calendar span {
+        border-radius: 2px;
+        height: 21px;
+        cursor: crosshair;
+      }
+      .flat {
+        background: #e2eaed;
+      }
+      .up {
+        background: #41a58c;
+      }
+      .down {
+        background: #d97860;
+      }
+      .missing {
+        background: repeating-linear-gradient(45deg, #afbac1, #afbac1 2px, #f0f6f8 2px, #f0f6f8 5px);
+      }
+      .weekkey {
+        display: flex;
+        gap: 13px;
+        align-items: center;
+        flex-wrap: wrap;
+        margin: 6px 0;
+        font-size: 13px;
+      }
+      .weekkey i {
+        display: inline-block;
+        width: 11px;
+        height: 11px;
+        margin-right: 5px;
+        border-radius: 2px;
+      }
+      .scroll {
+        overflow: auto;
+        margin-top: 13px;
+      }
+      table {
+        border-spacing: 0;
+        border-collapse: collapse;
+        width: 100%;
+        font-size: 13px;
+        text-align: right;
+        white-space: nowrap;
+      }
+      th,
+      td {
+        padding: 9px;
+        border-bottom: 1px solid #e3ebea;
+      }
+      th {
+        font-size: 12px;
+        font-weight: 540;
+        color: var(--dim);
+        background: var(--light);
+      }
+      td:first-child,
+      th:first-child {
+        text-align: left;
+        padding-left: 8px;
+      }
+      tr:last-child td {
+        border-bottom: 0;
+      }
+      tr.picked td {
+        background: #e6f6f1;
+        font-weight: 650;
+      }
+      summary {
+        cursor: pointer;
+        font-weight: 600;
+      }
+      details {
+        margin-top: 14px;
+      }
+      details p,
+      .spaced {
+        margin-top: 9px;
+      }
+      #orders {
+        max-height: 325px;
+        overscroll-behavior: contain;
+      }
+      #empty {
+        min-height: 200px;
+      }
+      #empty p {
+        margin-top: 9px;
+      }
+      footer {
+        margin-top: 20px;
+        font-size: 13px;
+        color: var(--dim);
+      }
+      footer a {
+        margin-right: 16px;
+      }
+      code {
+        font-size: 12px;
+        overflow-wrap: anywhere;
+      }
+      #method p {
+        font-size: 14px;
+        color: var(--dim);
+      }
+      [hidden] {
+        display: none !important;
+      }
+      @media (max-width: 1000px) {
+        main,
+        header > div {
+          padding-inline: 18px;
+        }
+        .rail {
+          grid-template-columns: 218px minmax(0, 1fr);
+          gap: 12px;
+        }
+        .card {
+          padding: 16px;
+        }
+        .cover {
+          align-items: start;
+          flex-direction: column;
+          padding: 20px 0;
+        }
+        .coins label {
+          font-size: 12px;
+          gap: 6px;
+        }
+        .metrics > div {
+          padding: 14px 6px 12px 10px;
+        }
+        .label {
+          font-size: 10px;
+          letter-spacing: 0.6px;
+        }
+        .metrics small {
+          font-size: 11px;
+        }
+        #calendar {
+          grid-template-columns: repeat(17, 1fr);
+        }
+      }
+      @media (max-width: 790px) {
+        .rail {
+          grid-template-columns: minmax(0, 1fr);
+        }
+        #scope {
+          grid-template-columns: repeat(4, minmax(0, 1fr));
+          margin: 10px 0;
+        }
+        #scope button {
+          display: block;
+        }
+        #scope button span {
+          display: block;
+        }
+        .coins {
+          grid-template-columns: repeat(5, minmax(0, 1fr));
+        }
+        .pairs details {
+          margin-top: 10px;
+        }
+        .pairs hr {
+          margin: 12px 0;
+        }
+        .card {
+          padding: 14px;
+        }
+        .cover p {
+          font-size: 14px;
+        }
+        .metrics small {
+          font-size: 12px;
+        }
+        .row {
+          flex-wrap: wrap;
+          gap: 6px;
+        }
+      }
+      @media (max-width: 540px) {
+        main,
+        header > div {
+          padding-inline: 12px;
+        }
+        header > div {
+          height: 57px;
+        }
+        .brand {
+          font-size: 18px;
+        }
+        .brand span {
+          display: none;
+        }
+        header a {
+          font-size: 13px;
+        }
+        .cover {
+          gap: 11px;
+          padding: 16px 0;
+        }
+        .stack {
+          display: grid;
+          grid-template-columns: minmax(0, 1fr);
+          width: 100%;
+        }
+        .stack label {
+          display: grid;
+          grid-template-columns: 84px minmax(0, 1fr);
+          align-items: center;
+        }
+        .stack label span {
+          margin: 0;
+        }
+        .stack select {
+          width: 100%;
+          min-width: 0;
+        }
+        .coins {
+          grid-template-columns: repeat(3, minmax(0, 1fr));
+        }
+        h2 {
+          font-size: 19px;
+        }
+        #scope {
+          gap: 4px;
+        }
+        #scope button {
+          font-size: 12px;
+          padding: 8px 3px;
+          text-align: center;
+        }
+        #scope button span {
+          font-size: 11px;
+        }
+        .metrics {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+        .metrics > div:nth-child(3) {
+          padding-left: 0;
+          border: 0;
+        }
+        .metrics > div:nth-child(n + 3) {
+          border-top: 1px solid var(--line);
+        }
+        #plot {
+          height: 210px;
+        }
+        #calendar {
+          grid-template-columns: repeat(13, minmax(0, 1fr));
+        }
+        #position {
+          width: 100%;
+          margin: 0;
+        }
+        .metrics b {
+          font-size: 25px;
+        }
+        .legend {
+          gap: 7px;
+        }
+        #scope button:nth-child(3) {
+          letter-spacing: -0.35px;
+        }
+        #calendar span {
+          height: 16px;
+        }
+        .controls h2 {
+          font-size: 20px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div>
+        <div class="brand">
+          <svg viewBox="0 0 42 34" aria-hidden="true">
+            <path fill="#90e4ce" d="M0 16h40L29 29H10Z" />
+            <path fill="#fff" d="M8 12 21 0v12zm16 0V4l9 8Z" />
+            <path stroke="#a8cfd2" stroke-width="2" d="M1 33h38" /></svg
+          >Ballast<span>Market research</span>
+        </div>
+        <a href="#method">Method ↓</a>
+      </div>
+    </header>
+    <main>
+      <section class="cover">
+        <div>
+          <h1>Does a wider list pay?</h1>
+          <p>Test GBP pairs against BTC and ETH on the same dates and budget.</p>
+        </div>
+        <div class="stack">
+          <label
+            ><span>Period</span
+            ><select id="period">
+              <option value="new">Oct 2025 to Oct 2026</option>
+              <option value="all">Jan 2022 to Oct 2026</option>
+            </select></label
+          >
+          <label
+            ><span>Execution</span
+            ><select id="scenario">
+              <option value="1">Base cost estimate</option>
+              <option value="1.5">1.5× costs</option>
+              <option value="2">Double costs</option>
+              <option value="limited">Adverse price + volume cap</option>
+              <option value="limited-2">Adverse + double costs</option>
+              <option value="raw">No correlation check</option>
+            </select></label
+          >
+        </div>
+      </section>
+      <div class="rail">
+        <aside class="card pairs">
+          <h2>Candidate markets</h2>
+          <p class="sub spaced">Automatic ranking picks from the group you choose.</p>
+          <div id="scope" aria-label="Automatic lists"></div>
+          <hr />
+          <details id="basket">
+            <summary>Choose individual pairs</summary>
+            <div class="row spaced">
+              <span id="count" class="sub"></span><button class="smallbtn" id="clear">Clear list</button>
+            </div>
+            <div id="coins" class="coins"></div>
+            <p class="note">AVAX had no direct GBP listing in the reviewed data.</p>
+          </details>
+          <p id="poolnote" class="note spaced"></p>
+          <hr />
+          <p class="sub">Offline simulation · GBP</p>
+          <p class="note spaced">
+            Selections affect only this replay. Every entry still faces the same data, volume and portfolio
+            checks.
+          </p>
+          <p class="spaced"><a href="#method">How this works ↓</a></p>
+        </aside>
+        <div class="maincol">
+          <div class="card" id="empty" hidden>
+            <h2>Choose at least one market</h2>
+            <p>Pick a group or tick an available coin to run the comparison.</p>
+          </div>
+          <div class="card computed">
+            <div class="controls">
+              <h2 id="heading">Core group</h2>
+              <select id="valuation" aria-label="Valuation policy">
+                <option value="strict">Require final hour</option>
+                <option value="coarse">Allow earlier daily print</option>
+              </select>
+            </div>
+            <div class="metrics" id="metrics" aria-live="polite"></div>
+            <div class="legend">
+              <span><i class="dot"></i><span id="current"></span></span
+              ><span><i class="dot b"></i>BTC + ETH</span><span id="position"></span>
+            </div>
+            <div class="figure">
+              <svg id="plot" role="img" aria-label="Estimated portfolio value by day"></svg>
+            </div>
+            <input
+              type="range"
+              class="range"
+              id="scrub"
+              min="0"
+              value="0"
+              aria-label="Examine a date on the equity chart"
+            />
+            <div class="flag" id="caveat"></div>
+          </div>
+          <section class="card computed">
+            <div class="row">
+              <h2>Weekly pattern</h2>
+              <span id="weekhover" class="sub"></span>
+            </div>
+            <div id="calendar" role="img" aria-label="Monday-to-Monday returns in chronological order"></div>
+            <div class="weekkey" id="key"></div>
+            <p class="note spaced">
+              Each block represents one full UTC week, read from left to right. The chart above also includes
+              partial weeks.
+            </p>
+          </section>
+          <section class="card computed">
+            <div class="row">
+              <h2>Same rules, different lists</h2>
+              <span class="sub">Fixed cash budget</span>
+            </div>
+            <div class="scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Group</th>
+                    <th>Change</th>
+                    <th>Green</th>
+                    <th>Downside</th>
+                    <th>Sortino</th>
+                    <th>Worst week</th>
+                    <th>Drawdown</th>
+                    <th>Gaps¹</th>
+                  </tr>
+                </thead>
+                <tbody id="groups"></tbody>
+              </table>
+            </div>
+            <p class="note spaced">
+              ¹ Unscored full weeks. Downside includes zero for each flat or positive week. Missing daily
+              marks can make risk comparisons unavailable. Weekly Sortino divides mean return by downside
+              with a zero hurdle. A dash indicates an incomplete series or zero downside.
+            </p>
+          </section>
+          <section class="card computed">
+            <div class="row">
+              <h2>What drove the result?</h2>
+              <span class="sub" id="ledger"></span>
+            </div>
+            <p id="diagnosis" class="spaced"></p>
+            <div class="scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Pair</th>
+                    <th>Buy fills</th>
+                    <th>Sell fills</th>
+                    <th>Paid fees</th>
+                    <th>Net contribution</th>
+                  </tr>
+                </thead>
+                <tbody id="contrib"></tbody>
+              </table>
+            </div>
+            <p class="note spaced" id="flags"></p>
+            <details>
+              <summary>Inspect simulated fills</summary>
+              <div class="scroll" id="orders">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Order date</th>
+                      <th>Pair</th>
+                      <th>Side</th>
+                      <th>GBP price</th>
+                      <th>Fees</th>
+                      <th>Hour volume used</th>
+                    </tr>
+                  </thead>
+                  <tbody id="transactions"></tbody>
+                </table>
+              </div>
+            </details>
+          </section>
+          <section class="card" id="sample" hidden>
+            <h2>Forward paper observations</h2>
+            <div id="samplebody"></div>
+          </section>
+          <section class="card" id="method">
+            <h2>How to read the comparison</h2>
+            <p>
+              The screen keeps cash until a daily close clears the previous 55 highs. It ranks candidates
+              using printed turnover, volatility relative to costs and breakout strength. It exits below the
+              prior 20 lows. Selecting a pair only makes it eligible. It does not force a purchase.
+            </p>
+            <p>
+              <span id="budget"></span> Missing or high positive correlation with an existing or newly
+              selected holding stops another purchase. <span id="corr"></span> Holdings may become correlated
+              after entry.
+            </p>
+            <p>
+              The base case uses a later hour’s opening print and models fees, spread and slippage. The cost
+              tests change realized charges after ranking. The adverse case uses the high for buys and low for
+              sales, and rejects tickets over <span id="part"></span> of that hour’s volume. These inputs
+              cannot establish real depth. Exit costs are included in estimated liquidation values.
+            </p>
+            <p>
+              Only pairs with a verified archive and a direct listing at review time are included. A coin
+              cannot qualify before enough history exists. This still favors surviving listings. Both periods
+              have already been examined. Custom combinations are exploratory, and no result changes the
+              engine's approved markets.
+            </p>
+            <details>
+              <summary>Repeat the selected calculation</summary>
+              <p>
+                The following command runs the same candidates in all cost cases from the repository root,
+                after fetching the reviewed historical archive. It writes a new JSON report.
+              </p>
+              <p><code id="cmd"></code></p>
+            </details>
+          </section>
+        </div>
+      </div>
+      <footer>Ballast · Offline GBP research · Simulated outcomes only</footer>
+    </main>
+    <script id="bundle" type="application/json">
+      __BUNDLE__
+    </script>
+    <script>
+      __LOGIC__
+      __UI__
+    </script>
+  </body>
+</html>

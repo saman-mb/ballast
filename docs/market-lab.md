@@ -8,9 +8,12 @@ From the repository root, use Python 3.12 and curl. The historical reader checks
 work="$(mktemp -d)"
 python3 -m research.market_lab list
 python3 -m research.market_lab fetch "$work/history"
+python3 -m research.market_lab explore "$work/history" --output "$work/markets.html"
 python3 -m research.market_lab backtest "$work/history" --auto --scope broad --output "$work/automatic.json"
 python3 -m research.market_lab backtest "$work/history" --pairs BTC/GBP,SOL/GBP,XRP/GBP --output "$work/picks.json"
 ```
+
+Open `markets.html` locally in a browser. Use a group on the left or open **Choose individual pairs**. The picker recalculates the history as you tick coins. Try adverse execution and compare complete weeks, missing data, downside and fee-adjusted contribution. The HTML file includes all inputs and runs without an internet connection. Market selection here never changes the engine.
 
 Automatic selection compares nested groups through the chosen scope. Manual picks restrict the candidates and include the original control alongside them. Manual selection never bypasses eligibility. Use canonical symbols and choose each once. An empty set, unknown pair, unsupported currency, out-of-scope pair or all-unavailable selection fails. The commands refuse to replace an existing report.
 
@@ -32,6 +35,7 @@ start="$(python3 -c 'from datetime import datetime,UTC,timedelta; print((datetim
 uv run --no-project --python 3.12 --with 'websockets>=15' python -m research.market_lab observe "$work/tape" --start "$start" --hours 3
 python3 -m research.market_lab paper "$work/tape" --start "$start" --hours 3 --auto --output "$work/paper.json"
 python3 -m research.market_lab paper "$work/tape" --start "$start" --hours 3 --pairs XRP/GBP,SOL/GBP --output "$work/manual.json"
+python3 -m research.market_lab explore "$work/history" --tape "$work/tape" --start "$start" --hours 3 --output "$work/combined.html"
 ```
 
 * `--partial` reads only a consecutive prefix of sealed rounds. The start, duration, recorded symbols and raw digests must match. An edited, dropped or extra hour fails verification. A sealed window can contain data errors. Inspect `full_coverage`, per-round `issues`, missing valuations and `unfilled`.
@@ -60,7 +64,7 @@ The pinned archive ends on 1 Oct 2026 at midnight UTC. Both historical windows s
 
 The historical selection uses only completed days at midnight. The base proxy uses the first print in the hour beginning at 01:00 UTC, with synthetic half-spread, slippage and fees. A missing hour cancels an entry and defers an exit. The process never substitutes the next candidate. `share_of_hour` measures simulated units divided by all printed base volume in that hour. Some nominal fills require more than the entire hour. The limited comparison keeps the original ranking fixed before seeing the next hour. It charges its high for purchases and low for sales, rejecting orders exceeding the study's participation assumption. Actual intrahour execution is unknown. Current venue size minima and book data are never projected backward.
 
-`calendar` requires the prior final hourly print for every asset held at a daily mark. Equity includes estimated exit costs. A missing valuation leaves the affected complete Monday-to-Monday UTC weeks unscored and suppresses drawdown and downside estimates. Total change uses the start and end valuations and can still be available. `daily_proxy` admits an earlier last print within the day as a sensitivity. All scheduled weeks remain visible. Downside RMS is the square root of the mean squared negative part of weekly returns, including flat and positive weeks as zero. `book.fees_gbp` covers executed sides only. The final valuation includes estimated liquidation charges on open positions.
+`calendar` requires the prior final hourly print for every asset held at a daily mark. Equity includes estimated exit costs. A missing valuation leaves the affected complete Monday-to-Monday UTC weeks unscored and suppresses drawdown and downside estimates. Total change uses the start and end valuations and can still be available. `daily_proxy` admits an earlier last print within the day as a sensitivity. All scheduled weeks remain visible. The higher cost cases stress realized charges without giving the prior ranking advance knowledge of execution costs. Downside RMS is the square root of the mean squared negative part of weekly returns, including flat and positive weeks as zero. The nonannualized weekly Sortino ratio divides arithmetic mean weekly return by this downside using a zero hurdle. It stays unavailable for incomplete weekly series or zero downside. `book.fees_gbp` covers executed sides only. The final valuation includes estimated liquidation charges on open positions.
 
 ### Results of the frozen daily comparison
 

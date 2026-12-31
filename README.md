@@ -40,7 +40,7 @@ New paper portfolios start with the kill switch on. Clearing it requires a recor
 
 Simulated results can't predict future returns. The [historical study of Kraken markets](docs/market-study.md) found too little evidence to support a claim of dependable weekly profit.
 
-[Market Lab](docs/market-lab.md) compares 23 direct GBP markets in an isolated simulator. Pick individual coins or let the screen rank candidates. Historical and public-data paper comparisons leave the engine's trading permissions unchanged.
+[Market Lab](docs/market-lab.md) compares 23 direct GBP markets in an isolated simulator. Use the offline browser picker or command line to choose coins or rank candidates automatically. Historical and public-data paper comparisons leave the engine's trading permissions unchanged.
 
 ## Run a short trial in the terminal
 
