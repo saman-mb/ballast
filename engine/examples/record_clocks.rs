@@ -9,6 +9,7 @@ use ballast_engine::{
         },
         MarketIntegrity,
     },
+    backtest::paired::FutureBooks,
     config::{load_allowlist_yaml, load_risk_limits_yaml},
     domain::UtcTimestamp,
     risk::DailyControlsConfig,
@@ -56,6 +57,9 @@ struct Args {
     /// Full five-minute slots after the partial startup bucket, from 1 through 288.
     #[arg(long, value_parser=clap::value_parser!(u32).range(1..=288))]
     slots: u32,
+    /// Keep verified future depth in an explicitly incomplete diagnostic tape.
+    #[arg(long)]
+    withhold_future_books: bool,
     /// New local file. Never append to or replace a previous observation.
     #[arg(long)]
     output: PathBuf,
@@ -82,6 +86,8 @@ struct Recorder {
     unseeded: usize,
     remaining: usize,
     unavailable: usize,
+    future_books: FutureBooks,
+    withheld_book_events: usize,
     started: UtcTimestamp,
     cutover: Option<UtcTimestamp>,
     through: UtcTimestamp,
@@ -132,6 +138,8 @@ impl Recorder {
                 pending,
                 remaining: plan.len(),
                 unavailable: 0,
+                future_books: FutureBooks::Reject,
+                withheld_book_events: 0,
                 started,
                 cutover: None,
                 through,
@@ -147,6 +155,13 @@ impl Recorder {
 
     fn finished(&self) -> bool {
         self.cutover.is_some() && self.remaining == 0 && self.last_ws >= self.until
+    }
+
+    fn complete(&self, captured: bool) -> bool {
+        captured
+            && self.future_books == FutureBooks::Reject
+            && self.unavailable == 0
+            && self.withheld_book_events == 0
     }
 
     fn write(&mut self, out: &mut impl Write, kind: &str, raw: &str) -> Result<()> {
@@ -296,11 +311,29 @@ impl Recorder {
                 MarketEvent::Candle { .. } => continue,
                 _ => (),
             }
-            if matches!(&e,MarketEvent::BookSnapshot {timestamp,..}|MarketEvent::BookDelta {timestamp,..}|MarketEvent::Trade {timestamp,..} if *timestamp > self.last)
-            {
-                return Err("future market event".into());
-            }
             self.integrity.observe(&e)?;
+            match &e {
+                MarketEvent::BookSnapshot {
+                    symbol, timestamp, ..
+                }
+                | MarketEvent::BookDelta {
+                    symbol, timestamp, ..
+                } => {
+                    if self.future_books.check(symbol, *timestamp, self.last)? {
+                        self.withheld_book_events += 1;
+                    }
+                }
+                MarketEvent::Trade {
+                    symbol, timestamp, ..
+                } if *timestamp > self.last => {
+                    return Err(format!(
+                        "future trade for {symbol} at {timestamp:?}, received {:?}",
+                        self.last
+                    )
+                    .into());
+                }
+                _ => {}
+            }
         }
         Ok(Some(kind))
     }
@@ -431,6 +464,9 @@ async fn main() -> Result<ExitCode> {
     validate_env_mode()?;
     args.validate()?;
     let (mut r, plan) = Recorder::new(&args.symbols, args.slots, Utc::now())?;
+    if args.withhold_future_books {
+        r.future_books = FutureBooks::Withhold;
+    }
     let mut out = BufWriter::new(args.open()?);
     let symbols = args
         .symbols
@@ -445,7 +481,7 @@ async fn main() -> Result<ExitCode> {
         "max_bytes":MAX_BYTES,"max_frame_bytes":MAX_FRAME,"rest_offset_seconds":OFFSET,
         "queue_records":QUEUE,"idle_timeout_seconds":IDLE,"rest_timeout_seconds":HTTP_TIMEOUT,
         "requests_per_second":REQUESTS_PER_SECOND,"attempts_per_target":1,
-        "requests":r.remaining,"bootstraps":r.unseeded,"book_depth":r.adapter.book_depth as u32})
+        "future_books":r.future_books,"requests":r.remaining,"bootstraps":r.unseeded,"book_depth":r.adapter.book_depth as u32})
     );
     let (tx, mut rx) = mpsc::channel(QUEUE);
     let limit = (r.until - r.started + Duration::seconds(IDLE)).to_std()?;
@@ -466,12 +502,13 @@ async fn main() -> Result<ExitCode> {
             .map_err(Into::into),
     );
     let captured = result.is_ok() && r.finished();
-    let complete = captured && r.unavailable == 0;
+    let complete = r.complete(captured);
     eprintln!(
         "{}",
         json!({"phase":if complete {"complete"} else {"incomplete"},"complete":complete,"window_captured":captured,
         "symbols":symbols,"slots":args.slots,"cutover":r.cutover,"through":r.through,"observed_until":r.last_ws,
         "remaining":r.remaining,"unavailable":r.unavailable,"bytes":r.bytes,
+        "future_books":r.future_books,"withheld_book_events":r.withheld_book_events,
         "sha256":format!("{:x}",r.sha.finalize()),"error":result.err().map(|e|e.to_string())})
     );
     Ok(if complete {
@@ -692,6 +729,42 @@ mod tests {
         assert!(feed(&mut r, now, r#"{"method":"subscribe","success":false}"#).is_err());
         r.bytes = MAX_BYTES;
         assert!(feed(&mut r, now, snapshot).is_err());
+    }
+
+    #[test]
+    fn future_depth_is_strict_by_default_and_diagnostic_only_by_request() {
+        let snapshot = r#"{"channel":"book","type":"snapshot","data":[{"symbol":"BTC/GBP","timestamp":"1970-01-05T04:00:02Z","checksum":2642521834,"asks":[{"price":101.00,"qty":1.00}],"bids":[{"price":100.00,"qty":1.00}]}]}"#;
+        let raw = snapshot.replace("04:00:02Z", "04:00:03.000001Z");
+        let now = at(360_003);
+        let (mut strict, _) = setup();
+        let mut out = Vec::new();
+        let error = strict
+            .accept(now, Input::Ws(raw.clone()), &mut out)
+            .unwrap_err();
+        assert!(error.to_string().contains("BTC/GBP"), "{error}");
+        assert!(out.is_empty());
+        let (mut diagnostic, _) = setup();
+        assert!(diagnostic.complete(true));
+        diagnostic.future_books = FutureBooks::Withhold;
+        assert!(
+            !diagnostic.complete(true),
+            "diagnostics cannot certify a strict capture"
+        );
+        diagnostic
+            .accept(now, Input::Ws(raw.clone()), &mut out)
+            .unwrap();
+        assert_eq!(diagnostic.withheld_book_events, 1);
+        assert!(!diagnostic.complete(true));
+        let trade = r#"{"channel":"trade","type":"update","data":[{"symbol":"BTC/GBP","price":"101","qty":"1","side":"buy","timestamp":"1970-01-05T04:00:03.000001Z"}]}"#;
+        let before = out.clone();
+        let error = diagnostic
+            .accept(now, Input::Ws(trade.into()), &mut out)
+            .unwrap_err();
+        assert_eq!(before, out);
+        assert!(error.to_string().contains("future trade"), "{error}");
+        assert_eq!(diagnostic.withheld_book_events, 1);
+        assert!(String::from_utf8(out).unwrap().contains(&raw));
+        assert!(feed(&mut diagnostic, now, &raw.replace("2642521834", "1")).is_err());
     }
 
     #[test]

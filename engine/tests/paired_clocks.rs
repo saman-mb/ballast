@@ -528,3 +528,75 @@ fn uniform_delay_must_preserve_order_across_a_near_boundary_bootstrap() {
         assert_eq!(r["disposition"], "evaluated", "{delay_ms}ms delay");
     }
 }
+
+#[test]
+fn quote_requires_a_later_verified_update() {
+    let mut stream = warm();
+    update(&mut stream, 60, 0);
+    update(&mut stream, 301, 300);
+    rest(&mut stream, 302, 300, 300, true);
+    book(&mut stream, 598, 0);
+    book(&mut stream, 600, -3);
+    update(&mut stream, 601, 600);
+    rest(&mut stream, 601, 300, 600, true);
+    book(&mut stream, 900, 0);
+    update(&mut stream, 901, 900);
+    rest(&mut stream, 902, 300, 900, true);
+    use ballast_engine::backtest::paired::{compare_with_book_policy, FutureBooks};
+    let fees = load_fees_yaml(Path::new("../config/fees.example.yaml")).unwrap();
+    for delay in [0, 5000] {
+        assert!(run(&stream, delay).is_err());
+        let report = compare_with_book_policy(
+            stream.as_bytes(),
+            base() + Duration::seconds(4),
+            base() + Duration::hours(2),
+            &[Symbol::parse("BTC/GBP").unwrap()],
+            delay,
+            &fees["kraken"],
+            FutureBooks::Withhold,
+        )
+        .unwrap();
+        let s = serde_json::to_value(report).unwrap();
+        assert_eq!(s["future_books"], "withhold");
+        assert_eq!(s["withheld_book_events"], 1);
+        for arm in ["rest", "rollup"] {
+            let withheld = row(&s, arm, 600, 300);
+            assert_eq!(withheld["disposition"], "stale_book");
+            assert!(withheld["outcome"].is_null());
+            assert!(withheld["quote_age_ms"].is_null());
+            assert_eq!(row(&s, arm, 900, 300)["disposition"], "evaluated");
+        }
+    }
+}
+
+#[test]
+fn a_verified_update_cannot_hide_a_delta_without_a_snapshot() {
+    use ballast_engine::backtest::paired::{compare_with_book_policy, FutureBooks};
+    let mut stream = warm();
+    book(&mut stream, 600, 0);
+    let at = (base() + Duration::seconds(601)).to_rfc3339();
+    let checksum = crc32fast::hash(b"10001199991");
+    push(
+        &mut stream,
+        601,
+        "book",
+        json!({"channel":"book","type":"update","data":[
+            {"symbol":"BTC/GBP","bids":[{"price":"99.99","qty":"1"}],"asks":[],"timestamp":at,"checksum":checksum},
+            {"symbol":"ETH/GBP","bids":[{"price":"99.99","qty":"1"}],"asks":[],"timestamp":at,"checksum":checksum}
+        ]}),
+    );
+    let fees = load_fees_yaml(Path::new("../config/fees.example.yaml")).unwrap();
+    for policy in [FutureBooks::Reject, FutureBooks::Withhold] {
+        let error = compare_with_book_policy(
+            stream.as_bytes(),
+            base() + Duration::seconds(4),
+            base() + Duration::hours(2),
+            &[Symbol::parse("BTC/GBP").unwrap()],
+            0,
+            &fees["kraken"],
+            policy,
+        )
+        .unwrap_err();
+        assert!(error.contains("incomplete or unverified book"), "{error}");
+    }
+}

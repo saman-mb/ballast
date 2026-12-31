@@ -50,11 +50,12 @@ with open(sys.argv[2], 'rb') as src:
 if (not meta.get('window_captured') or meta.get('error') or meta['remaining']
         or meta['sha256'] != digest.hexdigest()):
     raise SystemExit('Interrupted observation or digest mismatch')
-expected = 0 if meta['complete'] else 1
-if int(sys.argv[3]) != expected or bool(meta['unavailable']) != bool(expected):
+diagnostic = meta.get('future_books') == 'withhold'
+incomplete = diagnostic or bool(meta['unavailable']) or bool(meta.get('withheld_book_events'))
+if int(sys.argv[3]) != int(incomplete) or meta['complete'] != (not incomplete):
     raise SystemExit('Unexpected recorder status')
 if not meta['complete']:
-    print('Incomplete targets. Keep failures in the comparison.', file=sys.stderr)
+    print('Diagnostic or incomplete targets. Keep exclusions visible.', file=sys.stderr)
 print(meta['cutover'], meta['through'])
 PY
 read -r CUTOVER THROUGH <"$DIR/window"
@@ -62,10 +63,18 @@ read -r CUTOVER THROUGH <"$DIR/window"
 
 `--slots` counts full five-minute periods after the opening partial period. Hourly targets use the same UTC end time. Start with enough time left in the current five-minute period to get both books, all acknowledgements and both histories per market. The recorder makes one REST request per target after its close. A response may still be cached. The recorder waits beyond the last boundary for delayed events and reports failures on standard error. Keep the metadata with the tape. The recorder never overwrites a file.
 
-The recorder stops on a disconnect, a failed data check, a dropped input, a backwards clock or its byte limit. The recorder reports two different outcomes.
+The default recorder stops on a disconnect, a failed data check, a dropped input, a backwards clock or its byte limit. The recorder reports two different outcomes.
 
 * `window_captured` requires the observation to reach its deadline, a response or explicit failure for each scheduled request, and a successful file flush. A false or missing flag leaves the window unverified. Preserve the partial tape for diagnosis. Never append another segment or infer an empty market from a gap.
 * `complete` also requires every target to be usable, including timely delivery of the partial opening rows. The recorder exits unsuccessfully on any missing or late target. Keep observed timeouts and late responses in the comparison when the window was captured and the hash verified. Discarding those windows would select only periods when REST succeeded. Neither flag proves the strategies were ready.
+
+### Diagnose an exchange clock ahead of receipt
+
+Both examples reject future book updates by default. Even a small clock disagreement prevents the strict comparison from proving quote availability. Record the failure and keep the partial tape separate.
+
+For a **separate diagnostic run** add `--withhold-future-books` to both examples. This allows the recorder to retain verified depth changes for sequence continuity. A future quote stays unavailable until a subsequent verified update has an exchange timestamp at or before its own receipt. A processing delay alone cannot restore it. No clock is shifted. Future trade frames still stop the recorder. A bad checksum, backwards sequence or missing snapshot still invalidates the book.
+
+A diagnostic recorder always reports `complete=false` and exits with status 1, even for a clean tape. The verifier above recognizes that mode from `future_books`. Keep the deadline, error, remaining-request and digest checks. Both diagnostic comparisons must report the same `withheld_book_events` count as the recorder. Never use a diagnostic result to claim a strict pass, fill or return.
 
 ## Compare decisions from the same market observations
 

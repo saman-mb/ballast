@@ -19,8 +19,40 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, io::BufRead};
 
+/// Offline diagnostics only. A future book is never an executable quote.
+#[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FutureBooks {
+    #[default]
+    Reject,
+    Withhold,
+}
+
+impl FutureBooks {
+    /// Retain validated depth for sequence continuity, or abort strict capture.
+    /// The caller must still withhold it at the original receipt on both paths.
+    pub fn check(
+        self,
+        symbol: &Symbol,
+        source: UtcTimestamp,
+        received: UtcTimestamp,
+    ) -> Result<bool, String> {
+        if source <= received {
+            return Ok(false);
+        }
+        match self {
+            Self::Reject => Err(format!(
+                "future book event for {symbol} at {source:?}, received {received:?}"
+            )),
+            Self::Withhold => Ok(true),
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct Comparison {
+    future_books: FutureBooks,
+    withheld_book_events: usize,
     cutover: UtcTimestamp,
     through: UtcTimestamp,
     delay_ms: u32,
@@ -419,8 +451,11 @@ impl Tape {
             .books
             .parse_ws_message_at(raw, received)
             .map_err(message)?;
-        if events.is_empty() {
-            return Err("book frame without verified snapshot".into());
+        let frame: serde_json::Value = serde_json::from_str(raw).map_err(message)?;
+        if events.is_empty()
+            || events.len() != frame["data"].as_array().ok_or("missing book data")?.len()
+        {
+            return Err("incomplete or unverified book frame".into());
         }
         for event in events {
             let (sym, at) = match &event {
@@ -429,12 +464,13 @@ impl Tape {
                 }
                 | MarketEvent::BookDelta {
                     symbol, timestamp, ..
-                } if *timestamp <= received => (symbol, *timestamp),
-                _ => return Err("unexpected or future book event".into()),
+                } => (symbol, *timestamp),
+                _ => return Err("unexpected book event".into()),
             };
             if !self.clocks.contains_key(&(sym.clone(), M5)) {
                 return Err("undeclared market".into());
             }
+            let withheld = self.report.future_books.check(sym, at, received)?;
             // A new snapshot restores book continuity, but it cannot undo
             // a later exchange timestamp observed before a disconnection.
             if self
@@ -448,7 +484,11 @@ impl Tape {
                 arm.market
                     .observe_at(&event, false, Some((received, self.fixed.max_age)))
                     .map_err(message)?;
+                if withheld && arm.market.quote_time(sym).is_some() {
+                    return Err("future book retained a quote".into());
+                }
             }
+            self.report.withheld_book_events += usize::from(withheld);
             self.report.book_events += 1;
         }
         Ok(())
@@ -533,6 +573,29 @@ pub fn compare(
     delay_ms: u32,
     fees: &VenueFeeSchedule,
 ) -> Result<Comparison, String> {
+    compare_with_book_policy(
+        input,
+        cutover,
+        through,
+        symbols,
+        delay_ms,
+        fees,
+        FutureBooks::Reject,
+    )
+}
+
+/// Diagnostic mode can preserve the checked sequence through a receipt inversion.
+/// The default comparison remains strict. Report withheld events even if they
+/// occur between decisions and no strategy outcome changes.
+pub fn compare_with_book_policy(
+    input: impl BufRead,
+    cutover: UtcTimestamp,
+    through: UtcTimestamp,
+    symbols: &[Symbol],
+    delay_ms: u32,
+    fees: &VenueFeeSchedule,
+    future_books: FutureBooks,
+) -> Result<Comparison, String> {
     if symbols.is_empty() || through <= cutover || through - cutover > Duration::days(31) {
         return Err("require a nonempty bounded calendar".into());
     }
@@ -594,6 +657,8 @@ pub fn compare(
         clocks,
         schedule,
         report: Comparison {
+            future_books,
+            withheld_book_events: 0,
             cutover,
             through,
             delay_ms,
