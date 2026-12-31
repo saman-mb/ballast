@@ -209,6 +209,27 @@ pub struct HealthReport {
     pub feed_latency_ms: Option<u64>,
     /// True when `/telemetry` is served on the same loopback listener.
     pub telemetry: bool,
+    pub decisions: DecisionCoverage,
+}
+
+/// Current poll only. Older engines report no decision evidence.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DecisionCoverage {
+    pub session_id: Option<String>,
+    pub journal_fault: Option<bool>,
+    pub decision_intervals: Vec<DecisionInterval>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct DecisionInterval {
+    pub symbol: String,
+    pub interval_seconds: u64,
+    pub history_bars: u64,
+    pub history_close_utc: Option<String>,
+    pub evaluated_close_utc: Option<String>,
+    pub state: String,
+    pub regime: Option<String>,
+    pub last_outcome: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -411,6 +432,10 @@ struct RawHealthPayload {
     feed_latency_ms: Option<u64>,
     #[serde(default)]
     telemetry: bool,
+    session_id: Option<String>,
+    journal_fault: Option<bool>,
+    #[serde(default)]
+    decision_intervals: serde_json::Value,
 }
 
 /// Parse the `/health` JSON body and refuse anything other than paper mode.
@@ -447,6 +472,13 @@ pub fn parse_health_json(body: &str) -> Result<HealthReport, String> {
         regimes,
         feed_latency_ms: raw.feed_latency_ms,
         telemetry: raw.telemetry,
+        decisions: DecisionCoverage {
+            session_id: raw.session_id,
+            journal_fault: raw.journal_fault,
+            // Reject the whole denominator on incomplete evidence. An optional
+            // interval must never suppress the health or kill-switch report.
+            decision_intervals: serde_json::from_value(raw.decision_intervals).unwrap_or_default(),
+        },
     })
 }
 

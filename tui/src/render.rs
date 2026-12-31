@@ -4,6 +4,7 @@ use crate::chart::{
     render_candlestick_lines, render_equity_chart_lines, render_full_chart, IndicatorKind,
 };
 use crate::dashboard::{self, sparkline_glyphs};
+use crate::health::{DecisionCoverage, DecisionInterval};
 use crate::operator::{OperatorPrompt, OperatorUi};
 use crate::regime::RegimeState;
 use crate::state::{ActiveView, ChartTimeframe, ViewState};
@@ -268,6 +269,14 @@ fn pixel_badge_lines(theme: &Theme) -> Vec<Line<'static>> {
     out
 }
 
+// Keep IDs and timestamps complete, especially on narrow terminals.
+fn append_detail(line: &mut Line<'static>, text: String, width: usize, theme: &Theme) {
+    let span = Span::styled(text, theme.style(Tone::Muted));
+    if line.width() + span.width() <= width {
+        line.push_span(span);
+    }
+}
+
 fn render_header(
     frame: &mut Frame,
     area: Rect,
@@ -279,19 +288,30 @@ fn render_header(
         .selected_account
         .clone()
         .unwrap_or_else(|| "controls".to_owned());
+    let (ks_label, ks_tone) = if state.health_ledger_mismatch.is_some() {
+        ("MISMATCH", Tone::Danger)
+    } else if state.kill_switch_engaged {
+        (state.kill_switch_label(), Tone::Danger)
+    } else {
+        (state.kill_switch_label(), Tone::Ok)
+    };
     if area.height < 3 || area.width < 90 {
-        let mut spans = vec![
-            Span::styled("ballast", theme.bold(Tone::Accent)),
-            Span::styled("  paper operator shell", theme.style(Tone::Text)),
-            Span::styled(format!("  account: {scope}"), theme.style(Tone::Muted)),
-        ];
+        let mut header = Line::from(vec![
+            Span::styled(format!("Kill switch: {ks_label}"), theme.bold(ks_tone)),
+            Span::styled("  ballast", theme.bold(Tone::Accent)),
+            Span::styled("  paper", theme.style(Tone::Text)),
+        ]);
+        let width = usize::from(area.width);
+        append_detail(&mut header, format!("  account: {scope}"), width, theme);
         if let Some(t) = &state.telemetry {
-            spans.push(Span::styled(
+            append_detail(
+                &mut header,
                 format!("  {}  {} pairs in scope", t.venue, t.markets.len()),
-                theme.style(Tone::Accent),
-            ));
+                width,
+                theme,
+            );
         }
-        frame.render_widget(Paragraph::new(Line::from(spans)), area);
+        frame.render_widget(Paragraph::new(header), area);
         return;
     }
 
@@ -348,11 +368,6 @@ fn render_header(
         }
     }
 
-    let ks_tone = if state.kill_switch_engaged {
-        Tone::Danger
-    } else {
-        Tone::Ok
-    };
     let feed_tone = match state.feed {
         crate::state::FeedState::Fresh => Tone::Ok,
         crate::state::FeedState::Stale(_) => Tone::Danger,
@@ -366,10 +381,7 @@ fn render_header(
             theme.pill(feed_tone),
         ),
         Span::raw(" "),
-        Span::styled(
-            format!(" Kill switch: {} ", state.kill_switch_label()),
-            theme.pill(ks_tone),
-        ),
+        Span::styled(format!(" Kill switch: {ks_label} "), theme.pill(ks_tone)),
     ];
     if let Some(brain) = state.agent_brain() {
         row1.push(Span::raw(" "));
@@ -665,27 +677,141 @@ fn push_wrapped(
     }
 }
 
+// Only single, printable tokens belong in the terminal and key=value dump.
+fn decision_token(value: Option<&str>) -> &str {
+    value
+        .filter(|s| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.:/+".contains(&b))
+        })
+        .unwrap_or("unknown")
+}
+
+fn decision_state(row: &DecisionInterval) -> &str {
+    match row.state.as_str() {
+        "evaluated" if decision_token(row.evaluated_close_utc.as_deref()) != "unknown" => {
+            "evaluated"
+        }
+        "awaiting_history" | "overdue" | "history_only" | "stale_quote" | "journal_fault" => {
+            &row.state
+        }
+        _ => "unknown",
+    }
+}
+
+fn decision_coverage(rows: &[DecisionInterval]) -> String {
+    if rows.is_empty() {
+        return "unknown".to_owned();
+    }
+    let evaluated = rows
+        .iter()
+        .filter(|r| decision_state(r) == "evaluated")
+        .count();
+    format!("{evaluated}/{}", rows.len())
+}
+
+fn decision_lines(
+    lines: &mut Vec<Line<'static>>,
+    decisions: &DecisionCoverage,
+    width: usize,
+    theme: &Theme,
+) {
+    let rows = &decisions.decision_intervals;
+    let fault =
+        decisions.journal_fault == Some(true) || rows.iter().any(|r| r.state == "journal_fault");
+    let (summary, tone) = if fault {
+        ("JOURNAL FAULT".to_owned(), Tone::Danger)
+    } else if rows.is_empty() {
+        ("unknown".to_owned(), Tone::Muted)
+    } else {
+        (format!("{} evaluated", decision_coverage(rows)), Tone::Text)
+    };
+    let session = decision_token(decisions.session_id.as_deref());
+    let mut heading = Line::from(Span::styled(
+        format!("Strategy: {summary}"),
+        theme.bold(tone),
+    ));
+    if session != "unknown" {
+        append_detail(&mut heading, format!("  Session: {session}"), width, theme);
+    }
+    if fault {
+        // Keep this visible ahead of any long, wrapped health detail.
+        lines.insert(0, heading);
+        return;
+    }
+    lines.push(heading);
+
+    // Show one gap and one evaluation. The plain dump lists every interval.
+    let gap = rows
+        .iter()
+        .filter(|r| decision_state(r) != "evaluated")
+        .min_by_key(|r| r.history_close_utc.as_deref());
+    let latest = rows
+        .iter()
+        .filter(|r| decision_state(r) == "evaluated")
+        .max_by_key(|r| r.evaluated_close_utc.as_deref());
+    for row in [gap, latest].into_iter().flatten() {
+        let symbol = decision_token(Some(&row.symbol));
+        let interval = match row.interval_seconds {
+            3600 => "1h".to_owned(),
+            300 => "5m".to_owned(),
+            seconds => format!("{seconds}s"),
+        };
+        let status = decision_state(row);
+        let (label, close, tone) = if status == "evaluated" {
+            (
+                decision_token(row.last_outcome.as_deref().or(Some(status))),
+                &row.evaluated_close_utc,
+                Tone::Text,
+            )
+        } else {
+            (status, &row.history_close_utc, Tone::Warn)
+        };
+        let mut line = Line::from(Span::styled(
+            format!("{symbol} {interval} {}", label.replace('_', " ")),
+            theme.style(tone),
+        ));
+        let close = decision_token(close.as_deref());
+        append_detail(&mut line, format!("  close {close}"), width, theme);
+        append_detail(
+            &mut line,
+            format!("  {} bars", row.history_bars),
+            width,
+            theme,
+        );
+        lines.push(line);
+    }
+}
+
 fn status_panel(state: &ViewState, theme: &Theme, width: usize) -> Panel {
     let mut lines = Vec::new();
-    lines.push(Line::from(vec![
-        Span::styled("Mode: ", theme.style(Tone::Muted)),
-        Span::styled(state.mode.clone(), theme.bold(Tone::Accent)),
-    ]));
     let health = match &state.health_reason {
         Some(reason) => format!("Health: {} ({reason})", state.health_status),
         None => format!("Health: {}", state.health_status),
     };
-    push_wrapped(&mut lines, &health, width, Tone::Text, theme);
+    push_wrapped(
+        &mut lines,
+        &format!("Mode: {}  {health}", state.mode),
+        width,
+        Tone::Text,
+        theme,
+    );
     let feed = match state.feed.detail() {
         Some(detail) => format!("Feed: {} ({detail})", state.feed.label()),
         None => format!("Feed: {}", state.feed.label()),
     };
-    push_wrapped(&mut lines, &feed, width, Tone::Text, theme);
     let latency = match state.feed_latency_ms {
         Some(ms) => format!("Feed latency: {ms} ms"),
         None => "Feed latency: n/a".to_owned(),
     };
-    push_wrapped(&mut lines, &latency, width, Tone::Text, theme);
+    push_wrapped(
+        &mut lines,
+        &format!("{feed}  {latency}"),
+        width,
+        Tone::Text,
+        theme,
+    );
     push_wrapped(
         &mut lines,
         &format!(
@@ -698,6 +824,7 @@ fn status_panel(state: &ViewState, theme: &Theme, width: usize) -> Panel {
         Tone::Text,
         theme,
     );
+    decision_lines(&mut lines, &state.decisions, width, theme);
     Panel {
         title: "status".to_owned(),
         lines,
@@ -1933,6 +2060,28 @@ pub fn render_plain(state: &ViewState) -> String {
     }
     out.push_str(&format!("open_paper_orders={}\n", state.open_orders));
     out.push_str(&format!("stuck_orders={}\n", state.stuck_orders));
+    let decisions = &state.decisions;
+    out.push_str(&format!(
+        "session_id={}\njournal_fault={}\ndecision_coverage={}\n",
+        decision_token(decisions.session_id.as_deref()),
+        decisions
+            .journal_fault
+            .map_or_else(|| "unknown".to_owned(), |v| v.to_string()),
+        decision_coverage(&decisions.decision_intervals)
+    ));
+    for row in &decisions.decision_intervals {
+        out.push_str(&format!(
+            "decision_interval=symbol={} interval_seconds={} state={} history_bars={} history_close_utc={} evaluated_close_utc={} regime={} last_outcome={}\n",
+            decision_token(Some(&row.symbol)),
+            row.interval_seconds,
+            decision_state(row),
+            row.history_bars,
+            decision_token(row.history_close_utc.as_deref()),
+            decision_token(row.evaluated_close_utc.as_deref()),
+            decision_token(row.regime.as_deref()),
+            decision_token(row.last_outcome.as_deref()),
+        ));
+    }
 
     let scope = state
         .selected_account

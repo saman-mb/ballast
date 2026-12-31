@@ -2,8 +2,8 @@
 
 use crate::chart::ChartIndicators;
 use crate::health::{
-    ActiveStrategyView, AgentBrainView, HealthReport, HealthStatus, MarketTelemetryView,
-    StrategySpecView, TelemetryCandleView, TelemetryReport,
+    ActiveStrategyView, AgentBrainView, DecisionCoverage, HealthReport, HealthStatus,
+    MarketTelemetryView, StrategySpecView, TelemetryCandleView, TelemetryReport,
 };
 use crate::ledger::{
     AccountView, AuditEntry, DailyStatView, EquitySnapshotView, FillView, LedgerSnapshot,
@@ -109,6 +109,7 @@ pub struct ViewState {
     pub health_status: String,
     pub health_reachable: bool,
     pub health_reason: Option<String>,
+    pub decisions: DecisionCoverage,
     pub stuck_orders: usize,
     pub ledger_loaded: bool,
     pub ledger_error: Option<String>,
@@ -164,6 +165,7 @@ impl ViewState {
             health_status: "unknown".to_owned(),
             health_reachable: false,
             health_reason: None,
+            decisions: DecisionCoverage::default(),
             stuck_orders: 0,
             ledger_loaded: false,
             ledger_error: None,
@@ -448,6 +450,7 @@ impl ViewState {
                 self.health_reachable = true;
                 self.health_status = report.status.as_str().to_owned();
                 self.health_reason = report.reason.clone();
+                self.decisions = report.decisions.clone();
                 self.stuck_orders = report.stuck_orders;
                 self.health_regimes = report.regimes.clone();
                 self.feed_latency_ms = report.feed_latency_ms;
@@ -485,6 +488,7 @@ impl ViewState {
                 self.health_reachable = false;
                 self.health_status = "unreachable".to_owned();
                 self.health_reason = Some(err.clone());
+                self.decisions = DecisionCoverage::default();
                 self.feed = FeedState::Unknown(err.clone());
                 self.stuck_orders = 0;
                 self.feed_latency_ms = None;
@@ -937,6 +941,7 @@ mod tests {
             .collect(),
             feed_latency_ms: Some(42),
             telemetry: false,
+            decisions: DecisionCoverage::default(),
         };
         state.apply_health(&Ok(report));
         let regimes = state.effective_regimes();

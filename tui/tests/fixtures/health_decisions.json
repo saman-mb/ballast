@@ -1,0 +1,29 @@
+{
+  "status": "ok",
+  "mode": "paper",
+  "kill_switch_engaged": false,
+  "session_id": "session-1",
+  "journal_fault": false,
+  "decision_intervals": [
+    {
+      "symbol": "BTC/GBP",
+      "interval_seconds": 300,
+      "history_bars": 40,
+      "history_close_utc": "2026-12-31T09:55:00Z",
+      "evaluated_close_utc": "2026-12-31T09:55:00Z",
+      "state": "evaluated",
+      "regime": "range",
+      "last_outcome": "entry_refused_cost_gate"
+    },
+    {
+      "symbol": "BTC/GBP",
+      "interval_seconds": 3600,
+      "history_bars": 12,
+      "history_close_utc": "2026-12-31T06:00:00Z",
+      "evaluated_close_utc": null,
+      "state": "overdue",
+      "regime": null,
+      "last_outcome": null
+    }
+  ]
+}

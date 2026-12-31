@@ -12,6 +12,7 @@ const HEALTH_STALE: &str = include_str!("fixtures/health_stale.json");
 const HEALTH_HALT: &str = include_str!("fixtures/health_halt.json");
 const HEALTH_OK: &str = include_str!("fixtures/health_ok.json");
 const HEALTH_STUCK: &str = include_str!("fixtures/health_stuck.json");
+const HEALTH_DECISIONS: &str = include_str!("fixtures/health_decisions.json");
 
 fn fixture_state(health_body: &str, open_orders: usize, kill_engaged: bool) -> ViewState {
     let dir = tempfile::tempdir().unwrap();
@@ -48,6 +49,148 @@ fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
         lines.push(line);
     }
     lines.join("\n")
+}
+
+fn dashboard(state: &ViewState, width: u16, height: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    let theme = Theme::from_depth(ColorDepth::Mono);
+    terminal
+        .draw(|frame| render_ui(frame, state, &theme))
+        .unwrap();
+    buffer_text(&terminal)
+}
+
+#[test]
+fn decision_status_distinguishes_overdue_history_from_fresh_quotes_and_refused_entry() {
+    let state = fixture_state(HEALTH_DECISIONS, 0, false);
+    let screen = dashboard(&state, 40, 12);
+    for label in [
+        "Kill switch: CLEAR",
+        "Health: ok",
+        "Feed: fresh",
+        "1/2 evaluated",
+        "BTC/GBP 1h overdue",
+        "BTC/GBP 5m entry refused cost gate",
+    ] {
+        assert!(screen.contains(label), "missing {label:?}\n{screen}");
+    }
+    assert!(
+        !screen.contains("2026-") && !screen.contains("Session:"),
+        "{screen}"
+    );
+    let wide = dashboard(&state, 112, 24);
+    assert!(wide.contains("session-1"), "{wide}");
+    assert!(wide.contains("2026-12-31T06:00:00Z"), "{wide}");
+    let plain = render_plain(&state);
+    for label in [
+        "feed=fresh",
+        "session_id=session-1",
+        "journal_fault=false",
+        "decision_coverage=1/2",
+        "history_bars=12",
+        "evaluated_close_utc=unknown",
+        "evaluated_close_utc=2026-12-31T09:55:00Z",
+        "regime=range",
+        "last_outcome=entry_refused_cost_gate",
+    ] {
+        assert!(plain.contains(label), "missing {label:?}\n{plain}");
+    }
+    assert!(plain
+        .lines()
+        .any(|line| line.contains("interval_seconds=3600")
+            && line.contains("state=overdue")
+            && line.contains("history_close_utc=2026-12-31T06:00:00Z")));
+}
+
+#[test]
+fn decision_status_clears_on_legacy_or_failed_poll() {
+    for poll in [parse_health_json(HEALTH_OK), Err("offline".to_owned())] {
+        let mut state = fixture_state(HEALTH_DECISIONS, 0, false);
+        state.apply_health(&poll);
+        let plain = render_plain(&state);
+        assert!(plain.contains("decision_coverage=unknown"), "{plain}");
+        assert!(plain.contains("journal_fault=unknown"), "{plain}");
+        assert!(!plain.contains("session-1") && !plain.contains("entry_refused"));
+        let screen = dashboard(&state, 80, 24);
+        assert!(screen.contains("Strategy: unknown"), "{screen}");
+        assert!(!screen.contains("1/2 evaluated"));
+    }
+}
+
+#[test]
+fn decision_journal_fault_and_halt_remain_visible_on_a_small_screen() {
+    let state = fixture_state(
+        r#"{"mode":"paper","status":"halt","kill_switch_engaged":true,"reason":"operator engaged the kill switch pending review of a fault in the decision journal","journal_fault":true}"#,
+        0,
+        true,
+    );
+    let screen = dashboard(&state, 40, 12);
+    for label in ["Health: halt", "Kill switch: ENGAGED", "JOURNAL FAULT"] {
+        assert!(screen.contains(label), "missing {label:?}\n{screen}");
+    }
+    assert!(render_plain(&state).contains("journal_fault=true"));
+}
+
+#[test]
+fn decision_fields_cannot_mask_a_halt_when_interval_data_is_incomplete() {
+    let state = fixture_state(
+        r#"{"mode":"paper","status":"halt","journal_fault":true,"decision_intervals":[{"state":"evaluated"}]}"#,
+        0,
+        true,
+    );
+    let plain = render_plain(&state);
+    for label in [
+        "health_status=halt",
+        "journal_fault=true",
+        "decision_coverage=unknown",
+    ] {
+        assert!(plain.contains(label), "missing {label:?}\n{plain}");
+    }
+}
+
+#[test]
+fn decision_header_flags_disagreement_instead_of_suggesting_a_clear_switch() {
+    let state = fixture_state(HEALTH_HALT, 0, false);
+    let screen = dashboard(&state, 40, 12);
+    assert!(screen.contains("Kill switch: MISMATCH"), "{screen}");
+    assert!(screen.contains("Health: halt"), "{screen}");
+}
+
+#[test]
+fn decision_status_never_counts_history_or_an_old_outcome_as_a_current_evaluation() {
+    let mut body: serde_json::Value = serde_json::from_str(HEALTH_DECISIONS).unwrap();
+    body["decision_intervals"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(1);
+    for status in [
+        "history_only",
+        "stale_quote",
+        "awaiting_history",
+        "journal_fault",
+    ] {
+        body["decision_intervals"][0]["state"] = status.into();
+        let state = fixture_state(&body.to_string(), 0, false);
+        let screen = dashboard(&state, 80, 24);
+        let label = status.replace('_', " ");
+        assert!(screen.to_lowercase().contains(&label), "{screen}");
+        assert!(!screen.contains("entry refused"), "{screen}");
+        assert!(render_plain(&state).contains("decision_coverage=0/1"));
+    }
+}
+
+#[test]
+fn decision_text_cannot_inject_terminal_commands_or_forge_plain_status() {
+    let mut body: serde_json::Value = serde_json::from_str(HEALTH_DECISIONS).unwrap();
+    body["session_id"] = "session\nkill_switch_engaged=true".into();
+    body["decision_intervals"][0]["last_outcome"] = "test\u{1b}[2J".into();
+    body["decision_intervals"][1]["symbol"] = "sym\u{202e}test".into();
+    let state = fixture_state(&body.to_string(), 0, false);
+    for output in [render_plain(&state), dashboard(&state, 112, 24)] {
+        assert!(output.contains("overdue"), "{output}");
+        assert!(!output.contains(['\u{1b}', '\u{202e}']));
+        assert!(!output.contains("kill_switch_engaged=true"));
+    }
 }
 
 #[test]
