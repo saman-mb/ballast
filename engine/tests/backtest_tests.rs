@@ -868,3 +868,82 @@ fn deterministic_replay_records_strategy_configured_audit_event() {
     assert_eq!(strategy_id, "strategy_a_trend_breakout");
     assert!(parameters.contains("fast="), "params: {parameters}");
 }
+
+#[test]
+fn only_a_valid_wide_quote_can_suppress_a_later_fresh_range_entry() {
+    use ballast_engine::{
+        backtest::run_deterministic_replay_with_audit, risk::DailyControlsConfig,
+        strategy::library::build_strategy, AuditEvent, GbpFxRates,
+    };
+    let sym = Symbol::parse("BTC/GBP").unwrap();
+    let fees = kraken_fees();
+    let start = Utc.with_ymd_and_hms(2026, 12, 7, 0, 0, 0).unwrap();
+    let second = Duration::seconds(1);
+    let before = Duration::nanoseconds(1);
+    let stale = Duration::seconds(DailyControlsConfig::default().stale_feed_halt_seconds) + before;
+    // Twenty flat bars followed by a deep dip. Only the penultimate bar's book
+    // is wide. No subsequent quote should inherit illiquidity from stale data.
+    let enters = |prior_age: Option<Duration>, current_age: Duration| {
+        let mut events = Vec::new();
+        for i in 1..=21 {
+            let close_time = start + Duration::minutes(i * 5);
+            let price = Decimal::from(if i == 21 { 90 } else { 100 });
+            let book_age = match i {
+                20 => prior_age,
+                21 => Some(current_age),
+                _ => None,
+            };
+            if let Some(age) = book_age {
+                let mut book = tight_book(&sym, i, price);
+                if let MarketEvent::BookSnapshot {
+                    timestamp, bids, ..
+                } = &mut book
+                {
+                    *timestamp = close_time - age;
+                    if i == 20 {
+                        bids[0].price -= Decimal::from(5);
+                    }
+                }
+                events.push(book);
+            }
+            events.push(MarketEvent::Candle {
+                symbol: sym.clone(),
+                interval: CandleInterval::M5,
+                open_time: close_time - Duration::minutes(5),
+                close_time,
+                open: price,
+                high: price + Decimal::ONE,
+                low: price - Decimal::ONE,
+                close: price,
+                volume: Decimal::ONE,
+                closed: true,
+            });
+        }
+        let fx = GbpFxRates::new();
+        let mut strategy = build_strategy("range_mean_reversion", fx.clone()).unwrap();
+        let (_, rows, audit) = run_deterministic_replay_with_audit(
+            &events,
+            strategy.as_mut(),
+            Decimal::from(1000),
+            fees.clone(),
+            &fx,
+        );
+        if current_age == stale || current_age < Duration::zero() {
+            assert!(!audit.events().iter().any(|event| matches!(
+                event,
+                AuditEvent::SignalReceived { signal_id, .. } if signal_id.starts_with("strb-ent-")
+            )));
+            assert!(
+                rows.is_empty(),
+                "an unpriced intent cannot produce a priced training row"
+            );
+        }
+        rows.iter().any(|r| r.accepted)
+    };
+    assert!(enters(None, second));
+    assert!(!enters(Some(second), second));
+    for invalid_age in [stale, -before] {
+        assert!(!enters(None, invalid_age));
+        assert!(enters(Some(invalid_age), second), "{invalid_age}");
+    }
+}

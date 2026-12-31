@@ -576,7 +576,7 @@ struct Decision {
     within: usize,
     time: UtcTimestamp,
     candle: ClosedCandle,
-    spread: Decimal,
+    spread: Option<Decimal>,
     gap: bool,
     regime: Regime,
     account: Account,

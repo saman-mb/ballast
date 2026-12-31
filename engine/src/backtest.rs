@@ -317,6 +317,8 @@ fn cancel_replay(broker: &PaperFillBroker, strategy: &mut dyn Strategy) {
     }
 }
 
+/// Feature rows cover only intents with an observed executable spread.
+/// Unpriced intents still go through exit handling or entry rejection.
 pub fn run_deterministic_replay(
     events: &[MarketEvent],
     strategy: &mut dyn Strategy,
@@ -379,7 +381,8 @@ pub fn run_deterministic_replay_with_audit(
             continue;
         };
         let prior = broker.quote_cash() + open_exposure_gbp(&broker, &market.prices, fx);
-        let bars = match market.observe(ev, true) {
+        let clock = Some((at, rm.controls.stale_feed_halt_seconds));
+        let bars = match market.observe_at(ev, true, clock) {
             Ok(bars) => bars,
             Err(crate::adapter::AdapterError::Desync(_)) => {
                 broker.invalidate_market();
@@ -475,13 +478,13 @@ pub fn run_deterministic_replay_with_audit(
                 continue;
             };
             let cost = fee_schedule.round_trip_cost_bps();
-            let snapshot = FeatureSnapshotV1 {
+            let snapshot = bar.spread.map(|spread| FeatureSnapshotV1 {
                 feature_schema_version: 1,
                 symbol: sym.to_string(),
                 regime: bar.regime,
                 strategy_id: strategy.id().into(),
                 candle_close_utc: c.close_time.to_rfc3339(),
-                spread_bps: decimal_text(bar.spread),
+                spread_bps: decimal_text(spread),
                 expected_move_bps: intent.expected_move_bps,
                 round_trip_cost_bps: cost,
                 day_pnl_bps: day_pnl_bps_from_open(equity, rm.day_open_equity_gbp),
@@ -491,14 +494,15 @@ pub fn run_deterministic_replay_with_audit(
                     .filter(|s| broker.position_qty(s) > Decimal::ZERO)
                     .count(),
                 indicators: feature_indicators_map(&market.bars[&(sym.clone(), c.interval)]),
-            };
+            });
             let gross = process_open_exposure_gbp(&[&broker], &market.prices, fx);
             let open = (gross * Decimal::from(100))
                 .ceil()
                 .to_i64()
                 .unwrap_or(i64::MAX);
             let permitted = intent.kind != IntentKind::EnterLong
-                || (market.fresh(sym, at, rm.controls.stale_feed_halt_seconds)
+                || (snapshot.is_some()
+                    && market.fresh(sym, at, rm.controls.stale_feed_halt_seconds)
                     && bar.regime.allows_new_entries()
                     && crate::runtime::cap_entry(
                         &[&broker],
@@ -536,7 +540,9 @@ pub fn run_deterministic_replay_with_audit(
                 pending_entry_regimes.insert(sym.to_string(), bar.regime);
             }
             cancel_replay(&broker, strategy);
-            training_rows.push(FeatureTrainingRow { snapshot, accepted });
+            if let Some(snapshot) = snapshot {
+                training_rows.push(FeatureTrainingRow { snapshot, accepted });
+            }
         }
         if kill_switch.is_engaged() {
             for sym in market.prices.keys().filter_map(|s| Symbol::parse(s).ok()) {

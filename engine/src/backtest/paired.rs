@@ -92,22 +92,6 @@ impl Arm {
         })
     }
 
-    // Recovered history has no contemporary book. Rebuild the spread from
-    // the synchronized quote only when an evaluation can actually use it.
-    fn prepare_spread(&mut self, symbol: &Symbol, eligible: bool, now: UtcTimestamp, ttl: i64) {
-        self.market.spreads.remove(symbol);
-        if eligible && self.market.fresh(symbol, now, ttl) {
-            if let Some(spread) = self
-                .market
-                .quotes
-                .get(symbol.as_str())
-                .and_then(|(bid, ask)| crate::indicators::spread_bps(*bid, *ask))
-            {
-                self.market.spreads.insert(symbol.clone(), spread);
-            }
-        }
-    }
-
     fn accept(&mut self, bar: Bar, mut row: Row, run: &Run, processed: UtcTimestamp) -> Row {
         let c = &bar.candle;
         let strategy = self
@@ -128,12 +112,13 @@ impl Arm {
         if c.open_time < run.cutover {
             row.disposition = "partial".into();
         } else if row.disposition == "timely" {
-            row.disposition = if self.market.fresh(&c.symbol, processed, run.max_age) {
-                "evaluated"
-            } else {
-                "stale_book"
-            }
-            .into();
+            row.disposition =
+                if bar.spread.is_some() && self.market.fresh(&c.symbol, processed, run.max_age) {
+                    "evaluated"
+                } else {
+                    "stale_book"
+                }
+                .into();
         }
         if row.disposition != "evaluated" {
             strategy.warmup_candle(c);
@@ -295,7 +280,6 @@ impl Tape {
                 ));
             }
             for arm in &mut self.arms {
-                arm.market.spreads.remove(&sym);
                 for c in &step.history[step.history.len() - 60..] {
                     let bar = arm
                         .market
@@ -329,15 +313,11 @@ impl Tape {
             result.disposition = "late".into();
         }
         for c in step.history.iter().chain(step.candidate_at(processed)) {
-            arm.prepare_spread(
-                &sym,
-                eligible && c.close_time == close && c.open_time >= self.fixed.cutover,
-                processed,
-                self.fixed.max_age,
-            );
+            let clock = (eligible && c.close_time == close && c.open_time >= self.fixed.cutover)
+                .then_some((processed, self.fixed.max_age));
             let mut bars = arm
                 .market
-                .observe(&candle_event(c, true), false)
+                .observe_at(&candle_event(c, true), false, clock)
                 .map_err(message)?;
             let bar = bars.pop().ok_or("invalid checked candle")?;
             if c.close_time != close {
@@ -400,13 +380,12 @@ impl Tape {
                 )?;
                 continue;
             }
-            self.arms[0].prepare_spread(
-                symbol,
-                c.open_time >= self.fixed.cutover,
-                processed,
-                self.fixed.max_age,
-            );
-            let bars = self.arms[0].market.observe(&event, true).map_err(message)?;
+            let clock =
+                (c.open_time >= self.fixed.cutover).then_some((processed, self.fixed.max_age));
+            let bars = self.arms[0]
+                .market
+                .observe_at(&event, true, clock)
+                .map_err(message)?;
             for bar in bars {
                 let iv = bar.candle.interval;
                 let arm = &mut self.arms[0];
@@ -448,7 +427,9 @@ impl Tape {
                 return Err("undeclared market".into());
             }
             for arm in &mut self.arms {
-                arm.market.observe(&event, false).map_err(message)?;
+                arm.market
+                    .observe_at(&event, false, Some((received, self.fixed.max_age)))
+                    .map_err(message)?;
             }
             self.report.book_events += 1;
         }
@@ -465,7 +446,9 @@ impl Tape {
                 detail: "capture boundary".into(),
             };
             for arm in &mut self.arms {
-                arm.market.observe(&event, false).map_err(message)?;
+                arm.market
+                    .observe_at(&event, false, None)
+                    .map_err(message)?;
             }
         }
         Ok(())

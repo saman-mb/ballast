@@ -1570,7 +1570,14 @@ async fn run_daemon(
         {
             let tx = ledger.transaction().map_err(db)?;
             let bars = if let Some(ev) = &incoming {
-                match market.observe(ev, roll) {
+                let as_of = if !live_clock {
+                    at
+                } else if matches!(ev, MarketEvent::Candle { .. }) {
+                    Utc::now()
+                } else {
+                    received_at.unwrap_or(now)
+                };
+                match market.observe_at(ev, roll, Some((as_of, max_age))) {
                     Ok(bars) => bars,
                     Err(crate::adapter::AdapterError::Desync(reason)) => {
                         tracing::warn!(%reason,"invalid market depth, cancelling entries");

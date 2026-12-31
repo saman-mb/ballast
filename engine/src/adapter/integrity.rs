@@ -129,6 +129,10 @@ impl MarketIntegrity {
         Ok(())
     }
 
+    pub(crate) fn forget_quote(&mut self, symbol: &Symbol) {
+        self.quotes.remove(symbol);
+    }
+
     pub(crate) fn has_book(&self, symbol: &Symbol) -> bool {
         self.books.contains_key(symbol.as_str())
     }

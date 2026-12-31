@@ -206,44 +206,35 @@ impl Execution<'_> {
                     {
                         slot.strategy.on_reject(sym, intent.kind);
                     } else {
-                        let snapshot = FeatureSnapshotV1 {
-                            feature_schema_version: 1,
-                            symbol: sym.to_string(),
-                            regime: bar.regime,
-                            strategy_id: slot.strategy.id().into(),
-                            candle_close_utc: candle.close_time.to_rfc3339(),
-                            spread_bps: decimal_text(bar.spread),
-                            expected_move_bps: intent.expected_move_bps,
-                            round_trip_cost_bps: self.fees.round_trip_cost_bps(),
-                            day_pnl_bps: day_pnl_bps_from_open(
-                                equity,
-                                slot.risk.day_open_equity_gbp,
-                            ),
-                            open_positions: self
-                                .m
-                                .prices
-                                .keys()
-                                .filter(|s| slot.broker.position_qty(s) > Decimal::ZERO)
-                                .count(),
-                            indicators: indicators.clone(),
-                        };
                         intent.intent_id = format!("{}-{}", slot.id, intent.intent_id);
-                        if !self.m.fresh(
-                            sym,
-                            decision_time,
-                            slot.risk.controls.stale_feed_halt_seconds,
-                        ) || !bar.regime.allows_new_entries()
-                        {
-                            slot.strategy.on_reject(sym, intent.kind);
-                            self.l
-                                .record_intent_rejection(
-                                    slot.id,
-                                    &intent,
-                                    "stale_or_illiquid",
-                                    "no fresh executable quote or eligible regime",
-                                )
-                                .map_err(db)?;
-                        } else {
+                        if let Some(spread) = bar.spread.filter(|_| {
+                            self.m.fresh(
+                                sym,
+                                decision_time,
+                                slot.risk.controls.stale_feed_halt_seconds,
+                            ) && bar.regime.allows_new_entries()
+                        }) {
+                            let snapshot = FeatureSnapshotV1 {
+                                feature_schema_version: 1,
+                                symbol: sym.to_string(),
+                                regime: bar.regime,
+                                strategy_id: slot.strategy.id().into(),
+                                candle_close_utc: candle.close_time.to_rfc3339(),
+                                spread_bps: decimal_text(spread),
+                                expected_move_bps: intent.expected_move_bps,
+                                round_trip_cost_bps: self.fees.round_trip_cost_bps(),
+                                day_pnl_bps: day_pnl_bps_from_open(
+                                    equity,
+                                    slot.risk.day_open_equity_gbp,
+                                ),
+                                open_positions: self
+                                    .m
+                                    .prices
+                                    .keys()
+                                    .filter(|s| slot.broker.position_qty(s) > Decimal::ZERO)
+                                    .count(),
+                                indicators: indicators.clone(),
+                            };
                             if !cap_entry(
                                 &[&brokers[0], &brokers[1]],
                                 &self.m.prices,
@@ -314,6 +305,16 @@ impl Execution<'_> {
                                     }
                                 }
                             }
+                        } else {
+                            slot.strategy.on_reject(sym, intent.kind);
+                            self.l
+                                .record_intent_rejection(
+                                    slot.id,
+                                    &intent,
+                                    "stale_or_illiquid",
+                                    "no fresh executable quote or eligible regime",
+                                )
+                                .map_err(db)?;
                         }
                     }
                 }

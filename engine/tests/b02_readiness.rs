@@ -129,6 +129,33 @@ fn range_readiness_and_paper_lifecycle() {
     assert!(long.ending_equity_gbp > long.ending_cash_gbp);
     assert!(long.total_fees_gbp > Decimal::ZERO);
 
+    // A hard stop without a recent quote must still reach the broker. Only
+    // the priced entry can contribute a feature row. The exit fills once a
+    // fresh book and tick arrive, independently of feature availability.
+    let mut unpriced = events.clone();
+    unpriced.push(candle(20, 939));
+    let (pending, features, audit) = replay(&unpriced);
+    assert_eq!(features, rows);
+    assert_eq!(pending.total_fills, 1);
+    assert!(audit.events().iter().any(|event| matches!(
+        event,
+        AuditEvent::SignalReceived { signal_id, .. } if signal_id.starts_with("strb-exit-")
+    )));
+    unpriced.extend([
+        book(301, 939, 2),
+        MarketEvent::Tick {
+            symbol: symbol.clone(),
+            timestamp: end + Duration::seconds(302),
+            bid: Decimal::from(938),
+            ask: Decimal::from(940),
+            last: Decimal::from(939),
+        },
+    ]);
+    let (flat, features, _) = replay(&unpriced);
+    assert_eq!(features, rows);
+    assert_eq!(flat.total_fills, 2);
+    assert_eq!(flat.ending_equity_gbp, flat.ending_cash_gbp);
+
     events.push(book(2, 939, 2));
     for seconds in [3, 4] {
         events.push(MarketEvent::Tick {

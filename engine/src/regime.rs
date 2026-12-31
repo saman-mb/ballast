@@ -58,12 +58,27 @@ impl RegimeRouter {
         spread_bps: Decimal,
         feed_stale: bool,
     ) -> Regime {
+        self.update_with_optional_spread(adx, atr_bps, Some(spread_bps), feed_stale)
+    }
+
+    pub(crate) fn update_with_optional_spread(
+        &mut self,
+        adx: Decimal,
+        atr_bps: Decimal,
+        spread_bps: Option<Decimal>,
+        feed_stale: bool,
+    ) -> Regime {
         if feed_stale {
             self.current = Regime::Stale;
             self.bars_in_state = 0;
             return self.current;
         }
-        if spread_bps >= self.illiquid_spread_bps {
+        // Missing pricing cannot establish illiquidity or count as recovery
+        // from it. Only fresh observations advance an existing liquidity dwell.
+        if self.current == Regime::Illiquid && spread_bps.is_none() {
+            return self.current;
+        }
+        if spread_bps.is_some_and(|spread| spread >= self.illiquid_spread_bps) {
             self.current = Regime::Illiquid;
             self.bars_in_state = 0;
             return self.current;

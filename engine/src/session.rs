@@ -26,7 +26,7 @@ pub(crate) struct Bar {
     pub candle: ClosedCandle,
     pub regime: Regime,
     pub gap: bool,
-    pub spread: Decimal,
+    pub spread: Option<Decimal>,
 }
 
 impl Market {
@@ -57,23 +57,46 @@ impl Market {
         if candle.interval == CandleInterval::M5 {
             self.rollup.push_m5(&candle);
         }
-        Some(self.close(candle, gap, false))
+        Some(self.close(candle, gap, false, None))
     }
 
+    // Unit-test fixtures replay event time without a runtime or risk manager.
+    #[cfg(test)]
     pub fn observe(&mut self, ev: &MarketEvent, roll_hour: bool) -> Result<Vec<Bar>, AdapterError> {
+        let clock = match ev {
+            MarketEvent::Candle { close_time, .. } => Some((
+                *close_time,
+                crate::risk::DailyControlsConfig::default().stale_feed_halt_seconds,
+            )),
+            _ => None,
+        };
+        self.observe_at(ev, roll_hour, clock)
+    }
+
+    /// Quote updates use receipt time. Candles use evaluation time, or None
+    /// for history-only rows. Entries still require a fresh quote.
+    pub fn observe_at(
+        &mut self,
+        ev: &MarketEvent,
+        roll_hour: bool,
+        clock: Option<(UtcTimestamp, i64)>,
+    ) -> Result<Vec<Bar>, AdapterError> {
         if let Some(candle) = CandleAggregator::accept(ev) {
+            let spread = clock
+                .filter(|&(at, ttl)| self.fresh(&candle.symbol, at, ttl))
+                .and_then(|_| self.spreads.get(&candle.symbol).copied());
             let gap = match self.integrity.seed_candle(&candle) {
                 Ok(()) => false,
                 Err(AdapterError::Desync(_)) => true,
                 Err(e) => return Err(e),
             };
             let hour = roll_hour.then(|| self.rollup.push_m5(&candle)).flatten();
-            let mut out = vec![self.close(candle, gap, self.disconnected)];
+            let mut out = vec![self.close(candle, gap, self.disconnected, spread)];
             if let Some(h) = hour {
                 match self.integrity.seed_candle(&h) {
-                    Ok(()) => out.push(self.close(h, false, self.disconnected)),
+                    Ok(()) => out.push(self.close(h, false, self.disconnected, spread)),
                     Err(AdapterError::Desync(_)) => {
-                        out.push(self.close(h, true, self.disconnected))
+                        out.push(self.close(h, true, self.disconnected, spread))
                     }
                     Err(_) => {}
                 }
@@ -92,6 +115,13 @@ impl Market {
             MarketEvent::Tick { symbol, .. }
             | MarketEvent::BookSnapshot { symbol, .. }
             | MarketEvent::BookDelta { symbol, .. } => {
+                // A future-dated quote must not become actionable while queued.
+                // Keep validated depth so the next in-sequence delta can recover.
+                if let (Some((received, _)), Some(ts)) = (clock, self.quote_time(symbol)) {
+                    if ts > received {
+                        self.integrity.forget_quote(symbol);
+                    }
+                }
                 if let Some((bid, ask)) = self.integrity.best_quote(symbol) {
                     self.quotes.insert(symbol.to_string(), (bid, ask));
                     if let Some(value) = spread_bps(bid, ask) {
@@ -143,7 +173,13 @@ impl Market {
         bars
     }
 
-    fn close(&mut self, candle: ClosedCandle, gap: bool, stale: bool) -> Bar {
+    fn close(
+        &mut self,
+        candle: ClosedCandle,
+        gap: bool,
+        stale: bool,
+        spread: Option<Decimal>,
+    ) -> Bar {
         let key = (candle.symbol.clone(), candle.interval);
         if gap {
             self.bars.remove(&key);
@@ -154,16 +190,11 @@ impl Market {
         let bars = self.append_history(&candle);
         let trend = adx(bars, 14).unwrap_or(Decimal::from(20));
         let volatility = atr_bps(bars, 14).unwrap_or_default();
-        let spread = self
-            .spreads
-            .get(&candle.symbol)
-            .copied()
-            .unwrap_or_default();
         let regime = self
             .routers
             .entry(key)
             .or_default()
-            .update(trend, volatility, spread, stale);
+            .update_with_optional_spread(trend, volatility, spread, stale);
         Bar {
             candle,
             gap,
@@ -207,6 +238,41 @@ mod tests {
     use chrono::Duration;
 
     #[test]
+    fn historical_seeding_does_not_inherit_a_contemporary_spread() {
+        let mut market = Market::default();
+        let symbol = Symbol::parse("BTC/GBP").unwrap();
+        let now = UtcTimestamp::from_timestamp(1_800_000_000, 0).unwrap();
+        market
+            .observe(
+                &MarketEvent::Tick {
+                    symbol: symbol.clone(),
+                    timestamp: now,
+                    bid: 95.into(),
+                    ask: 105.into(),
+                    last: 100.into(),
+                },
+                false,
+            )
+            .unwrap();
+        let bar = market
+            .seed(ClosedCandle {
+                symbol: symbol.clone(),
+                interval: CandleInterval::M5,
+                open_time: now - Duration::minutes(5),
+                close_time: now,
+                open: 100.into(),
+                high: 101.into(),
+                low: 99.into(),
+                close: 100.into(),
+                volume: 1.into(),
+            })
+            .unwrap();
+        assert_eq!(bar.regime, Regime::Range);
+        assert_eq!(bar.spread, None);
+        assert!(market.spreads[&symbol] > Decimal::ZERO);
+    }
+
+    #[test]
     fn quote_freshness_uses_the_exact_signed_duration() {
         let mut market = Market::default();
         let symbol = Symbol::parse("BTC/GBP").unwrap();
@@ -229,5 +295,125 @@ mod tests {
         assert!(market.fresh(&symbol, deadline, ttl));
         assert!(!market.fresh(&symbol, now - Duration::nanoseconds(1), ttl));
         assert!(!market.fresh(&symbol, deadline + Duration::nanoseconds(1), ttl));
+    }
+
+    #[test]
+    fn future_book_cannot_age_into_freshness_and_next_delta_can_resume() {
+        use crate::domain::BookLevel;
+        let mut market = Market::default();
+        let symbol = Symbol::parse("BTC/GBP").unwrap();
+        let receipt = UtcTimestamp::from_timestamp(1_800_000_000, 0).unwrap();
+        let later = receipt + Duration::seconds(1);
+        let ttl = crate::risk::DailyControlsConfig::default().stale_feed_halt_seconds;
+        let level = |price: i64| BookLevel {
+            price: price.into(),
+            quantity: Decimal::ONE,
+        };
+        market
+            .observe_at(
+                &MarketEvent::BookSnapshot {
+                    symbol: symbol.clone(),
+                    timestamp: receipt + Duration::nanoseconds(1),
+                    bids: vec![level(99)],
+                    asks: vec![level(102)],
+                    sequence: 1,
+                },
+                false,
+                Some((receipt, ttl)),
+            )
+            .unwrap();
+        assert!(!market.fresh(&symbol, later, ttl));
+        assert!(market.quote_time(&symbol).is_none());
+        assert!(!market.spreads.contains_key(&symbol));
+        market
+            .observe_at(
+                &MarketEvent::BookDelta {
+                    symbol: symbol.clone(),
+                    timestamp: later,
+                    sequence: 2,
+                    bids: vec![level(101)],
+                    asks: vec![],
+                },
+                false,
+                Some((later, ttl)),
+            )
+            .unwrap();
+        assert!(market.fresh(&symbol, later, ttl));
+        assert_eq!(market.quotes[symbol.as_str()], (101.into(), 102.into()));
+    }
+
+    #[test]
+    fn future_tick_withholds_the_prior_quote_until_a_valid_update() {
+        let mut market = Market::default();
+        let symbol = Symbol::parse("BTC/GBP").unwrap();
+        let now = UtcTimestamp::from_timestamp(1_800_000_000, 0).unwrap();
+        let ttl = crate::risk::DailyControlsConfig::default().stale_feed_halt_seconds;
+        let tick = |timestamp| MarketEvent::Tick {
+            symbol: symbol.clone(),
+            timestamp,
+            bid: 99.into(),
+            ask: 101.into(),
+            last: 100.into(),
+        };
+        market
+            .observe_at(&tick(now), false, Some((now, ttl)))
+            .unwrap();
+        let later = now + Duration::seconds(1);
+        market
+            .observe_at(&tick(later), false, Some((now, ttl)))
+            .unwrap();
+        assert!(!market.fresh(&symbol, later, ttl));
+        assert!(!market.quotes.contains_key(symbol.as_str()));
+        market
+            .observe_at(&tick(later), false, Some((later, ttl)))
+            .unwrap();
+        assert!(market.fresh(&symbol, later, ttl));
+    }
+
+    #[test]
+    fn unknown_liquidity_does_not_clear_genuine_illiquid_dwell() {
+        let mut market = Market::default();
+        let symbol = Symbol::parse("BTC/GBP").unwrap();
+        let start = UtcTimestamp::from_timestamp(1_800_000_000, 0).unwrap();
+        let ttl = crate::risk::DailyControlsConfig::default().stale_feed_halt_seconds;
+        let dwell = i64::try_from(RegimeRouter::default().min_dwell_bars).unwrap();
+        for i in 0..=2 * dwell {
+            let close = start + Duration::minutes(5 * i);
+            let clock = Some((close, ttl));
+            if i == 0 || i > dwell {
+                let tick = MarketEvent::Tick {
+                    symbol: symbol.clone(),
+                    timestamp: close,
+                    bid: Decimal::from(if i == 0 { 95 } else { 100 }),
+                    ask: Decimal::new(10001, 2),
+                    last: 100.into(),
+                };
+                market.observe_at(&tick, false, clock).unwrap();
+            }
+            let candle = MarketEvent::Candle {
+                symbol: symbol.clone(),
+                interval: CandleInterval::M5,
+                open_time: close - Duration::minutes(5),
+                close_time: close,
+                open: 100.into(),
+                high: 101.into(),
+                low: 99.into(),
+                close: 100.into(),
+                volume: Decimal::ONE,
+                closed: true,
+            };
+            let bar = market
+                .observe_at(&candle, false, clock)
+                .unwrap()
+                .pop()
+                .unwrap();
+            assert_eq!(bar.spread.is_some(), i == 0 || i > dwell);
+            let expected = if i < 2 * dwell {
+                Regime::Illiquid
+            } else {
+                Regime::Range
+            };
+            assert_eq!(bar.regime, expected, "step {i}");
+        }
     }
 }
