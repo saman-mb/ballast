@@ -618,6 +618,7 @@ impl World {
         let audit_start = self.audit.events().len();
         let mut jobs = tokio::task::JoinSet::new();
         Execution {
+            journal: None,
             trace_id: "d2",
             l: &self.ledger,
             m: &self.market,

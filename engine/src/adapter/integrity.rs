@@ -16,9 +16,7 @@ pub struct MarketIntegrity {
 }
 
 impl MarketIntegrity {
-    /// Desync on a candle means a new contiguous run has started. Discard
-    /// the old warmup. Transient means ignore this event without advancing.
-    pub fn seed_candle(&mut self, bar: &ClosedCandle) -> Result<(), AdapterError> {
+    pub(crate) fn validate_candle(bar: &ClosedCandle) -> Result<(), AdapterError> {
         if bar.close_time - bar.open_time != Duration::seconds(bar.interval.seconds())
             || bar.low <= Decimal::ZERO
             || bar.low > bar.open.min(bar.close)
@@ -30,6 +28,14 @@ impl MarketIntegrity {
                 bar.symbol
             )));
         }
+
+        Ok(())
+    }
+
+    /// Desync on a candle means a new contiguous run has started. Discard
+    /// the old warmup. Transient means ignore this event without advancing.
+    pub fn seed_candle(&mut self, bar: &ClosedCandle) -> Result<(), AdapterError> {
+        Self::validate_candle(bar)?;
         let key = (bar.symbol.clone(), bar.interval);
         let previous = self.closes.get(&key).copied();
         if previous.is_some_and(|end| bar.open_time < end) {

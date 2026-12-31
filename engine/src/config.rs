@@ -309,6 +309,12 @@ pub struct CanaryConfig {
 
 /// Fail-closed loader for `config/risk.example.yaml`.
 pub fn load_risk_limits_yaml(path: &Path) -> Result<(RiskLimits, String), ConfigError> {
+    load_risk_limits_yaml_with_digest(path).map(|(parsed, _)| parsed)
+}
+
+pub(crate) fn load_risk_limits_yaml_with_digest(
+    path: &Path,
+) -> Result<((RiskLimits, String), String), ConfigError> {
     let raw = std::fs::read_to_string(path)
         .map_err(|e| ConfigError::InvalidFile(format!("{}: {e}", path.display())))?;
     let parsed: RiskYaml = serde_yaml::from_str(&raw)
@@ -351,17 +357,26 @@ pub fn load_risk_limits_yaml(path: &Path) -> Result<(RiskLimits, String), Config
     }
 
     Ok((
-        RiskLimits {
-            max_position_notional_gbp_pence: pos_pence,
-            max_gross_exposure_gbp_pence: gross_pence,
-            max_daily_drawdown_bps: parsed.max_daily_drawdown_bps,
-        },
-        parsed.allowlist_path,
+        (
+            RiskLimits {
+                max_position_notional_gbp_pence: pos_pence,
+                max_gross_exposure_gbp_pence: gross_pence,
+                max_daily_drawdown_bps: parsed.max_daily_drawdown_bps,
+            },
+            parsed.allowlist_path,
+        ),
+        yaml_digest(&raw),
     ))
 }
 
 /// Fail-closed loader for `config/allowlist.example.yaml`.
 pub fn load_allowlist_yaml(path: &Path) -> Result<Allowlist, ConfigError> {
+    load_allowlist_yaml_with_digest(path).map(|(parsed, _)| parsed)
+}
+
+pub(crate) fn load_allowlist_yaml_with_digest(
+    path: &Path,
+) -> Result<(Allowlist, String), ConfigError> {
     let raw = std::fs::read_to_string(path)
         .map_err(|e| ConfigError::InvalidFile(format!("{}: {e}", path.display())))?;
     let parsed: AllowlistYaml = serde_yaml::from_str(&raw)
@@ -383,22 +398,34 @@ pub fn load_allowlist_yaml(path: &Path) -> Result<Allowlist, ConfigError> {
     if syms.is_empty() {
         return Err(ConfigError::InvalidFile("empty allowlist".to_owned()));
     }
-    Ok(Allowlist::new(syms))
+    Ok((Allowlist::new(syms), yaml_digest(&raw)))
 }
 
 /// Load per-venue fee schedules from `config/fees.example.yaml`.
 pub fn load_fees_yaml(path: &Path) -> Result<BTreeMap<String, VenueFeeSchedule>, ConfigError> {
+    load_fees_yaml_with_digest(path).map(|(parsed, _)| parsed)
+}
+
+pub(crate) fn load_fees_yaml_with_digest(
+    path: &Path,
+) -> Result<(BTreeMap<String, VenueFeeSchedule>, String), ConfigError> {
     let raw = std::fs::read_to_string(path)
         .map_err(|e| ConfigError::InvalidFile(format!("{}: {e}", path.display())))?;
     let parsed: FeesYaml = serde_yaml::from_str(&raw)
         .map_err(|e| ConfigError::InvalidFile(format!("{}: {e}", path.display())))?;
-    Ok(parsed.venues)
+    Ok((parsed.venues, yaml_digest(&raw)))
 }
 
 /// Load per-symbol GBP-per-quote-unit rates from `config/fx.example.yaml`.
 ///
 /// Missing non-GBP conversions remain unavailable to callers.
 pub fn load_gbp_fx_yaml(path: &Path) -> Result<GbpFxRates, ConfigError> {
+    load_gbp_fx_yaml_with_digest(path).map(|(parsed, _)| parsed)
+}
+
+pub(crate) fn load_gbp_fx_yaml_with_digest(
+    path: &Path,
+) -> Result<(GbpFxRates, String), ConfigError> {
     let raw = std::fs::read_to_string(path)
         .map_err(|e| ConfigError::InvalidFile(format!("{}: {e}", path.display())))?;
     let parsed: GbpFxYaml = serde_yaml::from_str(&raw)
@@ -417,7 +444,7 @@ pub fn load_gbp_fx_yaml(path: &Path) -> Result<GbpFxRates, ConfigError> {
         }
         rates.set(sym, rate);
     }
-    Ok(rates)
+    Ok((rates, yaml_digest(&raw)))
 }
 
 /// Fail-closed loader for `config/canary.example.yaml`.
@@ -534,9 +561,18 @@ pub fn load_canary_config_yaml(path: &Path) -> Result<CanaryConfig, ConfigError>
 
 /// Load `config/agent.example.yaml`.
 pub fn load_agent_config_yaml(path: &Path) -> Result<AgentConfig, ConfigError> {
+    load_agent_config_yaml_with_digest(path).map(|(parsed, _)| parsed)
+}
+
+pub(crate) fn load_agent_config_yaml_with_digest(
+    path: &Path,
+) -> Result<(AgentConfig, String), ConfigError> {
     let raw = std::fs::read_to_string(path)
         .map_err(|e| ConfigError::InvalidFile(format!("{}: {e}", path.display())))?;
-    parse_agent_config_yaml(&raw).map_err(ConfigError::InvalidFile)
+    Ok((
+        parse_agent_config_yaml(&raw).map_err(ConfigError::InvalidFile)?,
+        yaml_digest(&raw),
+    ))
 }
 
 // Inspect only top-level YAML keys. The legacy library still accepts JSON providers.
@@ -573,6 +609,13 @@ fn parse_agent_config_yaml(raw: &str) -> Result<AgentConfig, String> {
     let cfg: AgentConfig = serde_yaml::from_str(raw).map_err(|e| e.to_string())?;
     cfg.validate()?;
     Ok(cfg)
+}
+
+// The run manifest must identify the bytes actually parsed, even if the
+// operator replaces a config file while the daemon is starting.
+fn yaml_digest(raw: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(raw.as_bytes()))
 }
 
 #[cfg(test)]

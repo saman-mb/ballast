@@ -142,6 +142,17 @@ enum Command {
         #[arg(long)]
         end_exclusive: chrono::NaiveDate,
     },
+    /// Explain paper inactivity, from recorded closes through order and fill outcomes.
+    DecisionReport {
+        #[arg(long, default_value = "data/ballast.sqlite")]
+        db: PathBuf,
+        /// Exclude closes on or before this RFC3339 timestamp. Pair with --until.
+        #[arg(long, requires = "until")]
+        from: Option<chrono::DateTime<chrono::Utc>>,
+        /// Include closes through this RFC3339 timestamp.
+        #[arg(long, requires = "from")]
+        until: Option<chrono::DateTime<chrono::Utc>>,
+    },
     /// Print 30-day rollup summary from SQLite.
     Rollup {
         #[arg(long, default_value = "data/ballast.sqlite")]
@@ -366,6 +377,15 @@ async fn main() {
             );
         }
         Command::Report { db, account } => print_daily_report(db, account, 30, false),
+        Command::DecisionReport { db, from, until } => {
+            let report = PaperLedger::open_read_only(&db)
+                .and_then(|ledger| ballast_engine::report::decision_report(&ledger, from, until))
+                .unwrap_or_else(|e| report_error(e));
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).unwrap_or_else(|e| report_error(e))
+            );
+        }
         Command::Rollup { db, account, days } => print_daily_report(db, account, days, true),
         Command::Preflight {
             live,

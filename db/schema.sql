@@ -1,3 +1,4 @@
+-- Base snapshot. The engine applies decision_evidence.sql after this script.
 -- Ballast audit & paper trading ledger (SQLite schema v8).
 -- The engine opens and migrates this database. Decimal amounts are TEXT so
 -- the log does not store binary floating point. Timestamps are UTC ISO-8601.

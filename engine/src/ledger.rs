@@ -24,7 +24,7 @@ use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 8;
+pub const CURRENT_SCHEMA_VERSION: u32 = 9;
 
 #[derive(Debug)]
 pub enum LedgerError {
@@ -164,6 +164,21 @@ impl PaperLedger {
             if version <= 7 {
                 migrate_v7_to_v8(&conn)?;
             }
+        }
+
+        if version < 9 {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(include_str!("../../db/decision_evidence.sql"))?;
+            // Some early ledgers contain only a subset of the audit tables.
+            for (table,column,sql) in [
+                ("risk_rejections","signal_id","CREATE INDEX IF NOT EXISTS idx_rejected_signal ON risk_rejections(signal_id,rejected_at_utc)"),
+                ("orders","signal_id","CREATE INDEX IF NOT EXISTS idx_order_signal ON orders(signal_id)"),
+                ("fills","order_id","CREATE INDEX IF NOT EXISTS idx_fill_order ON fills(order_id)"),
+            ] {
+                if column_exists(&tx,table,column)? {tx.execute_batch(sql)?;}
+            }
+            tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
+            tx.commit()?;
         }
 
         let ks_count: i64 =
@@ -1705,7 +1720,7 @@ fn migrate_v7_to_v8(conn: &Connection) -> Result<(), LedgerError> {
             )?;
         }
     }
-    tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
+    tx.pragma_update(None, "user_version", 8)?;
     tx.commit()?;
     Ok(())
 }

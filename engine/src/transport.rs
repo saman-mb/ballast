@@ -286,7 +286,30 @@ pub struct WsTransportConfig {
     pub max_session_duration: Option<Duration>,
 }
 
-async fn send_status(events_tx: &mpsc::Sender<MarketEvent>, status: FeedStatus, detail: String) {
+/// Stamp a market frame before parsing or waiting for space in the runtime queue.
+/// The existing transport entry point also serves consumers without timestamps.
+pub(crate) enum EventSink {
+    Plain(mpsc::Sender<MarketEvent>),
+    Timed(mpsc::Sender<(chrono::DateTime<chrono::Utc>, MarketEvent)>),
+}
+
+impl EventSink {
+    async fn send_at(
+        &self,
+        event: MarketEvent,
+        received: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), ()> {
+        match self {
+            Self::Plain(tx) => tx.send(event).await.map_err(|_| ()),
+            Self::Timed(tx) => tx.send((received, event)).await.map_err(|_| ()),
+        }
+    }
+    async fn send(&self, event: MarketEvent) -> Result<(), ()> {
+        self.send_at(event, chrono::Utc::now()).await
+    }
+}
+
+async fn send_status(events_tx: &EventSink, status: FeedStatus, detail: String) {
     let _ = events_tx
         .send(MarketEvent::Status {
             timestamp: chrono::Utc::now(),
@@ -302,6 +325,15 @@ pub async fn run_public_ws_loop(
     config: WsTransportConfig,
     adapter: Arc<dyn MarketDataAdapter>,
     events_tx: mpsc::Sender<MarketEvent>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    run_ws(config, adapter, EventSink::Plain(events_tx), shutdown_rx).await
+}
+
+pub(crate) async fn run_ws(
+    config: WsTransportConfig,
+    adapter: Arc<dyn MarketDataAdapter>,
+    events_tx: EventSink,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) {
     let mut attempt: u32 = 0;
@@ -428,6 +460,7 @@ pub async fn run_public_ws_loop(
                             msg = read.next() => {
                                 match msg {
                                     Some(Ok(Message::Text(text))) => {
+                                        let received = chrono::Utc::now();
                                         match adapter.parse_ws_message(&text) {
                                             Ok(events) => {
                                                 for ev in events {
@@ -459,7 +492,7 @@ pub async fn run_public_ws_loop(
                                                             attempt = 0;
                                                         }
                                                     }
-                                                    if events_tx.send(ev).await.is_err() {
+                                                    if events_tx.send_at(ev,received).await.is_err() {
                                                         return;
                                                     }
                                                 }

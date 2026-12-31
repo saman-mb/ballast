@@ -186,6 +186,30 @@ fn real_sigterm_subprocess_flushes_and_recovers_cleanly() {
 
 #[tokio::test]
 async fn daemon_trips_intraday_halt_on_intra_bar_tick_flattens_and_records_the_trip() {
+    run_intraday_fixture(None).await;
+}
+
+#[tokio::test]
+async fn journal_failure_suspends_new_entries() {
+    run_intraday_fixture(Some("entry")).await;
+}
+
+#[tokio::test]
+async fn silently_ignored_decision_suspends_new_entries() {
+    run_intraday_fixture(Some("ignored")).await;
+}
+
+#[tokio::test]
+async fn loss_of_the_decision_transaction_cannot_autocommit_orders() {
+    run_intraday_fixture(Some("rollback")).await;
+}
+
+#[tokio::test]
+async fn journal_failure_does_not_stop_position_protection() {
+    run_intraday_fixture(Some("holding")).await;
+}
+
+async fn run_intraday_fixture(fault: Option<&'static str>) {
     use ballast_engine::ledger::PaperLedger;
     use chrono::{Duration as ChronoDur, Utc};
     use futures_util::SinkExt;
@@ -196,6 +220,24 @@ async fn daemon_trips_intraday_halt_on_intra_bar_tick_flattens_and_records_the_t
     let db = dir.path().join("halt.sqlite");
     // A fresh ledger starts with the kill switch engaged; clear it for the soak.
     cli_clear(&db, "paper soak").unwrap();
+    if let Some(stage) = fault {
+        let c = rusqlite::Connection::open(&db).unwrap();
+        let trigger = match stage {
+            "ignored" => "RAISE(IGNORE)",
+            "rollback" => "RAISE(ROLLBACK, 'injected journal failure')",
+            _ => "RAISE(ABORT, 'injected journal failure')",
+        };
+        let condition = if stage != "holding" {
+            "NEW.outcome='entry'"
+        } else {
+            "EXISTS (SELECT 1 FROM fills)"
+        };
+        c.execute_batch(&format!(
+            "CREATE TRIGGER reject_journal BEFORE INSERT ON decision_evaluations
+            WHEN {condition} BEGIN SELECT {trigger}; END"
+        ))
+        .unwrap();
+    }
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ws_addr = listener.local_addr().unwrap();
@@ -279,8 +321,23 @@ async fn daemon_trips_intraday_halt_on_intra_bar_tick_flattens_and_records_the_t
         // Crash through the hard stop between candle closes. Each crash tick
         // is preceded by a book collapse so the protective market exit prints
         // at the crash price, not at a stale pre-crash level.
+
+        if fault == Some("holding") {
+            let last = base + ChronoDur::hours(21);
+            frames.push(serde_json::json!({
+                "event_type":"candle","symbol":"BTC/GBP","interval":"m5",
+                "open_time":last.to_rfc3339(),"close_time":(last+ChronoDur::minutes(5)).to_rfc3339(),
+                "open":"53000","high":"53040","low":"52960","close":"53000","volume":"1","closed":true
+            }).to_string());
+        }
         for k in 0..3i64 {
-            let ts = base + ChronoDur::hours(21) + ChronoDur::seconds(60 + k * 5);
+            let ts = base
+                + ChronoDur::hours(21)
+                + ChronoDur::seconds(if fault == Some("holding") {
+                    360 + k * 5
+                } else {
+                    60 + k * 5
+                });
             frames.push(
                 serde_json::json!({
                     "event_type": "book_snapshot",
@@ -330,12 +387,57 @@ async fn daemon_trips_intraday_halt_on_intra_bar_tick_flattens_and_records_the_t
 
     tokio::time::sleep(Duration::from_secs(3)).await;
     let _ = tx.send(true);
-    daemon.await.unwrap().unwrap();
+    let result = daemon.await.unwrap();
+    if fault == Some("rollback") {
+        feed.abort();
+        let c = rusqlite::Connection::open(&db).unwrap();
+        for table in ["orders", "fills", "signals"] {
+            assert_eq!(
+                c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0,
+                "{table}"
+            );
+        }
+        assert!(result.unwrap_err().contains("lost paper transaction"));
+        return;
+    }
+    result.unwrap();
     let _ = feed.await;
 
     // The kill switch tripped intra-bar and the trip is persisted.
     let ledger = PaperLedger::open(&db).unwrap();
     let rec = ledger.recover().unwrap();
+
+    if let Some(stage) = fault {
+        let c = rusqlite::Connection::open(&db).unwrap();
+        let count = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(
+            count("SELECT count(*) FROM decision_sessions WHERE journal_fault=1"),
+            1
+        );
+        if stage != "holding" {
+            assert_eq!(count("SELECT count(*) FROM orders"), 0);
+        } else {
+            assert!(
+                count(
+                    "SELECT count(*) FROM fills f JOIN orders o USING(order_id) WHERE side='buy'"
+                ) > 0
+            );
+            assert!(
+                count(
+                    "SELECT count(*) FROM fills f JOIN orders o USING(order_id) WHERE side='sell'"
+                ) > 0
+            );
+            assert!(rec
+                .positions
+                .iter()
+                .all(|(_, _, qty)| *qty == Decimal::ZERO));
+        }
+        assert!(rec.open_order_ids.is_empty());
+        return;
+    }
     assert!(rec.kill_switch.is_engaged());
     assert!(rec.open_order_ids.is_empty(), "no order may remain open");
     let pos_a = rec
@@ -354,6 +456,40 @@ async fn daemon_trips_intraday_halt_on_intra_bar_tick_flattens_and_records_the_t
     assert_eq!(cash_b, Decimal::new(1000, 0));
 
     let conn = rusqlite::Connection::open(&db).unwrap();
+    let encoded: String = conn
+        .query_row("SELECT manifest FROM decision_sessions", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let manifest: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(manifest["profit_lock_mode"], "fixed_target");
+    for key in [
+        "risk_sha256",
+        "allowlist_sha256",
+        "fees_sha256",
+        "agent_sha256",
+        "controls_sha256",
+    ] {
+        assert_eq!(manifest[key].as_str().map(str::len), Some(64), "{key}");
+    }
+    // The entry and subsequent protection must be traceable without counting shadow accounts.
+    let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(
+        count("SELECT count(*) FROM decision_sessions WHERE stopped_at_utc IS NOT NULL"),
+        1
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM decision_evaluations WHERE outcome='entry'"),
+        1
+    );
+    assert_eq!(count("SELECT count(DISTINCT e.signal_id) FROM decision_evaluations e JOIN orders o USING(signal_id) JOIN fills f USING(order_id) WHERE e.outcome='entry'"),1);
+    assert!(count("SELECT count(*) FROM decision_evaluations WHERE outcome='warming_up' AND account_id='strategy_a'") > 0);
+    assert_eq!(count("SELECT count(*) FROM decision_evaluations WHERE account_id NOT IN ('strategy_a','strategy_b')"),0);
+    assert_eq!(
+        count("SELECT count(*) FROM decision_evaluations"),
+        2 * count("SELECT count(*) FROM decision_closes WHERE disposition='evaluated'")
+    );
+
     let (engaged, reason): (i32, String) = conn
         .query_row(
             "SELECT engaged, reason FROM kill_switch_events ORDER BY rowid DESC LIMIT 1",

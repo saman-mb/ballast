@@ -626,7 +626,7 @@ fn v5_database_migrates_to_current_and_future_version_is_refused() {
         .unwrap();
     }
     let ledger = PaperLedger::open(&v5).unwrap();
-    assert_eq!(ledger.schema_version().unwrap(), 8);
+    assert_eq!(ledger.schema_version().unwrap(), 9);
     assert!(ledger
         .load_drift_samples("kraken", None)
         .unwrap()

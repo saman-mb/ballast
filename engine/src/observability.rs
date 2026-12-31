@@ -116,6 +116,9 @@ pub struct TelemetrySnapshot {
 /// Snapshot of daemon runtime state served by `/health`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HealthSnapshot {
+    pub session_id: Option<String>,
+    pub journal_fault: bool,
+    pub decision_intervals: Vec<DecisionInterval>,
     pub kill_switch_engaged: bool,
     pub kill_switch_reason: String,
     pub feed_status: Option<FeedStatus>,
@@ -124,6 +127,19 @@ pub struct HealthSnapshot {
     pub regimes: BTreeMap<String, Regime>,
     pub feed_latency_ms: Option<u64>,
     pub telemetry: Option<TelemetrySnapshot>,
+}
+
+/// Interval-specific history and decisions. Quote health is independent.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct DecisionInterval {
+    pub symbol: String,
+    pub interval_seconds: i64,
+    pub history_bars: usize,
+    pub history_close_utc: Option<chrono::DateTime<chrono::Utc>>,
+    pub evaluated_close_utc: Option<chrono::DateTime<chrono::Utc>>,
+    pub state: &'static str,
+    pub regime: Option<Regime>,
+    pub last_outcome: Option<String>,
 }
 
 type CandleCache = Arc<AsyncRwLock<HashMap<(String, String), (Instant, Vec<TelemetryCandle>)>>>;
@@ -140,6 +156,19 @@ impl HealthState {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn set_session(&self, id: &str, journal_fault: bool) {
+        let mut st = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        st.session_id = Some(id.to_owned());
+        st.journal_fault = journal_fault;
+    }
+
+    pub(crate) fn set_decision_intervals(&self, intervals: Vec<DecisionInterval>) {
+        self.inner
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .decision_intervals = intervals;
     }
 
     pub fn set_kill_switch(&self, engaged: bool, reason: impl Into<String>) {
@@ -259,6 +288,19 @@ impl HealthState {
                 serde_json::json!({"status": "ok", "mode": "paper"})
             }
         };
+        if let Some(id) = s.session_id {
+            body["decision_intervals"] = serde_json::json!(s.decision_intervals);
+            body["session_id"] = serde_json::json!(id);
+            body["kill_switch_engaged"] = serde_json::json!(s.kill_switch_engaged);
+            body["journal_fault"] = serde_json::json!(s.journal_fault);
+            body["feed_stale"] =
+                serde_json::json!(s.feed_status.map(|status| status != FeedStatus::Connected));
+            if s.journal_fault && !s.kill_switch_engaged {
+                body["status"] = serde_json::json!("stale");
+                body["reason"] =
+                    serde_json::json!("decision journal unavailable, entries suspended");
+            }
+        }
         body["open_positions"] = serde_json::json!(s.open_positions);
         body["regimes"] = serde_json::json!(s.regimes);
         body["feed_latency_ms"] = serde_json::json!(s.feed_latency_ms);

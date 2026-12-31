@@ -27,7 +27,7 @@ pub(super) fn missed(market: &Market, symbol: &Symbol, now: UtcTimestamp, max_ag
         .is_some_and(|next| expired(next, now, max_age))
 }
 
-type Batch = Vec<(Symbol, Vec<ClosedCandle>)>;
+type Batch = Vec<(Symbol, Vec<ClosedCandle>, UtcTimestamp)>;
 
 pub(super) async fn fetch(symbols: Vec<Symbol>) -> Batch {
     let mut batch = Vec::new();
@@ -38,7 +38,7 @@ pub(super) async fn fetch(symbols: Vec<Symbol>) -> Batch {
     let adapter = crate::adapter::kraken::KrakenAdapter::default();
     for symbol in symbols {
         match adapter.fetch_ohlc_backfill(&http, &symbol, H1, 60).await {
-            Ok(rows) => batch.push((symbol, rows)),
+            Ok(rows) => batch.push((symbol, rows, Utc::now())),
             Err(err) => tracing::warn!(%symbol, error = %err, "Kraken hourly recovery failed"),
         }
     }
@@ -52,7 +52,8 @@ pub(super) fn apply(
     now: UtcTimestamp,
     max_age: i64,
     strategies: &mut [&mut (dyn Strategy + 'static)],
-) {
+) -> Vec<ClosedCandle> {
+    let mut restored = Vec::new();
     // The adapter returns ordered, committed rows. Recheck against the current
     // cursor here because a live rollup may have won the race with REST.
     for row in rows {
@@ -63,8 +64,10 @@ pub(super) fn apply(
             for strategy in &mut *strategies {
                 strategy.warmup_candle(&row);
             }
+            restored.push(row);
         }
     }
+    restored
 }
 
 #[cfg(test)]
@@ -163,7 +166,8 @@ mod tests {
             .parse_ohlc_rest_json(&sym, H1, raw, 60)
             .unwrap();
         assert_eq!(rows, [hour(0), hour(1)]);
-        apply(&mut market, &sym, rows, now, 30, &mut [&mut probe]);
+        let restored = apply(&mut market, &sym, rows, now, 30, &mut [&mut probe]);
+        assert_eq!(restored, vec![hour(1)]);
         assert_eq!(market.history[&key], [hour(0), hour(1)]);
         assert_eq!(market.bars[&key].len(), 2);
         assert_eq!(probe.0, [hour(1)]);

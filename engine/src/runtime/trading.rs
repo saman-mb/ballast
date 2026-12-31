@@ -18,6 +18,7 @@ pub(super) struct Pending {
 }
 
 pub(super) struct Execution<'a> {
+    pub journal: Option<&'a evidence::Session>,
     pub trace_id: &'a str,
     pub l: &'a PaperLedger,
     pub m: &'a Market,
@@ -29,6 +30,9 @@ pub(super) struct Execution<'a> {
 }
 
 impl Execution<'_> {
+    fn entries_suspended(&self) -> bool {
+        self.journal.is_some_and(evidence::Session::failed)
+    }
     fn order(
         &mut self,
         slot: &mut Slot,
@@ -37,6 +41,18 @@ impl Execution<'_> {
         gross: Decimal,
         feature: Option<&EntryFeatureRecord>,
     ) -> Result<bool, String> {
+        if intent.kind == IntentKind::EnterLong && self.entries_suspended() {
+            slot.strategy.on_reject(&intent.symbol, intent.kind);
+            self.l
+                .record_intent_rejection(
+                    slot.id,
+                    intent,
+                    "journal_fault",
+                    "decision journal unavailable",
+                )
+                .map_err(db)?;
+            return Ok(false);
+        }
         let ks = if self.kill.is_engaged() {
             self.kill
         } else {
@@ -168,8 +184,20 @@ impl Execution<'_> {
                 }
                 let candidate = slot
                     .strategy
-                    .on_closed_candle(candle, bar.regime, pos, equity);
-                if let Some(mut intent) = candidate {
+                    .evaluate_close(candle, bar.regime, pos, equity);
+                if pair.name == "control" {
+                    if let Some(journal) = self.journal {
+                        journal.record(
+                            self.l,
+                            evidence::Evaluation::control(
+                                slot,
+                                &candidate,
+                                self.fees.round_trip_cost_bps(),
+                            ),
+                        )?;
+                    }
+                }
+                if let Ok(mut intent) = candidate {
                     // Creation and risk use receipt time. Evidence keeps the original bar close.
                     intent.candle_close_utc = decision_time;
                     if intent.kind != IntentKind::EnterLong {
@@ -239,7 +267,7 @@ impl Execution<'_> {
                             let feature = self.feature(snapshot.clone(), None, &intent)?;
                             let accepted =
                                 self.order(slot, &intent, candle.close, gross, Some(&feature))?;
-                            if pair.name == "control" {
+                            if pair.name == "control" && !self.entries_suspended() {
                                 if let Some(queue) = spool {
                                     if let Err(err) = queue.enqueue(&SignalDocumentV1::from_intent(
                                         &intent,

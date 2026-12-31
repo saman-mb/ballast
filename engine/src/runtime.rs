@@ -2,6 +2,7 @@
 
 mod accounts;
 mod desktop;
+mod evidence;
 mod trading;
 
 // Keep historical backfill separate from the live candle decision path.
@@ -17,8 +18,9 @@ use crate::agent_client::{
 use crate::audit::{AuditEvent, MemoryAuditLog};
 use crate::broker::Broker;
 use crate::config::{
-    enforce_scaffold_mode, load_agent_config_yaml, load_allowlist_yaml, load_fees_yaml,
-    load_gbp_fx_yaml, load_risk_limits_yaml, AgentConfig, AgentMode, ConfigError, TradingMode,
+    enforce_scaffold_mode, load_agent_config_yaml_with_digest, load_allowlist_yaml_with_digest,
+    load_fees_yaml_with_digest, load_gbp_fx_yaml_with_digest, load_risk_limits_yaml_with_digest,
+    AgentConfig, AgentMode, ConfigError, TradingMode,
 };
 use crate::dataset::PersistedFeatureSnapshotV1;
 use crate::domain::{CandleInterval, FeedStatus, MarketEvent, Symbol};
@@ -47,7 +49,7 @@ use crate::strategy::{
     route_intent_to_paper_broker, strategy_configured_event, ClosedCandle, Intent, IntentKind,
     Strategy,
 };
-use crate::transport::{run_public_ws_loop, BackoffPolicy, BookResync, WsTransportConfig};
+use crate::transport::{run_ws, BackoffPolicy, BookResync, EventSink, WsTransportConfig};
 use accounts::*;
 use chrono::Utc;
 use rust_decimal::prelude::ToPrimitive;
@@ -1011,8 +1013,8 @@ async fn run_daemon(
     init_json_tracing();
     let _db_lease = LedgerLease::try_acquire(&cfg.db_path).map_err(|e| e.to_string())?;
 
-    let (limits, allowlist_rel) =
-        load_risk_limits_yaml(&cfg.risk_config_path).map_err(|e| e.to_string())?;
+    let ((limits, allowlist_rel), risk_digest) =
+        load_risk_limits_yaml_with_digest(&cfg.risk_config_path).map_err(|e| e.to_string())?;
     let allowlist_path = if Path::new(&allowlist_rel).exists() {
         PathBuf::from(&allowlist_rel)
     } else {
@@ -1024,7 +1026,8 @@ async fn run_daemon(
                 |root| root.join(&allowlist_rel),
             )
     };
-    let allowlist = load_allowlist_yaml(&allowlist_path).map_err(|e| e.to_string())?;
+    let (allowlist, allowlist_digest) =
+        load_allowlist_yaml_with_digest(&allowlist_path).map_err(|e| e.to_string())?;
     if cfg.venue != "binance" {
         for sym in &cfg.symbols {
             if !allowlist.contains(sym.as_str()) {
@@ -1032,19 +1035,24 @@ async fn run_daemon(
             }
         }
     }
-    let fees_map = load_fees_yaml(&cfg.fees_config_path).map_err(|e| e.to_string())?;
+    let (fees_map, fees_digest) =
+        load_fees_yaml_with_digest(&cfg.fees_config_path).map_err(|e| e.to_string())?;
     let fee_schedule = fees_map.get(&cfg.venue).cloned().unwrap_or_default();
-    let agent_cfg: AgentConfig = if cfg.agent_config_path.exists() {
-        load_agent_config_yaml(&cfg.agent_config_path).map_err(|e| e.to_string())?
+    let (agent_cfg, agent_digest) = if cfg.agent_config_path.exists() {
+        let (value, digest) = load_agent_config_yaml_with_digest(&cfg.agent_config_path)
+            .map_err(|e| e.to_string())?;
+        (value, Some(digest))
     } else {
-        AgentConfig::default()
+        (AgentConfig::default(), None)
     };
 
     // Only sterling has an implicit rate.
-    let fx = if cfg.fx_config_path.exists() {
-        load_gbp_fx_yaml(&cfg.fx_config_path).map_err(|e| e.to_string())?
+    let (fx, fx_digest) = if cfg.fx_config_path.exists() {
+        let (value, digest) =
+            load_gbp_fx_yaml_with_digest(&cfg.fx_config_path).map_err(|e| e.to_string())?;
+        (value, Some(digest))
     } else {
-        GbpFxRates::new()
+        (GbpFxRates::new(), None)
     };
 
     for sym in &cfg.symbols {
@@ -1116,7 +1124,7 @@ async fn run_daemon(
         .clone()
         .unwrap_or_else(|| adapter.ws_url().to_owned());
 
-    let (ev_tx, mut ev_rx) = mpsc::channel::<MarketEvent>(256);
+    let (ev_tx, mut ev_rx) = mpsc::channel(256);
     let ws_cfg = WsTransportConfig {
         url: ws_url,
         subscribe_frames,
@@ -1174,7 +1182,7 @@ async fn run_daemon(
             let ev_tx = ev_tx.clone();
             let srx = ws_shutdown_rx.clone();
             async move {
-                run_public_ws_loop(ws_cfg, adapter, ev_tx, srx).await;
+                run_ws(ws_cfg, adapter, EventSink::Timed(ev_tx), srx).await;
                 Ok(())
             }
         },
@@ -1284,6 +1292,20 @@ async fn run_daemon(
         && cfg.intervals.contains(&CandleInterval::H1);
     let max_age = controls.stale_feed_halt_seconds;
     let recover_hours = hourly::enabled(&cfg);
+    let evidence = evidence::Session::start(
+        &ledger,
+        &cfg,
+        &pairs,
+        Utc::now(),
+        &health,
+        evidence::FileDigests {
+            risk: risk_digest,
+            fees: fees_digest,
+            allowlist: allowlist_digest,
+            agent: agent_digest,
+            fx: fx_digest,
+        },
+    );
     let mut recovery = tokio::task::JoinSet::new();
     let mut next_recovery = Instant::now() + hourly::POLL;
 
@@ -1325,6 +1347,7 @@ async fn run_daemon(
     };
     health.set_telemetry(snapshot(&pairs, &market, &agent_brain));
     loop {
+        let mut received_at = None;
         let mut incoming = None;
         let mut timer = false;
         tokio::select! {
@@ -1336,8 +1359,12 @@ async fn run_daemon(
                         let mut strategies: Vec<&mut (dyn Strategy + 'static)> = pairs.iter_mut()
                             .flat_map(|pair| &mut pair.slots)
                             .map(|slot| slot.strategy.as_mut()).collect();
-                        for (symbol, rows) in batch {
-                            hourly::apply(&mut market, &symbol, rows, Utc::now(), max_age, &mut strategies);
+                        for (symbol, rows,received) in batch {
+                            let tx=ledger.transaction().map_err(db)?;
+                            for candle in hourly::apply(&mut market,&symbol,rows,Utc::now(),max_age,&mut strategies) {
+                                evidence.in_transaction(&ledger, evidence.missed(&ledger,&candle,received,Utc::now(),"recovered"))?;
+                            }
+                            tx.commit().map_err(db)?;
                         }
                     }
                     Err(err) => tracing::warn!(error = %err, "Kraken hourly recovery task failed"),
@@ -1352,21 +1379,34 @@ async fn run_daemon(
             Some(result)=jobs.join_next(), if !jobs.is_empty()=>{
                 let job=result.map_err(db)?;
                 let tx=ledger.transaction().map_err(db)?;
-                Execution{trace_id:&uuid::Uuid::new_v4().to_string(),l:&ledger,m:&market,fx:&fx,fees:&fee_schedule,allowlist:&allowlist,kill:&kill,audit:&mut audit}
+                Execution{journal:Some(&evidence),trace_id:&uuid::Uuid::new_v4().to_string(),l:&ledger,m:&market,fx:&fx,fees:&fee_schedule,allowlist:&allowlist,kill:&kill,audit:&mut audit}
                     .resolve(&mut pairs[1],job,&agent_cfg,api_cost_price_gbp,day,if live_clock{Utc::now()}else{at})?;
                 tx.commit().map_err(db)?;
                 continue;
             }
             _=clock.tick()=>{timer=true;}
             event=ev_rx.recv()=>{
-                let Some(ev)=event else {break;};
+                let Some((arrived,ev))=event else {break;};
+                received_at=Some(arrived);
                 let Some(ts)=event_timestamp(&ev) else {continue;};
+                if let Some(c)=crate::strategy::CandleAggregator::accept(&ev){
+                    if !evidence.screen(&ledger,&market,&c,live_clock.then_some(arrived)){continue;}
+                }
                 // Always apply validated depth and connectivity changes, including
                 // stragglers around midnight. Only eligible economic events may trade.
                 if live_clock && !matches!(ev,MarketEvent::BookDelta{..}|MarketEvent::BookSnapshot{..}|MarketEvent::Status{..}){
                     let receipt=Utc::now();
                     if ts.date_naive()!=receipt.date_naive() || ts>receipt+chrono::Duration::seconds(5)
-                        || receipt-ts>chrono::Duration::seconds(max_age) {continue;}
+                        || receipt-ts>chrono::Duration::seconds(max_age) {
+                        if let Some(c)=crate::strategy::CandleAggregator::accept(&ev) {
+                            // Never let a future timestamp reserve a legitimate later close.
+                            if ts<=receipt {
+                                let why=if ts.date_naive()!=receipt.date_naive() {"previous_day"}else{"late"};
+                                evidence.checked(&ledger, evidence.missed(&ledger,&c,arrived,receipt,why));
+                            } else {evidence.invalid_frame(&ledger);}
+                        }
+                        continue;
+                    }
                 }
                 if matches!(ev,MarketEvent::Heartbeat{..}){continue;}
                 incoming=Some(ev);
@@ -1577,7 +1617,8 @@ async fn run_daemon(
                     if let Some(ts) = expiry_at {
                         slot.broker.expire_entries(ts);
                     }
-                    if kill.is_engaged()
+                    if evidence.failed()
+                        || kill.is_engaged()
                         || slot.local.is_engaged()
                         || slot.risk.profit_locked
                         || !pair.enabled
@@ -1656,6 +1697,7 @@ async fn run_daemon(
                             slot.cancel_entries(&ledger)?;
                         }
                         Execution {
+                            journal: Some(&evidence),
                             trace_id: &uuid::Uuid::new_v4().to_string(),
                             l: &ledger,
                             m: &market,
@@ -1682,6 +1724,7 @@ async fn run_daemon(
                 );
             }
             let mut execution = Execution {
+                journal: Some(&evidence),
                 trace_id: &uuid::Uuid::new_v4().to_string(),
                 l: &ledger,
                 m: &market,
@@ -1692,14 +1735,62 @@ async fn run_daemon(
                 audit: &mut audit,
             };
             for bar in &bars {
+                let decision_time = if live_clock { Utc::now() } else { at };
+                let arrival = if live_clock {
+                    received_at.unwrap_or(now)
+                } else {
+                    at
+                };
+                if live_clock
+                    && (bar.candle.close_time.date_naive() != decision_time.date_naive()
+                        || decision_time - bar.candle.close_time
+                            > chrono::Duration::seconds(max_age))
+                {
+                    evidence.in_transaction(
+                        &ledger,
+                        evidence.missed(&ledger, &bar.candle, arrival, decision_time, "late"),
+                    )?;
+                    for slot in pairs.iter_mut().flat_map(|p| &mut p.slots) {
+                        if bar.gap {
+                            slot.strategy
+                                .reset_history(&bar.candle.symbol, bar.candle.interval);
+                        }
+                        slot.strategy.warmup_candle(&bar.candle);
+                    }
+                    continue;
+                }
+                if matches!(
+                    evidence.in_transaction(
+                        &ledger,
+                        evidence.admit(&ledger, bar, &market, arrival, decision_time, max_age)
+                    )?,
+                    Some(None)
+                ) {
+                    // A fresh Market can accept an already owned close after a restart.
+                    // Keep strategy and router history aligned, never place a second order.
+                    for slot in pairs.iter_mut().flat_map(|p| &mut p.slots) {
+                        if bar.gap {
+                            slot.strategy
+                                .reset_history(&bar.candle.symbol, bar.candle.interval);
+                        }
+                        slot.strategy.warmup_candle(&bar.candle);
+                    }
+                    continue;
+                }
                 execution.bar(
-                    if live_clock { now } else { at },
+                    decision_time,
                     &mut pairs,
                     bar,
                     spool_queue.as_ref(),
                     meta_client.as_ref(),
                     &mut jobs,
                 )?;
+                evidence.remember(&ledger, bar)?;
+                if evidence.failed() {
+                    for slot in pairs.iter_mut().flat_map(|p| &mut p.slots) {
+                        slot.cancel_entries(&ledger)?;
+                    }
+                }
                 closed = true;
             }
             for slot in pairs.iter_mut().flat_map(|p| &mut p.slots) {
@@ -1736,6 +1827,12 @@ async fn run_daemon(
                     .filter_map(|s| market.regime(s).map(|r| (s.to_string(), r)))
                     .collect(),
             );
+            evidence.publish(
+                &cfg,
+                &market,
+                if live_clock { Utc::now() } else { at },
+                max_age,
+            );
             health.set_telemetry(snapshot(&pairs, &market, &agent_brain));
             last_telemetry = Instant::now();
         }
@@ -1754,6 +1851,7 @@ async fn run_daemon(
     }
     save_marks(&ledger, &market)?;
     flush!(cfg.report_dir.as_deref());
+    evidence.checked(&ledger, evidence.finish(&ledger, Utc::now()));
     ws_handle.abort();
     let _ = ws_handle.await;
     Ok(())

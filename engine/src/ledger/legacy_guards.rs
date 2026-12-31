@@ -227,7 +227,7 @@ fn assert_application_readback(ledger: &PaperLedger) {
 
 fn check_history(version: u32) {
     let ledger = PaperLedger::init_conn(fixture(version)).unwrap();
-    assert_eq!(ledger.schema_version().unwrap(), 8);
+    assert_eq!(ledger.schema_version().unwrap(), 9);
     for (table, column) in V8_COLUMNS {
         assert!(
             column_exists(&ledger.conn, table, column).unwrap(),

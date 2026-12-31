@@ -8,7 +8,9 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+mod decisions;
 mod score;
+pub use decisions::{decision_report, DecisionReport};
 mod weekly;
 pub use score::{weekly_score, WeeklyScore};
 pub use weekly::{weekly_report, WeeklyReport};
