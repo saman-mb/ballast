@@ -28,21 +28,58 @@ pub(super) struct Coverage {
 }
 
 impl Coverage {
-    fn accrue(&mut self, start: UtcTimestamp, end: UtcTimestamp, enabled: bool, stale: bool) {
-        if !enabled || end <= start {
-            return;
+    /// Measure the interval before applying an incoming quote. A resumed
+    /// process cannot establish continuity by splitting a long gap at midnight.
+    pub(super) fn sample(
+        start: UtcTimestamp,
+        end: UtcTimestamp,
+        rollover: bool,
+        cfg: &DaemonConfig,
+        market: &Market,
+        max_age: i64,
+    ) -> (Self, Self) {
+        let live_clock = cfg.ws_url_override.is_none();
+        let limit = chrono::Duration::seconds(max_age);
+        if end <= start || end - start > limit || (rollover && !live_clock) {
+            return Default::default();
         }
-        self.active += end - start;
-        if stale {
-            self.stale += end - start;
+        let mut fresh_until = if market.disconnected { start } else { end };
+        if live_clock {
+            for symbol in &cfg.symbols {
+                let Some(quote) = market.quote_time(symbol).filter(|&ts| ts <= start) else {
+                    fresh_until = start;
+                    break;
+                };
+                fresh_until = fresh_until.min(quote + limit);
+            }
+        }
+        let span = |from: UtcTimestamp, to: UtcTimestamp| Self {
+            active: to - from,
+            stale: to - fresh_until.clamp(from, to),
+        };
+        let split = if rollover {
+            end.date_naive()
+                .and_time(chrono::NaiveTime::MIN)
+                .and_utc()
+                .max(start)
+        } else {
+            start
+        };
+        (span(start, split), span(split, end))
+    }
+
+    fn accrue(&mut self, delta: Self, enabled: bool) {
+        if enabled {
+            self.active += delta.active;
+            self.stale += delta.stale;
         }
     }
 }
 
-pub(super) fn accrue(pairs: &mut [Pair], start: UtcTimestamp, end: UtcTimestamp, stale: bool) {
+pub(super) fn accrue(pairs: &mut [Pair], delta: Coverage) {
     for pair in pairs {
         for slot in &mut pair.slots {
-            slot.coverage.accrue(start, end, pair.enabled, stale);
+            slot.coverage.accrue(delta, pair.enabled);
         }
     }
 }
@@ -500,21 +537,91 @@ pub(super) fn recover_pairs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Duration;
+
+    fn quoted_at(cfg: &DaemonConfig, timestamp: UtcTimestamp) -> Market {
+        let mut market = Market::default();
+        market
+            .observe(
+                &MarketEvent::Tick {
+                    symbol: cfg.symbols[0].clone(),
+                    timestamp,
+                    bid: 99.into(),
+                    ask: 101.into(),
+                    last: 100.into(),
+                },
+                false,
+            )
+            .unwrap();
+        market
+    }
+
+    #[test]
+    fn suspension_cannot_turn_an_observed_prefix_into_a_complete_day() {
+        let midnight = "2026-12-15T00:00:00Z".parse::<UtcTimestamp>().unwrap();
+        let max_age = DailyControlsConfig::default().stale_feed_halt_seconds;
+        let gap = Duration::seconds(max_age);
+        let cfg = DaemonConfig::default();
+        // The two pieces each fit within the bound. The unsplit interval does not.
+        let last = midnight - gap + Duration::seconds(1);
+        let market = quoted_at(&cfg, last);
+        for resume in [
+            midnight + Duration::seconds(2),
+            midnight + Duration::days(2),
+        ] {
+            let observed = last - (midnight - Duration::days(1));
+            let mut stats = Coverage {
+                active: observed,
+                ..Default::default()
+            };
+            let (prior, current) = Coverage::sample(last, resume, true, &cfg, &market, max_age);
+            stats.accrue(prior, true);
+            assert_eq!(stats.active, observed);
+            assert_eq!(current.active, Duration::zero());
+        }
+    }
+
+    #[test]
+    fn continuity_uses_the_quote_freshness_boundary_without_rounding() {
+        let start = "2026-12-15T01:00:00Z".parse::<UtcTimestamp>().unwrap();
+        let max_age = DailyControlsConfig::default().stale_feed_halt_seconds;
+        let cfg = DaemonConfig::default();
+        let market = quoted_at(&cfg, start);
+        let sample = |end| Coverage::sample(start, end, false, &cfg, &market, max_age).1;
+        let limit = Duration::seconds(max_age);
+        assert_eq!(sample(start + limit).active, limit);
+        assert_eq!(sample(start + limit).stale, Duration::zero());
+        assert_eq!(
+            sample(start + limit + Duration::nanoseconds(1)).active,
+            Duration::zero()
+        );
+        assert_eq!(
+            sample(start - Duration::nanoseconds(1)).active,
+            Duration::zero()
+        );
+    }
+
     #[test]
     fn midnight_preserves_fractional_seconds_and_disabled_time_is_excluded() {
         let midnight = "2026-12-15T00:00:00Z".parse::<UtcTimestamp>().unwrap();
-        let end = midnight + chrono::Duration::days(1);
-        let mut stats = Coverage::default();
-        let first = midnight + chrono::Duration::milliseconds(800);
-        stats.accrue(midnight, first, true, true);
-        stats.accrue(first, end, true, false);
-        assert_eq!(stats.active.num_seconds(), 86400);
-        let late = end - chrono::Duration::seconds(60);
+        let max_age = DailyControlsConfig::default().stale_feed_halt_seconds;
+        let cfg = DaemonConfig::default();
+        let market = quoted_at(&cfg, midnight - Duration::seconds(max_age));
+        let last = midnight - Duration::milliseconds(800);
+        let now = midnight + Duration::milliseconds(200);
+        let (prior, current) = Coverage::sample(last, now, true, &cfg, &market, max_age);
+        let mut stats = Coverage {
+            active: Duration::days(1) - Duration::milliseconds(800),
+            ..Default::default()
+        };
+        stats.accrue(prior, true);
+        assert_eq!(stats.active, Duration::days(1));
+        assert_eq!(stats.stale, Duration::zero());
         let mut shadow = Coverage::default();
-        shadow.accrue(midnight, late, false, false);
-        shadow.accrue(late, end, true, true);
-        assert_eq!(shadow.active.num_seconds(), 60);
-        assert_eq!(shadow.stale.num_seconds(), 60);
+        shadow.accrue(prior, false);
+        shadow.accrue(current, true);
+        assert_eq!(shadow.active, Duration::milliseconds(200));
+        assert_eq!(shadow.stale, Duration::milliseconds(200));
     }
 
     #[test]
@@ -646,6 +753,34 @@ mod b05_recovery {
             Decimal::from(1000),
             meta,
         )
+    }
+
+    #[test]
+    fn brief_stale_time_survives_flush_and_restart_without_counting_twice() {
+        let now = Utc::now();
+        let ledger = fixture(now, false);
+        let (mut pairs, _) = restart(&ledger, true).unwrap();
+        pairs[0].slots[0].coverage = Coverage {
+            active: chrono::Duration::seconds(42),
+            stale: chrono::Duration::milliseconds(1),
+        };
+        for elapsed in [42, 43] {
+            flush_day_stats(
+                &ledger,
+                None,
+                &[&pairs[0].slots[0]],
+                &HashMap::new(),
+                &GbpFxRates::default(),
+                now.date_naive(),
+                Decimal::from(1000),
+            )
+            .unwrap();
+            (pairs, _) = restart(&ledger, true).unwrap();
+            let saved = &mut pairs[0].slots[0].coverage;
+            assert_eq!(saved.active, chrono::Duration::seconds(elapsed));
+            assert_eq!(saved.stale, chrono::Duration::seconds(1));
+            saved.active += chrono::Duration::seconds(1);
+        }
     }
 
     fn flags(states: Vec<(Symbol, SymbolTradeState)>) -> (bool, bool) {

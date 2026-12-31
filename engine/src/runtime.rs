@@ -483,7 +483,9 @@ fn flush_day_stats(
             slot.strategy.as_ref(),
         );
         let uptime_seconds = slot.coverage.active.num_seconds() as u64;
-        let stale_feed_seconds = slot.coverage.stale.num_seconds() as u64;
+        // Whole observed seconds only, but any stale fraction disqualifies a full day.
+        let stale = slot.coverage.stale;
+        let stale_feed_seconds = stale.num_seconds() as u64 + u64::from(stale.subsec_nanos() != 0);
         let eq = brk.quote_cash() + open_exposure_gbp(brk, last_prices, fx);
         l.record_equity_snapshot_at(acct, eq, &marked_at)
             .map_err(|e| e.to_string())?;
@@ -1277,7 +1279,6 @@ async fn run_daemon(
     let mut day = today;
     let started = Instant::now();
     let mut checkpoint_at = Utc::now();
-    let mut feed_stale = cfg.ws_url_override.is_none();
     let mut last_stats = started;
     let mut last_telemetry = started;
     let mut decision = crate::agent_brain::AgentDecisionRecord::default();
@@ -1419,16 +1420,11 @@ async fn run_daemon(
         } else {
             expiry_at.map_or(day, |ts| ts.date_naive())
         };
-        // Split a running session at actual UTC midnight, preserving fractional seconds.
-        // Time away from the process, or with a cohort disabled, contributes no coverage.
+        let (prior, current) =
+            Coverage::sample(checkpoint_at, now, date > day, &cfg, &market, max_age);
+        checkpoint_at = checkpoint_at.max(now);
         if date > day {
-            let midnight = date.and_time(chrono::NaiveTime::MIN).and_utc();
-            if live_clock && date.signed_duration_since(day).num_days() == 1 {
-                accrue(&mut pairs, checkpoint_at, midnight, feed_stale);
-                checkpoint_at = midnight;
-            } else {
-                checkpoint_at = now;
-            }
+            accrue(&mut pairs, prior);
             flush!(cfg.report_dir.as_deref());
             day = date;
             for slot in pairs.iter_mut().flat_map(|p| &mut p.slots) {
@@ -1439,10 +1435,7 @@ async fn run_daemon(
                 slot.risk.on_utc_date(day, slot.equity(&market, &fx));
             }
         }
-        if now > checkpoint_at {
-            accrue(&mut pairs, checkpoint_at, now, feed_stale);
-            checkpoint_at = now;
-        }
+        accrue(&mut pairs, current);
 
         let prior_kill = kill.is_engaged();
         if timer || !kill.is_engaged() {
@@ -1470,7 +1463,6 @@ async fn run_daemon(
                         .symbols
                         .iter()
                         .any(|sym| !market.fresh(sym, now, max_age)));
-            feed_stale = stale_now;
             if live_clock && started.elapsed().as_secs() >= max_age as u64 {
                 health.set_feed_status(if stale_now {
                     FeedStatus::Stale
