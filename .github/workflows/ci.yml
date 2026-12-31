@@ -66,6 +66,7 @@ jobs:
           python tests/check_schemas.py
           python -m unittest discover -s research/context
           python -m unittest discover -s research/history
+          python -m unittest discover -s research -p test_entry_audit.py
 
       - name: Install gitleaks
         run: |
