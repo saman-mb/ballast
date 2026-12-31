@@ -529,3 +529,62 @@ fn kraken_rejects_ambiguous_aggressors_and_skips_historical_trades() {
         .unwrap()
         .is_empty());
 }
+
+#[test]
+fn independent_hour_survives_a_missing_five_minute_close() {
+    use ballast_engine::{
+        strategy::H1Rollup,
+        CandleInterval::{H1, M5},
+    };
+    let symbol = Symbol::parse("BTC/GBP").unwrap();
+    let adapter = KrakenAdapter::default();
+    let tape = |interval: CandleInterval, slots: std::ops::RangeInclusive<i64>| {
+        let trades = 2 * interval.seconds() / M5.seconds();
+        let rows: Vec<_> = slots
+            .map(|i| {
+                serde_json::json!([
+                    i * interval.seconds(),
+                    "100",
+                    "101",
+                    "98",
+                    "99",
+                    "99",
+                    trades.to_string(),
+                    trades
+                ])
+            })
+            .collect();
+        serde_json::json!({"error":[],"result":{"XXBTZGBP":rows}}).to_string()
+    };
+    let mut control = H1Rollup::default();
+    let m5 = adapter
+        .parse_ohlc_rest_json(&symbol, M5, &tape(M5, 12..=23), 60)
+        .unwrap();
+    let control_hour = m5.iter().find_map(|bar| control.push_m5(bar));
+    assert!(control_hour.is_none());
+    let expected = adapter
+        .parse_ohlc_rest_json(&symbol, H1, &tape(H1, 0..=2), 60)
+        .unwrap();
+    use ballast_engine::adapter::kraken::clocks::{ClockStatus, ShadowClock};
+    let at = |t| chrono::DateTime::from_timestamp(t, 0).unwrap();
+    let mut hourly = ShadowClock::new(symbol.clone(), H1, at(3500)).unwrap();
+    let warmup = hourly.observe(at(3600), &tape(H1, 0..=1), at(3601), at(3602));
+    assert_eq!(warmup.status, ClockStatus::Bootstrap);
+    assert_eq!(warmup.history, expected[..1]);
+    assert!(warmup.candidate_at(at(3602)).is_none());
+    let step = hourly.observe(at(7200), &tape(H1, 0..=2), at(7201), at(7202));
+    assert_eq!(step.candidate_at(at(7202)), expected.last());
+    assert!(step.history.is_empty());
+    assert_eq!((step.contiguous, step.occupied), (2, 2));
+
+    // The missing M5 update arrives later. The frozen rollup still agrees on
+    // price and volume, and cannot create a second REST candidate.
+    let final_m5 = adapter
+        .parse_ohlc_rest_json(&symbol, M5, &tape(M5, 23..=24), 60)
+        .unwrap();
+    let delayed = control.push_m5(&final_m5[0]).unwrap();
+    assert_eq!(Some(&delayed), step.target());
+    let replay = hourly.observe(at(7200), &tape(H1, 0..=2), at(7500), at(7500));
+    assert_eq!(replay.status, ClockStatus::Duplicate);
+    assert!(replay.candidate_at(at(7500)).is_none());
+}

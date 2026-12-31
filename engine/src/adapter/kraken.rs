@@ -15,6 +15,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
 use std::sync::Mutex;
 
+pub mod clocks;
+
 pub const KRAKEN_WS_URL: &str = "wss://ws.kraken.com/v2";
 pub const KRAKEN_REST_BASE: &str = "https://api.kraken.com/0/public";
 pub const KRAKEN_MAX_OHLC_CANDLES: usize = 720;
@@ -109,6 +111,25 @@ impl KrakenAdapter {
         raw_json: &str,
         max_closed: usize,
     ) -> Result<Vec<crate::strategy::ClosedCandle>, AdapterError> {
+        let rows = Self::ohlc_rows(symbol, raw_json)?;
+        let now = Utc::now();
+        let mut closed = Vec::new();
+        let mut integrity = crate::adapter::MarketIntegrity::default();
+        // Kraken always appends the uncommitted bar, even in cached responses.
+        for row in rows.iter().take(rows.len().saturating_sub(1)) {
+            let bar = Self::ohlc_row(symbol, interval, row, now, |field| {
+                parse_dec(field.to_string().trim_matches('"'))
+            })?;
+            integrity.seed_candle(&bar)?;
+            closed.push(bar);
+        }
+        if closed.len() > max_closed {
+            closed.drain(..closed.len() - max_closed);
+        }
+        Ok(closed)
+    }
+
+    fn ohlc_rows(symbol: &Symbol, raw_json: &str) -> Result<Vec<serde_json::Value>, AdapterError> {
         #[derive(Debug, Deserialize)]
         struct KrakenOhlcRestResp {
             error: Vec<String>,
@@ -129,53 +150,50 @@ impl KrakenAdapter {
             )));
         }
 
-        let now = Utc::now();
+        Ok(rows)
+    }
+
+    fn ohlc_row(
+        symbol: &Symbol,
+        interval: CandleInterval,
+        row: &serde_json::Value,
+        now: DateTime<Utc>,
+        decimal: impl Fn(&serde_json::Value) -> Result<Decimal, AdapterError>,
+    ) -> Result<crate::strategy::ClosedCandle, AdapterError> {
         let dur = chrono::Duration::seconds(interval.seconds());
-        let mut closed = Vec::new();
-        let mut integrity = crate::adapter::MarketIntegrity::default();
-        // Kraken always appends the uncommitted bar, even in cached responses.
-        for row in rows.iter().take(rows.len().saturating_sub(1)) {
-            let arr = row
-                .as_array()
-                .filter(|r| r.len() >= 7)
-                .ok_or_else(|| AdapterError::Transient("malformed Kraken OHLC row".to_owned()))?;
-            let open_time = arr[0]
-                .as_i64()
-                .and_then(|t| Utc.timestamp_opt(t, 0).single())
-                .ok_or_else(|| {
-                    AdapterError::Transient("invalid Kraken OHLC timestamp".to_owned())
-                })?;
-            let close_time = open_time.checked_add_signed(dur).ok_or_else(|| {
-                AdapterError::Transient("Kraken OHLC timestamp overflow".to_owned())
-            })?;
-            if close_time > now {
-                return Err(AdapterError::Transient(
-                    "future Kraken OHLC close".to_owned(),
-                ));
-            }
-            let open = parse_dec(arr[1].to_string().trim_matches('"'))?;
-            let high = parse_dec(arr[2].to_string().trim_matches('"'))?;
-            let low = parse_dec(arr[3].to_string().trim_matches('"'))?;
-            let close = parse_dec(arr[4].to_string().trim_matches('"'))?;
-            let volume = parse_dec(arr[6].to_string().trim_matches('"'))?;
-            let bar = crate::strategy::ClosedCandle {
-                symbol: symbol.clone(),
-                interval,
-                open_time,
-                close_time,
-                open,
-                high,
-                low,
-                close,
-                volume,
-            };
-            integrity.seed_candle(&bar)?;
-            closed.push(bar);
+        let arr = row
+            .as_array()
+            .filter(|r| r.len() >= 7)
+            .ok_or_else(|| AdapterError::Transient("malformed Kraken OHLC row".to_owned()))?;
+        let open_time = arr[0]
+            .as_i64()
+            .and_then(|t| Utc.timestamp_opt(t, 0).single())
+            .ok_or_else(|| AdapterError::Transient("invalid Kraken OHLC timestamp".to_owned()))?;
+        let close_time = open_time
+            .checked_add_signed(dur)
+            .ok_or_else(|| AdapterError::Transient("Kraken OHLC timestamp overflow".to_owned()))?;
+        if close_time > now {
+            return Err(AdapterError::Transient(
+                "future Kraken OHLC close".to_owned(),
+            ));
         }
-        if closed.len() > max_closed {
-            closed.drain(..closed.len() - max_closed);
-        }
-        Ok(closed)
+        let open = decimal(&arr[1])?;
+        let high = decimal(&arr[2])?;
+        let low = decimal(&arr[3])?;
+        let close = decimal(&arr[4])?;
+        let volume = decimal(&arr[6])?;
+        let bar = crate::strategy::ClosedCandle {
+            symbol: symbol.clone(),
+            interval,
+            open_time,
+            close_time,
+            open,
+            high,
+            low,
+            close,
+            volume,
+        };
+        Ok(bar)
     }
 
     /// Fetch recent closed candles from Kraken's public REST `/0/public/OHLC`.
@@ -186,12 +204,23 @@ impl KrakenAdapter {
         interval: CandleInterval,
         max_closed: usize,
     ) -> Result<Vec<crate::strategy::ClosedCandle>, AdapterError> {
+        let url = self.backfill_url(symbol, interval, max_closed)?;
+        let body = http.get_text(&url).await?;
+        self.parse_ohlc_rest_json(symbol, interval, &body, max_closed)
+    }
+
+    fn backfill_url(
+        &self,
+        symbol: &Symbol,
+        interval: CandleInterval,
+        max_closed: usize,
+    ) -> Result<String, AdapterError> {
         let capped = max_closed.saturating_add(2).min(KRAKEN_MAX_OHLC_CANDLES);
         let native = self.to_native_symbol(symbol)?.replace('/', "");
         let mins = interval.seconds() / 60;
-        let url = format!("{KRAKEN_REST_BASE}/OHLC?pair={native}&interval={mins}&count={capped}");
-        let body = http.get_text(&url).await?;
-        self.parse_ohlc_rest_json(symbol, interval, &body, max_closed)
+        Ok(format!(
+            "{KRAKEN_REST_BASE}/OHLC?pair={native}&interval={mins}&count={capped}"
+        ))
     }
 
     /// Verify Kraken L2 book CRC32 checksum over top 10 asks ascending + top 10 bids descending.
