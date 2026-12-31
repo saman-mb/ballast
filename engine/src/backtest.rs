@@ -11,6 +11,8 @@
 //! Fees and slippage are charged on every fill through the venue fee schedule,
 //! and a fee/slippage sensitivity ladder re-prices the frozen config on OOS.
 
+pub mod paired;
+
 use crate::audit::MemoryAuditLog;
 use crate::domain::{FeedStatus, MarketEvent, Symbol, UtcTimestamp};
 use crate::feature::FeatureSnapshotV1;

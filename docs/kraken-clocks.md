@@ -20,3 +20,38 @@ Add `--slots 2` to observe the next two five-minute boundaries. An hourly reques
 * A gap, conflicting revision, malformed response or timeout blocks availability. A later response can restore a contiguous history in order, with the recovery close itself restricted to warm-up. If the predecessor is beyond the retained window, restart the probe for a fresh bootstrap. A correction cannot reopen a missed slot.
 
 The probe sets `observation_complete` for each record and exits nonzero on failed setup or any incomplete observation. Only the historical bootstrap is exempt from the deadline. A late partial remains labelled `partial` but fails the observation. A candle that expires between processing and the final check also fails, even if processing was timely. An expected startup, partial or verified empty row can exit successfully with no available candle. The probe has no synchronized book, spread, strategy decision, order or fill evidence. A timely candle alone cannot establish trade eligibility or performance.
+
+## Compare decisions from the same market observations
+
+The offline `compare_clocks` example measures whether a proposal was possible. It runs each GBP market through the same control strategies, under the same fee schedule, with equal initial paper equity and no inventory. It checks the existing cost gate and then releases each proposal. It cannot submit orders or infer fills, fees paid or returns. A `cost_survivor` still needs signal validation, portfolio checks and an execution test.
+
+Run the following from the repository root. The tape determines the markets and observation window. The cutover follows the last common bootstrap receipt. The end is the final scheduled UTC boundary. Keep input files and outputs outside the repository.
+
+```sh
+export BALLAST_MODE=paper
+cargo run --locked --release --manifest-path engine/Cargo.toml --example compare_clocks -- \
+  --symbols "$SYMBOLS" --cutover "$CUTOVER" --through "$THROUGH" < "$TAPE" > "$BASE"
+cargo run --locked --release --manifest-path engine/Cargo.toml --example compare_clocks -- \
+  --symbols "$SYMBOLS" --cutover "$CUTOVER" --through "$THROUGH" --delay-ms 5000 < "$TAPE" > "$DELAYED"
+```
+
+The baseline uses local receipt time as the earliest possible evaluation time. The second run applies a uniform queue delay to the same ordered inputs. No later messages can affect an earlier decision. Neither run measures the actual runtime queue. Preserve the input digest, the build and fee file, clock accuracy if known and any interruption record alongside both outputs.
+
+### Input contract
+
+Each UTF-8 line has three fields separated by literal tabs. They are local UTC receipt time in Unix nanoseconds, a message kind and a one-line JSON payload. Use acquisition order and preserve decimal tokens in raw messages. Backwards time, unrecognized inputs, duplicate scheduled results, invalid books or missing bootstraps fail the comparison.
+
+| Kind | Payload |
+|---|---|
+| `rest` | An object with canonical `symbol`, `interval_seconds`, Unix `close_epoch` and the public OHLC JSON object in `response`. Write `null` for an unavailable response. The initial response per market and interval must contain at least 60 verified committed bars ending at the boundary just before or at cutover. |
+| `book` | Original Kraken v2 depth-ten snapshot or update, including timestamp and checksum. |
+| `ohlc` | A v2 five-minute OHLC update. Do not use snapshots as decisions. |
+| `trade` | Optional public trade update. Counted for provenance only. |
+| `book_reset`, `ohlc_reset` | A JSON `null` on disconnection and again when observation resumes. A new synchronized snapshot is required before relying on book prices. An interrupted five-minute bucket cannot be evaluated. |
+
+### Read the comparison
+
+* `rollup` publishes an occupied five-minute bucket on the next occupied update. It uses the engine's hourly rollup. Periodic historical hour repair, ticker updates, trading and model activity are outside this controlled experiment.
+* `rest` checks independently observed committed five-minute and hourly buckets. Only verified, fully observed, timely and occupied rows with a fresh book can be evaluated. Checked empty or recovered rows can advance history. They cannot create a past decision.
+* Both paths start with the last 60 verified bars per interval. Partial opening buckets are excluded from the calendar. Each later full slot appears exactly once per path. A missing observation remains unknown. An unreported trade count does not mean zero. Timing, occupancy, quote age, history resets, regime and the strategy result are separate fields.
+* A healthy observation can yield `warming_up`, `regime_excluded` or `no_setup`. Compare those reasons alongside proposals and cost refusals. Check the original capture covers the entire window, including the final receipt deadline. A valid analysis of truncated data cannot establish uninterrupted coverage.

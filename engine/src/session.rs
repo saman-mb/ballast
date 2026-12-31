@@ -30,10 +30,13 @@ pub(crate) struct Bar {
 }
 
 impl Market {
+    pub(crate) fn quote_time(&self, symbol: &Symbol) -> Option<UtcTimestamp> {
+        self.integrity.quote_time(symbol)
+    }
+
     pub fn fresh(&self, sym: &Symbol, at: UtcTimestamp, max_age: i64) -> bool {
         !self.disconnected
             && self
-                .integrity
                 .quote_time(sym)
                 .is_some_and(|ts| ts <= at && at - ts <= chrono::Duration::seconds(max_age))
     }

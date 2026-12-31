@@ -35,7 +35,7 @@ struct LocalKrakenBook {
     bids: BTreeMap<Reverse<Decimal>, (String, String)>,
 }
 
-fn candle_event(bar: &ClosedCandle, closed: bool) -> MarketEvent {
+pub(crate) fn candle_event(bar: &ClosedCandle, closed: bool) -> MarketEvent {
     MarketEvent::Candle {
         symbol: bar.symbol.clone(),
         interval: bar.interval,
