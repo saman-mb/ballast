@@ -127,6 +127,20 @@ def review_dates(start, due):
             ((due - dt.timedelta(microseconds=1)).date() + day).isoformat())
 
 
+def verify_trial(trial, recorded, observed):
+    """Check this disposable run's identity independently of its market activity."""
+    if not recorded:
+        return None
+    expected = trial["session_id"]
+    if (not expected or observed != [expected] or len(recorded) != 1
+            or recorded[0]["session_id"] != expected):
+        return False
+    manifest = recorded[0]["manifest"]
+    return (manifest.get("clock") == "utc" and manifest.get("binary_sha256") == trial["sha256"]
+            and all(manifest.get(name + "_sha256") == digest
+                    for name, digest in trial["config_sha256"].items()))
+
+
 def trial_review(decisions, score):
     """Keep the quote, close, strategy and ledger denominators separate."""
     intervals = decisions["intervals"]
@@ -138,7 +152,14 @@ def trial_review(decisions, score):
         outcomes.update(row["outcomes"])
     # Both controls see the same close. Only one may act on its interval.
     outcomes.pop("other_interval", None)
+    checks = [row.get("entry_checks") for row in decisions["strategies"]]
+    entry_checks = None
+    if (checks or scheduled) and all(row is not None for row in checks):
+        fields = ("with_fresh_quote", "proposals", "priced_proposals", "cost_refusals",
+                  "other_refusals", "ordered", "filled", "unreconciled")
+        entry_checks = {key: sum(row[key] for row in checks) for key in fields}
     return dict(
+        entry_checks=entry_checks,
         decision_history_available=decisions["decision_history_available"],
         scheduled_closes=sum(row["scheduled"] for row in intervals) if scheduled else None,
         missing_closes=sum(row["missing"] for row in intervals) if scheduled else None,
@@ -172,12 +193,15 @@ def run(args, folder, log):
     shutil.copy2(ROOT / "engine/target/release/ballast-engine", engine)
     config = folder / "config"
     config.mkdir()
+    config_sha256 = {}
     for name in ("risk", "fees", "fx", "agent", "allowlist"):
         shutil.copy2(ROOT / f"config/{name}.example.yaml", config)
+        config_sha256[name] = hashlib.sha256((config / f"{name}.example.yaml").read_bytes()).hexdigest()
     db = folder / "trial.sqlite"
     command = lambda *argv: [str(engine), *argv, "--db", str(db)]
     options = dict(cwd=folder, env=ENV, stderr=log)
-    info = dict(head=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
+    info = dict(trial_id=folder.name, config_sha256=config_sha256,
+                head=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
                 sha256=hashlib.sha256(engine.read_bytes()).hexdigest(), seconds=args.seconds)
     daemon = None
     errors = []
@@ -260,6 +284,11 @@ def run(args, folder, log):
         with (folder / "weekly.json").open("w") as output:
             subprocess.run(command("weekly-report"), check=True, stdout=output, **options)
         info["review"] = reports(command, options, folder, start, due)
+        recorded = json.loads((folder / "decision-report.json").read_text())["sessions"]
+        info["trial_verified"] = verify_trial(info, recorded, sessions)
+        if info["trial_verified"] is False:
+            errors.append("trial identity mismatch")
+        fault_seen |= any(s["journal_fault"] for s in recorded)
         if not seen_quotes or not info["decisions"]:
             errors.append("missing quote or decision evidence")
         if elapsed >= 86400:

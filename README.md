@@ -51,7 +51,9 @@ python3 ops/paper_validation.py --seconds 130
 
 The script prints a new folder under `engine/target/`. It clears the kill switch with a recorded reason and enables experimental portfolios only for that disposable trial. It stops the engine after the requested duration. Omitting `--seconds` runs a 24-hour operational check.
 
-Open `result.json`. The `decisions` count measures context activity. To see why a trial stayed in cash, start with `review`. Check scheduled and missing closes, strategy outcomes, entry signals, cost refusals, orders and fills in that order. A short test might cover no scheduled closes. A technical pass does not establish that a strategy could place an order or earn a return.
+Open `result.json` and check `issues` and `trial_verified`. The latter checks that the sampled session, engine and copied settings match the ledger. The `decisions` count measures context activity. A technical pass can coexist with zero trades.
+
+To see why a trial stayed in cash, start with the scheduled and missing closes under `review`. Check `review.outcomes` for warm-up and strategy decisions, then follow `review.entry_checks` from checks with a fresh price through proposals, refusals, orders and fills. A short trial might cover no scheduled closes.
 
 For details, use `decision-report.json` for the two clocks and control outcomes, `weekly-score.json` for calendar coverage and control performance, and `weekly.json` for the existing account reports. See the [paper runbook](docs/paper-soak-runbook.md) for scope and timing.
 
@@ -61,6 +63,8 @@ The [weekly report](docs/paper-reports.md) marks partial weeks as incomplete. To
 
 | I want to… | Start here |
 | --- | --- |
+| Diagnose a quiet run | [Decision journal](docs/observability-and-tax.md#decision-journal) and [paper redesign](docs/superpowers/plans/2026-12-31-paper-decisions.md) |
+| Compare market data timing without orders | [Record and replay both clocks](docs/kraken-clocks.md) |
 | Understand the trading rules | [Built-in strategies](docs/strategies.md) |
 | Run a longer paper session | [Paper trading runbook](docs/paper-soak-runbook.md) |
 | See how trades and risk checks work | [Architecture](docs/architecture.md) and [Rust engine](engine/) |

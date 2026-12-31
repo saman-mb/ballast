@@ -24,7 +24,7 @@ def interval(state, close=None, seconds=300):
 
 
 class PaperValidationTests(unittest.TestCase):
-    def trial(self, snapshots, *, startup=None, model=None, telemetry_failure=False, decisions=1):
+    def trial(self, snapshots, *, startup=None, model=None, telemetry_failure=False, decisions=1, receipt=None):
         run = runpy.run_path(str(SCRIPT))["run"]
         daemon = SimpleNamespace(pid=42, poll=lambda: None, terminate=lambda: None,
                                  wait=lambda timeout: None, returncode=0)
@@ -32,8 +32,16 @@ class PaperValidationTests(unittest.TestCase):
             if cmd[1] == "decision-report":
                 self.assertIn("--from", cmd)
                 self.assertIn("--until", cmd)
-                json.dump(dict(decision_history_available=False, intervals=[], strategies=[],
-                               sessions=[], ledger_all_time={"fills": 0}), options["stdout"])
+                recorded = []
+                if receipt:
+                    trial = json.loads((folder / "trial.json").read_text())
+                    manifest = {"clock":"utc", "binary_sha256":trial["sha256"]}
+                    manifest.update({k + "_sha256": v for k, v in trial["config_sha256"].items()})
+                    if receipt == "drift":
+                        manifest["risk_sha256"] = "changed"
+                    recorded.append(dict(session_id="first", manifest=manifest, journal_fault=receipt == "fault"))
+                json.dump(dict(decision_history_available=bool(recorded), intervals=[], strategies=[],
+                               sessions=recorded, ledger_all_time={"fills": 0}), options["stdout"])
             if cmd[1] == "weekly-score":
                 json.dump(dict(scheduled_full_weeks=0, complete_weeks=0, partial_weeks=1,
                                missing_weeks=0, invalid_weeks=0, execution_coverage="unverified"),
@@ -55,10 +63,14 @@ class PaperValidationTests(unittest.TestCase):
                         updated_at_utc=str(tick), agent_brain=dict(
                             auto_steer_enabled=True, local_model=model or {"mode": "off"}))
 
+        def fixture_file(source, target):
+            if source.suffix == ".yaml":
+                (target / source.name).write_bytes(source.name.encode())
+
         ticks = iter(range(len(snapshots)))
         with tempfile.TemporaryDirectory() as tmp, patch.dict(
             run.__globals__, subprocess=processes, time=clock, available_port=lambda: 1,
-            fetch=fetch, wait_for=lambda *a: startup or {}, shutil=SimpleNamespace(copy2=lambda *a: None)
+            fetch=fetch, wait_for=lambda *a: startup or {}, shutil=SimpleNamespace(copy2=fixture_file)
         ):
             folder = Path(tmp)
             (folder / "ballast-engine").write_bytes(b"fixture")
@@ -78,6 +90,39 @@ class PaperValidationTests(unittest.TestCase):
             self.assertIsNone(result["review"]["off_grid_closes"])
             samples = [json.loads(line) for line in (folder / "samples.jsonl").read_text().splitlines()]
             return code, result, samples
+
+    def test_match_trial_to_the_ledger_after_the_last_health_sample(self):
+        for receipt, verified, message in [
+            ("matching", True, None),
+            ("drift", False, "trial identity mismatch"),
+            ("fault", True, "decision journal fault"),
+        ]:
+            with self.subTest(receipt=receipt):
+                code, result, _ = self.trial([{"session_id":"first"}] * 2,
+                    startup={"session_id":"first"}, receipt=receipt)
+                self.assertEqual(result["trial_verified"], verified)
+                self.assertEqual(code, int(message is not None))
+                if message:
+                    self.assertIn(message, result["issues"])
+
+    def test_disposable_run_requires_the_same_session_binary_and_configs(self):
+        check = runpy.run_path(str(SCRIPT))["verify_trial"]
+        trial = dict(session_id="first", sha256="binary", config_sha256={"fees": "a", "fx": "b"})
+        manifest = dict(clock="utc", binary_sha256="binary", fees_sha256="a", fx_sha256="b")
+        session = dict(session_id="first", manifest=manifest, journal_fault=False)
+        self.assertIsNone(check(trial, [], ["first"]))
+        self.assertTrue(check(trial, [session], ["first"]))
+        for sessions, observed in [
+            ([session], ["first", "other"]),
+            ([session, session], ["first"]),
+            ([dict(session, session_id="other")], ["first"]),
+            ([dict(session, manifest=dict(manifest, clock="event"))], ["first"]),
+            ([dict(session, manifest=dict(manifest, binary_sha256="other"))], ["first"]),
+            ([dict(session, manifest=dict(manifest, fees_sha256="changed"))], ["first"]),
+            ([dict(session, manifest={"binary_sha256": "binary", "clock":"utc"})], ["first"]),
+        ]:
+            with self.subTest(sessions=sessions, observed=observed):
+                self.assertFalse(check(trial, sessions, observed))
 
     def test_review_separates_physical_closes_from_strategy_checks(self):
         review = runpy.run_path(str(SCRIPT))["trial_review"]
@@ -99,9 +144,18 @@ class PaperValidationTests(unittest.TestCase):
         self.assertEqual(result["stale_quote_closes"], 2)
         self.assertEqual(result["off_grid_closes"], 0)
         self.assertEqual(result["paper_ledger"]["cost_refused"], 1)
+        self.assertIsNone(result["entry_checks"])
+        for i,row in enumerate(summary["strategies"]):
+            row["entry_checks"] = dict(with_fresh_quote=1, proposals=i, priced_proposals=i,
+                cost_refusals=i, other_refusals=0, ordered=0, filled=0, unreconciled=0)
+        review_counts = review(summary, score)["entry_checks"]
+        self.assertEqual(review_counts["with_fresh_quote"], 2)
+        self.assertEqual(review_counts["cost_refusals"], 1)
+        self.assertEqual(review_counts["filled"], 0)
         self.assertEqual(result["calendar"]["partial_weeks"], 1)
         summary["intervals"][0]["scheduled"] = None
         self.assertIsNone(review(summary, score)["scheduled_closes"])
+        self.assertEqual(review(summary, score)["entry_checks"], review_counts)
 
     def test_weekly_dates_cover_touched_utc_dates_only(self):
         dates = runpy.run_path(str(SCRIPT))["review_dates"]
@@ -180,6 +234,9 @@ class PaperValidationTests(unittest.TestCase):
         code, result, _ = self.trial([{"session_id": "next"}, {}], startup={"session_id": "first"})
         self.assertEqual(code, 0)
         self.assertEqual(result["decision_coverage"]["session_ids"], ["first", "next"])
+        self.assertIsNone(result["trial_verified"])
+        self.assertTrue(result["trial_id"])
+        self.assertEqual(set(result["config_sha256"]), {"risk", "fees", "allowlist", "fx", "agent"})
 
     def test_failed_model_observation_keeps_health_samples_but_fails_trial(self):
         overdue = interval("overdue", "2026-12-31T04:00:00Z", 3600)

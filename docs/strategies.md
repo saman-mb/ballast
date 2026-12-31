@@ -15,9 +15,12 @@
 
 ## Signal economics and expected move
 
-Both strategies feed `expected_move_bps` into the engine's cost gate
-(`expected_move_bps >= 2.5 * round_trip_cost_bps`), so the value has to be the
-signal's own expectancy, not a constant that clears the gate by construction.
+Both strategies send a price distance in `expected_move_bps` to the engine's
+[cost check](../engine/src/risk.rs). Neither rule estimates the probability
+of reaching that price. Treat the distance as a hypothesis. Before relying
+on it, measure subsequent outcomes for both accepted and refused proposals
+using a fixed horizon, point-in-time prices and transaction costs. See the
+[market study](market-study.md) for historical limitations.
 
 - Strategy A (trend breakout) reports the measured move of the Donchian
   channel it just broke: `(close - channel_lower) / channel_lower` in bps,
