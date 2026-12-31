@@ -683,18 +683,28 @@ impl MarketDataAdapter for KrakenAdapter {
         }
         if channel == "book" {
             let book_env: KrakenRawBookEnvelope = serde_json::from_str(raw)
-                .map_err(|e| AdapterError::Transient(format!("invalid kraken book json: {e}")))?;
+                .map_err(|e| AdapterError::Desync(format!("invalid kraken book json: {e}")))?;
             let mut out = Vec::new();
             let is_snap = env.msg_type.as_deref() == Some("snapshot");
             let depth = self.book_depth as usize;
             for item in book_env.data.unwrap_or_default() {
                 let sym_str = item.symbol.as_deref().unwrap_or_default();
                 let symbol = self.from_native_symbol(sym_str)?;
+                // A timed book is evidence of executable depth. An incomplete
+                // update invalidates continuity until a new snapshot arrives.
+                if received != DateTime::<Utc>::MAX_UTC
+                    && (item.timestamp.is_none() || item.checksum.is_none())
+                {
+                    return Err(AdapterError::Desync(
+                        "Kraken book missing timestamp or checksum".into(),
+                    ));
+                }
                 let ts = item
                     .timestamp
                     .as_deref()
                     .map(parse_ts)
-                    .transpose()?
+                    .transpose()
+                    .map_err(|_| AdapterError::Desync("invalid Kraken book timestamp".into()))?
                     .unwrap_or_else(Utc::now);
                 let mut raw_bids = parse_raw_book_levels(item.bids.as_deref())?;
                 let mut raw_asks = parse_raw_book_levels(item.asks.as_deref())?;
@@ -802,11 +812,15 @@ impl MarketDataAdapter for KrakenAdapter {
                     let bid = parse_dec(item["bid"].to_string().trim_matches('"'))?;
                     let ask = parse_dec(item["ask"].to_string().trim_matches('"'))?;
                     let last = parse_dec(item["last"].to_string().trim_matches('"'))?;
-                    let ts = item["timestamp"]
-                        .as_str()
-                        .map(parse_ts)
-                        .transpose()?
-                        .unwrap_or_else(Utc::now);
+                    let ts = match item["timestamp"].as_str() {
+                        Some(raw) => parse_ts(raw)?,
+                        None if received == DateTime::<Utc>::MAX_UTC => Utc::now(),
+                        None => {
+                            return Err(AdapterError::Transient(
+                                "Kraken ticker missing timestamp".into(),
+                            ))
+                        }
+                    };
                     out.push(MarketEvent::Tick {
                         symbol,
                         timestamp: ts,

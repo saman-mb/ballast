@@ -807,3 +807,51 @@ fn kraken_zero_trade_buckets_cannot_trigger_or_reserve_a_close() {
         ));
     }
 }
+
+#[test]
+fn a_timed_book_requires_both_timestamp_and_checksum() {
+    let received = "2026-12-12T18:00:01Z".parse().unwrap();
+    let checksum = kraken_checksum_for(&[("101.0", "2.0")], &[("100.0", "1.0")]);
+    let frame = serde_json::json!({"channel":"book","type":"snapshot","data":[{
+        "symbol":"BTC/GBP","timestamp":"2026-12-12T18:00:00Z","checksum":checksum,
+        "bids":[{"price":"100.0","qty":"1.0"}],"asks":[{"price":"101.0","qty":"2.0"}]
+    }]});
+    for field in ["timestamp", "checksum"] {
+        let adapter = KrakenAdapter::default();
+        let mut broken = frame.clone();
+        broken["data"][0].as_object_mut().unwrap().remove(field);
+        assert!(
+            matches!(
+                adapter.parse_ws_message_at(&broken.to_string(), received),
+                Err(AdapterError::Desync(_))
+            ),
+            "missing {field}"
+        );
+        assert_eq!(
+            adapter
+                .parse_ws_message_at(&frame.to_string(), received)
+                .unwrap()
+                .len(),
+            1
+        );
+        broken["type"] = "update".into();
+        assert!(
+            matches!(
+                adapter.parse_ws_message_at(&broken.to_string(), received),
+                Err(AdapterError::Desync(_))
+            ),
+            "update missing {field}"
+        );
+    }
+}
+
+#[test]
+fn no_local_time_substitution_for_timed_ticker_frames() {
+    let adapter = KrakenAdapter::default();
+    let received = "2026-12-12T18:00:01Z".parse().unwrap();
+    let msg = r#"{"channel":"ticker","type":"update","data":[{"symbol":"BTC/GBP","bid":100,"ask":101,"last":100}]}"#;
+    assert!(matches!(
+        adapter.parse_ws_message_at(msg, received),
+        Err(AdapterError::Transient(_))
+    ));
+}
