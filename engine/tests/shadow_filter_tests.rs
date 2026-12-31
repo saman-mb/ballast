@@ -109,7 +109,7 @@ async fn spawn_meta_filter_error_server() -> (SocketAddr, Arc<AtomicUsize>) {
     (addr, hits)
 }
 
-async fn spawn_strategy_a_ws_fixture() -> SocketAddr {
+async fn spawn_strategy_a_ws_fixture(shadow_db: Option<PathBuf>) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -215,7 +215,9 @@ async fn spawn_strategy_a_ws_fixture() -> SocketAddr {
             // Allow a nonblocking shadow response to join a later print.
             for offset in [0, 1] {
                 if offset == 1 {
-                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    if let Some(db) = &shadow_db {
+                        wait_for_shadow(db, "strategy_b_shadow", false).await;
+                    }
                 }
                 let _ = sink
                     .send(Message::Text(
@@ -292,7 +294,9 @@ async fn spawn_strategy_a_ws_fixture() -> SocketAddr {
             // Allow a nonblocking shadow response to join a later print.
             for offset in [0, 1] {
                 if offset == 1 {
-                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    if let Some(db) = &shadow_db {
+                        wait_for_shadow(db, "strategy_a_shadow", false).await;
+                    }
                 }
                 let _ = sink
                     .send(Message::Text(
@@ -340,7 +344,41 @@ async fn wait_for_fill(db: &Path, account_id: &str) {
     panic!("timed out waiting for fill on {account_id}");
 }
 
-async fn run_fixture(db: &Path, agent: PathBuf, report_dir: Option<PathBuf>, ws: SocketAddr) {
+// The control gets the first print immediately. A later print is useful only
+// after the asynchronous shadow has committed a bid or a refusal. Before
+// shutdown wait for an actual fill or refusal. Ignore the separate ETH seed.
+async fn wait_for_shadow(db: &Path, account: &str, need_fill: bool) {
+    let conn =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let query = "SELECT EXISTS(
+        SELECT 1 FROM paper_open_orders WHERE account_id=?1 AND symbol='BTC/GBP'
+        AND side='buy' AND (NOT ?2 OR status='filled')
+    ) OR EXISTS(
+        SELECT 1 FROM risk_rejections r JOIN signals s USING(signal_id)
+        WHERE r.account_id=?1 AND s.symbol='BTC/GBP' AND s.intent='enter'
+    )";
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if conn
+            .query_row(query, rusqlite::params![account, need_fill], |r| {
+                r.get::<_, bool>(0)
+            })
+            .unwrap()
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("timed out waiting for shadow outcome on {account}, need_fill={need_fill}");
+}
+
+async fn run_fixture(db: &Path, agent: PathBuf, report_dir: Option<PathBuf>) {
+    let shadow = ballast_engine::config::load_agent_config_yaml(&agent)
+        .unwrap()
+        .mode
+        == ballast_engine::config::AgentMode::MetaFilter;
+    let ws = spawn_strategy_a_ws_fixture(shadow.then(|| db.to_path_buf())).await;
     let (tx, rx) = watch::channel(false);
     let cfg = DaemonConfig {
         db_path: db.to_path_buf(),
@@ -368,8 +406,11 @@ async fn run_fixture(db: &Path, agent: PathBuf, report_dir: Option<PathBuf>, ws:
     let daemon = tokio::spawn(async move { run_daemon_until_shutdown(cfg, rx).await });
     wait_for_fill(db, "strategy_a").await;
     wait_for_fill(db, "strategy_b").await;
-    // The final shadow decision may complete after the control fill.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    if shadow {
+        for account in ["strategy_a_shadow", "strategy_b_shadow"] {
+            wait_for_shadow(db, account, true).await;
+        }
+    }
     let _ = tx.send(true);
     daemon
         .await
@@ -464,9 +505,8 @@ async fn run_off_baseline(
 ) -> Vec<String> {
     let db = dir.join("off.sqlite");
     cli_clear(&db, "off baseline").unwrap();
-    let ws = spawn_strategy_a_ws_fixture().await;
     let agent = agent_yaml(dir, "off", &format!("http://{mock_addr}"), "local", "0");
-    run_fixture(&db, agent, None, ws).await;
+    run_fixture(&db, agent, None).await;
     assert_eq!(
         hits.load(Ordering::SeqCst),
         0,
@@ -485,7 +525,6 @@ async fn filter_block_leaves_control_rows_identical_and_writes_audit_rejection()
     std::fs::create_dir_all(&block_dir).unwrap();
     let db = block_dir.join("block.sqlite");
     cli_clear(&db, "block fixture").unwrap();
-    let ws = spawn_strategy_a_ws_fixture().await;
     let agent = agent_yaml(
         &block_dir,
         "meta_filter",
@@ -493,7 +532,7 @@ async fn filter_block_leaves_control_rows_identical_and_writes_audit_rejection()
         "hosted_example",
         "0.00002",
     );
-    run_fixture(&db, agent, None, ws).await;
+    run_fixture(&db, agent, None).await;
 
     assert!(
         hits.load(Ordering::SeqCst) >= 1,
@@ -542,7 +581,6 @@ async fn filter_scale_keeps_control_identical_scales_shadow_down_and_nets_api_co
     let db = scale_dir.join("scale.sqlite");
     let report_dir = scale_dir.join("reports");
     cli_clear(&db, "scale fixture").unwrap();
-    let ws = spawn_strategy_a_ws_fixture().await;
     let agent = agent_yaml(
         &scale_dir,
         "meta_filter",
@@ -550,14 +588,7 @@ async fn filter_scale_keeps_control_identical_scales_shadow_down_and_nets_api_co
         "hosted_example",
         "0.00002",
     );
-    run_fixture(&db, agent, Some(report_dir.clone()), ws).await;
-    // A shadow entry can fill on the next eligible print.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while tokio::time::Instant::now() < deadline
-        && count_account_fills(&db, "strategy_a_shadow") == 0
-    {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    run_fixture(&db, agent, Some(report_dir.clone())).await;
 
     assert!(hits.load(Ordering::SeqCst) >= 1);
     assert_eq!(
@@ -668,7 +699,6 @@ async fn local_runner_fixture_records_explicit_zero_api_cost() {
     let db = dir.path().join("local.sqlite");
     let report_dir = dir.path().join("reports");
     cli_clear(&db, "local fixture").unwrap();
-    let ws = spawn_strategy_a_ws_fixture().await;
     let agent = agent_yaml(
         dir.path(),
         "meta_filter",
@@ -676,7 +706,7 @@ async fn local_runner_fixture_records_explicit_zero_api_cost() {
         "local",
         "0",
     );
-    run_fixture(&db, agent, Some(report_dir.clone()), ws).await;
+    run_fixture(&db, agent, Some(report_dir.clone())).await;
     assert!(hits.load(Ordering::SeqCst) >= 1);
     assert!(
         count_account_fills(&db, "strategy_a_shadow") >= 1,
@@ -772,7 +802,6 @@ async fn approved_shadow_entry_exceeding_risk_limits_is_rejected_without_touchin
             .unwrap();
     }
 
-    let ws = spawn_strategy_a_ws_fixture().await;
     let agent = agent_yaml(
         dir.path(),
         "meta_filter",
@@ -780,7 +809,7 @@ async fn approved_shadow_entry_exceeding_risk_limits_is_rejected_without_touchin
         "local",
         "0",
     );
-    run_fixture(&db, agent, None, ws).await;
+    run_fixture(&db, agent, None).await;
     assert!(hits.load(Ordering::SeqCst) >= 1);
     assert!(
         count_account_fills(&db, "strategy_a") >= 1,
@@ -919,7 +948,6 @@ async fn api_error_on_shadow_path_is_flat_without_halting_primary() {
     let (mock_addr, hits) = spawn_meta_filter_error_server().await;
     let db = dir.path().join("api_error.sqlite");
     cli_clear(&db, "api error fixture").unwrap();
-    let ws = spawn_strategy_a_ws_fixture().await;
     let agent = agent_yaml(
         dir.path(),
         "meta_filter",
@@ -927,7 +955,7 @@ async fn api_error_on_shadow_path_is_flat_without_halting_primary() {
         "local",
         "0",
     );
-    run_fixture(&db, agent, None, ws).await;
+    run_fixture(&db, agent, None).await;
     assert_shadow_flat_and_control_trading(&db, &hits).await;
 }
 
@@ -969,7 +997,6 @@ async fn timeout_connection_failure_and_invalid_json_each_produce_a_flat_outcome
         std::fs::create_dir_all(&case_dir).unwrap();
         let db = case_dir.join(format!("{name}.sqlite"));
         cli_clear(&db, name).unwrap();
-        let ws = spawn_strategy_a_ws_fixture().await;
         let agent = agent_yaml_with_timeout(
             &case_dir,
             "meta_filter",
@@ -977,7 +1004,7 @@ async fn timeout_connection_failure_and_invalid_json_each_produce_a_flat_outcome
             "agent/spool",
             timeout_ms,
         );
-        run_fixture(&db, agent, None, ws).await;
+        run_fixture(&db, agent, None).await;
 
         if name == "connection_failure" {
             assert!(
@@ -1017,7 +1044,6 @@ async fn spool_mode_writes_schema_valid_signals_without_http_and_recovers_corrup
     std::fs::write(spool_dir.join(".abandoned.tmp"), "{partial").unwrap();
 
     cli_clear(&db, "spool fixture").unwrap();
-    let ws = spawn_strategy_a_ws_fixture().await;
     let agent = agent_yaml_with_timeout(
         dir.path(),
         "spool",
@@ -1025,7 +1051,7 @@ async fn spool_mode_writes_schema_valid_signals_without_http_and_recovers_corrup
         spool_dir.to_str().unwrap(),
         500,
     );
-    run_fixture(&db, agent, None, ws).await;
+    run_fixture(&db, agent, None).await;
 
     assert_eq!(hits.load(Ordering::SeqCst), 0, "spool mode opens no socket");
     assert!(
@@ -1083,7 +1109,6 @@ async fn scale_up_above_strategy_intent_is_rejected_with_no_shadow_order() {
     let (mock_addr, hits) = spawn_meta_filter_server("scale", "1.5", 100, 50).await;
     let db = dir.path().join("scale_up.sqlite");
     cli_clear(&db, "scale up fixture").unwrap();
-    let ws = spawn_strategy_a_ws_fixture().await;
     let agent = agent_yaml(
         dir.path(),
         "meta_filter",
@@ -1091,7 +1116,7 @@ async fn scale_up_above_strategy_intent_is_rejected_with_no_shadow_order() {
         "local",
         "0",
     );
-    run_fixture(&db, agent, None, ws).await;
+    run_fixture(&db, agent, None).await;
     assert_shadow_flat_and_control_trading(&db, &hits).await;
     let conn = rusqlite::Connection::open(&db).unwrap();
     let usage: i64 = conn
@@ -1110,7 +1135,6 @@ async fn api_key_is_never_written_to_sqlite_or_control_rows() {
     let (mock_addr, hits) = spawn_meta_filter_server("approve", "1", 100, 50).await;
     let db = dir.path().join("api_key.sqlite");
     cli_clear(&db, "api key fixture").unwrap();
-    let ws = spawn_strategy_a_ws_fixture().await;
     let agent = dir.path().join("agent.yaml");
     let key_var = "BALLAST_TEST_SHADOW_API_KEY";
     let secret = "fixture-model-key-not-real-0123456789";
@@ -1122,7 +1146,7 @@ async fn api_key_is_never_written_to_sqlite_or_control_rows() {
         ),
     )
     .unwrap();
-    run_fixture(&db, agent, None, ws).await;
+    run_fixture(&db, agent, None).await;
     std::env::remove_var(key_var);
 
     assert!(hits.load(Ordering::SeqCst) >= 1);
