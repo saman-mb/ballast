@@ -509,17 +509,19 @@ pub(super) fn recover_pairs(
                 active: chrono::Duration::seconds(r.day.uptime_seconds.min(86400) as i64),
                 stale: chrono::Duration::seconds(r.day.stale_feed_seconds.min(86400) as i64),
             });
-            // A recovered price or entry basis has no trustworthy timestamp.
-            let opening_marks_fresh = saved
-                .and_then(|r| r.accounting.as_ref()?.marks)
-                .map_or_else(
-                    || {
-                        cfg.symbols
-                            .iter()
-                            .all(|s| broker.position_qty(s.as_str()).is_zero())
-                    },
-                    |marks| marks.opening_fresh,
-                );
+            // An existing day needs evidence from its own opening. Current
+            // inventory alone cannot verify a position already closed today.
+            let opening_marks_fresh = match saved {
+                Some(r) => r
+                    .accounting
+                    .as_ref()
+                    .and_then(|a| a.marks)
+                    .is_some_and(|marks| marks.opening_fresh),
+                None => cfg
+                    .symbols
+                    .iter()
+                    .all(|s| broker.position_qty(s.as_str()).is_zero()),
+            };
             if cfg.ws_url_override.is_none() {
                 broker.expire_entries(Utc::now());
             }
@@ -811,6 +813,34 @@ mod b05_recovery {
             assert_eq!(saved.stale, chrono::Duration::seconds(1));
             saved.active += chrono::Duration::seconds(1);
         }
+    }
+
+    #[test]
+    fn current_cash_cannot_verify_a_legacy_opening_mark_after_restart() {
+        let now = Utc::now();
+        let ledger = fixture(now, false);
+        let (pairs, _) = restart(&ledger, true).unwrap();
+        let control = &pairs[0].slots[0];
+        assert!(control.opening_marks_fresh);
+        flush_day_stats(
+            &ledger,
+            None,
+            &[control],
+            &Market::default(),
+            &DaemonConfig::default().symbols,
+            &GbpFxRates::default(),
+            now.date_naive(),
+            Decimal::from(1000),
+        )
+        .unwrap();
+        // A strategy could have carried an unpriced position overnight and
+        // already sold it. The old record cannot distinguish that from cash.
+        ledger.conn.execute(
+            "UPDATE daily_stats SET accounting_json=json_remove(accounting_json,'$.marks') WHERE account_id=?",
+            [control.id],
+        ).unwrap();
+        let (restored, _) = restart(&ledger, true).unwrap();
+        assert!(!restored[0].slots[0].opening_marks_fresh);
     }
 
     fn flags(states: Vec<(Symbol, SymbolTradeState)>) -> (bool, bool) {
